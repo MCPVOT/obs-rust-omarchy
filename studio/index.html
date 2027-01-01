@@ -50,6 +50,12 @@ header{
 }
 .chip .k{font-size:9.5px;letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
 .chip.subtle{background:transparent;border-style:dashed;border-color:var(--line);opacity:.85}
+.chip select{border:none;background:transparent;padding:0 2px;font-size:11px;color:var(--ink)}
+.chip select:focus{outline:none;color:var(--cyan)}
+select{font-family:var(--mono);font-size:11px;color:var(--ink);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+select:focus{outline:none;border-color:var(--cyan)}
+.badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid rgba(246,196,83,.5);background:rgba(246,196,83,.12);color:var(--amber);font-size:10px;font-variant-numeric:tabular-nums;letter-spacing:.04em}
+button.off{color:var(--faint);border-color:var(--line);opacity:.9}
 .led{width:8px;height:8px;border-radius:50%;background:var(--faint)}
 .led.ok{background:var(--green);box-shadow:0 0 8px rgba(167,242,90,.6)}
 .led.warn{background:var(--amber);box-shadow:0 0 8px rgba(246,196,83,.6)}
@@ -167,6 +173,17 @@ pre.code{
   border-radius:8px;color:var(--dim);font-size:11px;overflow:auto;white-space:pre-wrap;
 }
 button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
+.actlog{margin-top:8px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.actlog summary{cursor:pointer;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);list-style:none}
+.actlog summary::-webkit-details-marker{display:none}
+.actlog summary::before{content:"▸ ";color:var(--cyan)}
+.actlog[open] summary::before{content:"▾ "}
+.actlog summary .hint{margin-left:6px}
+.actlog-list{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+.actlog-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;color:var(--dim)}
+.actlog-item .ts{color:var(--faint);font-variant-numeric:tabular-nums}
+.actlog-item .lbl{color:var(--cyan);text-transform:uppercase;letter-spacing:.08em;font-size:9.5px}
+.actlog-item .dt{flex:1 1 160px;min-width:0;color:var(--ink);word-break:break-all}
 .lastout{
   display:flex;align-items:center;gap:8px;flex-wrap:wrap;
   margin:8px 0 2px;padding:6px 10px;border-radius:8px;
@@ -215,7 +232,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
       <div class="s">Omarchy · OBS-Studio-Rust · Hermes MCP</div>
     </div>
     <div class="hud-right">
-      <span class="chip"><span id="recLed" class="led"></span><span class="k">STATE</span><span id="recState">—</span></span>
+      <span class="chip"><span id="recLed" class="led"></span><span class="k">STATE</span><span id="recState">—</span><span id="autoStopBadge" class="badge" hidden></span></span>
       <span class="chip"><span class="k">FPS</span><span id="hdrFps">—</span></span>
       <span class="chip" id="hdrDiskChip" title="Free space in recording folder"><span class="k">DISK</span><span id="hdrDisk">—</span></span>
       <span class="chip"><span class="k">TCTL</span><span id="hdrTctl">—</span></span>
@@ -263,6 +280,15 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
           <input id="demoDnd" type="checkbox" style="margin:0;accent-color:var(--cyan)">
           <span class="k">DEMO DND</span>
         </label>
+        <label class="chip" style="cursor:pointer" title="Optional auto-stop: stop recording after N minutes (Off = disabled)">
+          <span class="k">AUTO-STOP</span>
+          <select id="autoStopMin" title="Auto-stop after N minutes">
+            <option value="0">Off</option>
+            <option value="15">15m</option>
+            <option value="30">30m</option>
+            <option value="60">60m</option>
+          </select>
+        </label>
         <input id="chapInput" type="text" placeholder="Chapter marker (e.g. CRM pipeline demo)">
         <button id="btnChapter" class="primary" onclick="addChapter()">+ CHAPTER</button>
         <button id="btnRetake" onclick="act('chapter',{label:'RETAKE'})">MARK RETAKE</button>
@@ -302,6 +328,9 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
       <div class="subhead">Scenes</div>
       <div id="sceneRow" class="row"><span class="hint">loading…</span></div>
 
+      <div class="subhead">Sources</div>
+      <div id="sourceRow" class="row"><span class="hint">loading…</span></div>
+
       <div class="subhead">Audio Mixer</div>
       <div id="audioRow" class="row"><span class="hint">OBS offline</span></div>
 
@@ -339,6 +368,10 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
           <button id="btnViewSheet" class="primary compact" onclick="viewLastSheet()" title="Preview the contact sheet inside the HUD">VIEW SHEET</button>
           <button id="btnOpenOutput" class="compact" onclick="openLastOutput()" title="Open the exported file with xdg-open">OPEN OUTPUT</button>
         </div>
+        <details class="actlog" id="actionLogWrap">
+          <summary>Recent Log <span class="hint" id="actionLogCount">0</span></summary>
+          <div id="actionLog" class="actlog-list"><span class="hint">No actions yet</span></div>
+        </details>
         <div class="cliplist" id="clipList"><div class="hint">Loading clips…</div></div>
       </div>
 
@@ -385,6 +418,8 @@ let stateBusy=false;
 const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:''};
 const lastOut={sheet:'',output:'',label:''};
 let lbPath='';
+const actionLog=[];
+const ACTION_LOG_MAX=5;
 
 const ORIG_TITLE=new WeakMap();
 document.querySelectorAll('button').forEach(b=>ORIG_TITLE.set(b,b.title||''));
@@ -442,6 +477,65 @@ function cleanDetail(detail,fallback){
     return fb;
   }
 }
+function logStamp(){
+  const d=new Date();
+  return [d.getHours(),d.getMinutes(),d.getSeconds()].map(n=>String(n).padStart(2,'0')).join(':');
+}
+function outputPathFrom(j){
+  const d=(j&&j.data)||null;
+  if(!d||typeof d!=='object') return '';
+  for(const k of ['output','outputPath','output_path','web_mp4','vertical_mp4','srt','sheet_png','chapters_md']){
+    const v=d[k];
+    if(typeof v==='string'&&v.trim()) return v.trim();
+  }
+  return '';
+}
+function renderActionLog(){
+  const box=document.getElementById('actionLog');
+  const cnt=document.getElementById('actionLogCount');
+  if(cnt) cnt.textContent=String(actionLog.length);
+  if(!box) return;
+  box.innerHTML='';
+  if(!actionLog.length){
+    const hint=document.createElement('span');
+    hint.className='hint';
+    hint.textContent='No actions yet';
+    box.appendChild(hint);
+    return;
+  }
+  actionLog.forEach(e=>{
+    const row=document.createElement('div');
+    row.className='actlog-item';
+    const ts=document.createElement('span');
+    ts.className='ts';
+    ts.textContent=e.ts;
+    row.appendChild(ts);
+    const lbl=document.createElement('span');
+    lbl.className='lbl';
+    lbl.textContent=e.label;
+    row.appendChild(lbl);
+    const dt=document.createElement('span');
+    dt.className='dt';
+    dt.textContent=e.detail;
+    row.appendChild(dt);
+    if(e.path){
+      const b=document.createElement('button');
+      b.className='compact';
+      b.textContent='OPEN';
+      b.title='Open '+e.path;
+      b.onclick=()=>act('open_path',{path:e.path},{noLog:true});
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  });
+}
+function logAction(label,j,fallback){
+  const detail=cleanDetail(j&&j.detail, fallback||label+' ok');
+  const path=outputPathFrom(j);
+  actionLog.unshift({ts:logStamp(), label, detail, path});
+  if(actionLog.length>ACTION_LOG_MAX) actionLog.length=ACTION_LOG_MAX;
+  renderActionLog();
+}
 function applyScale(v){
   uiScale=Math.max(0.8,Math.min(1.3,Math.round(v*10)/10));
   document.getElementById('app').style.zoom=uiScale;
@@ -485,13 +579,14 @@ async function apiState(){ return await requireIpc()('get_state'); }
 async function apiClips(){ return await requireIpc()('get_clips'); }
 async function apiImage(path){ return await requireIpc()('get_image_data_url',{path}); }
 async function apiAction(payload){ return await requireIpc()('run_action',{payload}); }
-async function act(action,extra={}){
+async function act(action,extra={},opts={}){
   try{
     const j=await apiAction({action,...extra});
     if(j&&j.ok===false){
       toast(cleanDetail(j.error||j.detail, action+' failed'),true);
     }else{
       toast(cleanDetail(j&&j.detail, action+' ok'));
+      if(!opts.noLog) logAction(action.replace(/_/g,' '), j, action+' ok');
       setTimeout(refreshState,350);
       if(action==='clip'||action==='record') setTimeout(refreshClips,1200);
     }
@@ -594,7 +689,9 @@ function toggleRecord(){
     return;
   }
   const dnd=document.getElementById('demoDnd')?.checked||false;
-  act('record',{mode:'toggle',demo:dnd});
+  const maxEl=document.getElementById('autoStopMin');
+  const maxMin=maxEl?Math.max(0,Number(maxEl.value)||0):0;
+  act('record',{mode:'toggle',demo:dnd,max_minutes:maxMin});
 }
 let clipBusy=false;
 async function runClip(btn,payload,label){
@@ -612,6 +709,7 @@ async function runClip(btn,payload,label){
     else{
       rememberClipOutput(j);
       toast(cleanDetail(j.detail, label.toLowerCase()+' ok'));
+      logAction('clip '+payload.op, j, label.toLowerCase()+' ok');
     }
   }catch(e){
     toast('Request error: '+cleanDetail(e&&e.message?e.message:String(e), label+' failed'),true);
@@ -769,6 +867,18 @@ async function refreshState(){
     led.className='led '+(active?(paused?'warn':'rec'):(d.reachable?'ok':''));
     document.getElementById('recState').textContent=active?(paused?'PAUSED':'REC'):(d.reachable?'IDLE':'OFFLINE');
 
+    const badge=document.getElementById('autoStopBadge');
+    if(badge){
+      const rem=d.auto_stop_remaining_s;
+      if(typeof rem==='number'&&isFinite(rem)&&rem>=0){
+        badge.hidden=false;
+        badge.textContent='AUTO '+fmtDur(rem*1000);
+      }else{
+        badge.hidden=true;
+        badge.textContent='';
+      }
+    }
+
     document.getElementById('hdrFps').textContent=st.activeFps!=null?Number(st.activeFps).toFixed(1):'—';
     const dEl=document.getElementById('hdrDisk');
     const dChip=document.getElementById('hdrDiskChip');
@@ -861,6 +971,24 @@ async function refreshState(){
       row.innerHTML='<span class="hint">'+(d.reachable?'no scenes':'OBS offline')+'</span>';
     }
 
+    const sRow=document.getElementById('sourceRow');
+    if(sRow){
+      const sources=Array.isArray(d.sources)?d.sources:[];
+      if(sources.length){
+        sRow.innerHTML='';
+        sources.forEach(s=>{
+          const b=document.createElement('button');
+          b.textContent=(s.enabled?'ON · ':'OFF · ')+(s.name||'source');
+          b.className=s.enabled?'ok':'off';
+          b.title='Click to toggle visibility of '+(s.name||'source')+' in the current scene';
+          b.onclick=()=>act('source_toggle',{item_id:s.id,name:s.name,enabled:!s.enabled});
+          sRow.appendChild(b);
+        });
+      }else{
+        sRow.innerHTML='<span class="hint">'+(d.reachable?'no sources':'OBS offline')+'</span>';
+      }
+    }
+
     const aRow=document.getElementById('audioRow');
     if(aRow){
       const inputs=d.audio||[];
@@ -887,6 +1015,10 @@ async function refreshState(){
     document.getElementById('recState').textContent='OFFLINE';
     document.getElementById('recLed').className='led';
     document.getElementById('previewImg').removeAttribute('src');
+    const badge=document.getElementById('autoStopBadge');
+    if(badge){ badge.hidden=true; badge.textContent=''; }
+    const sRow=document.getElementById('sourceRow');
+    if(sRow) sRow.innerHTML='<span class="hint">OBS offline</span>';
     applyControls(lastState);
   }finally{
     stateBusy=false;
@@ -1038,6 +1170,14 @@ function isTypingTarget(el){
 
 applyScale(uiScale);
 setPreviewSize(localStorage.getItem('obsStudio.previewSz')||'m');
+(function initAutoStop(){
+  const el=document.getElementById('autoStopMin');
+  if(!el) return;
+  const saved=localStorage.getItem('obsStudio.autoStopMin');
+  if(saved&&[...el.options].some(o=>o.value===saved)) el.value=saved;
+  el.addEventListener('change',()=>localStorage.setItem('obsStudio.autoStopMin',el.value));
+})();
+renderActionLog();
 refreshState();
 refreshClips();
 stateTimer=setInterval(refreshState,2000);

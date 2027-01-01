@@ -3,7 +3,9 @@
 # `obs-rust setup` creates this file from config.example.toml only when it is absent.
 # Every key is optional — omitted keys are auto-detected at runtime.
 
-# Local obs-websocket connection (default: read server_port from OBS config.json, fallback 127.0.0.1:4455)
+# Local obs-websocket connection. Precedence: OBS_WS_HOST / OBS_WS_PORT env >
+# this file's ws_host / ws_port (read by every CLI command) > OBS config.json
+# server_port > fallback 127.0.0.1:4455.
 # ws_host = "127.0.0.1"
 # ws_port = 4455
 
@@ -15,24 +17,31 @@
 # right_monitor = "DP-1"
 # dock_workspace = "32"
 
-# Explicit OBS-Studio-Rust AppImage path (default: newest ~/Applications/OBS-Studio-Rust-*.AppImage)
+# Explicit OBS-Studio-Rust AppImage path (default: newest ~/Applications/OBS-Studio-Rust-*.AppImage).
+# A leading ~/ is expanded via $HOME; OBS_APPIMAGE env overrides this key.
 # appimage = "~/Applications/OBS-Studio-Rust.AppImage"
 
 # Recording output directory for studio helpers (default: ~/Videos/OBS-Rust)
 # Also the confinement root for the HUD's get_image_data_url / open_path IPC actions.
+# `disk_free_gb` is measured here; below 10 GiB `disk_low` refuses StartRecord
+# unless explicitly forced (`--force` / `force: true`).
 # videos_dir = "~/Videos/OBS-Rust"
 
-# CPU temperature ceiling (°C) enforced by `obs-clip` before heavy VAAPI transcodes
-# (web / vertical / blur / sheet / autocut --web / trim --web / bundle / captions --burn
+# CPU temperature ceiling (°C) enforced by `obs-clip` before heavy work
+# (web / vertical / blur / sheet / autocut --web / trim --web / bundle / captions —
+# `captions` is always gated before spawning local whisper, with or without --burn —
 # refuse to start within 2 °C of this limit). Default: 87
 # thermal_guard_c = 85
 
 # Optional local whisper.cpp captions (obs-clip captions + HUD WHISPER READY pill).
 # Binary discovery: OBS_WHISPER_BIN env -> whisper_bin -> whisper-cli / whisper-cpp / main on PATH.
 # Model discovery: --model flag -> OBS_WHISPER_MODEL env -> whisper_model.
+# Both paths expand a leading ~/ via $HOME.
 # whisper_bin = "/usr/local/bin/whisper-cli"
 # whisper_model = "~/Models/ggml-large-v3-turbo.bin"
 
 [demo]
-# Pause desktop notifications (makoctl DND) while recording product/CRM demos
+# Pause desktop notifications (makoctl DND) while recording product/CRM demos.
+# Uses the shared `demo-dnd.active` marker in the state dir: a stop pulls DND only
+# when the marker exists, so user-enabled DND is never clobbered.
 # dnd_on_record = false

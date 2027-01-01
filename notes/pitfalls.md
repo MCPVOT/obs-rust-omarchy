@@ -27,7 +27,7 @@
   Move = SUPER + left-drag, resize = SUPER + right-drag (Omarchy default binds). Without it,
   Omarchy tiles OBS into a 682px full-height column next to Hermes -> "can't move the window".
 
-## CLI / HUD pitfalls (Wave 7–9 audit)
+## CLI / HUD pitfalls (Wave 7–10 audit)
 
 - **Zoom restarts OBS** — `obs-zoom` (and the HUD `A−/100%/A+` buttons) closes and relaunches
   OBS to apply `[Appearance] FontScale`, which destroys a live take. It is hard-blocked while
@@ -36,14 +36,27 @@
   `obs-studio-rust` process have exited (OBS flushes `user.ini` on exit and overwrites it).
 - **`obs-ws doctor` / `obs-ws settings` redaction** — `doctor` reports only
   `server_enabled`/`auth_required`/`server_port`/`password_set` for obs-websocket, and
-  `capture_probe` strips secret-looking input keys (`RestoreToken`, `stream_key`,
-  `auth_header`, …) into `redacted_settings_keys`. Never assume a raw token will be printed;
-  never paste secrets into issues. `doctor` is also read-only: it detects a stale portal but
-  never restarts it — `obs-ws repair` is the action.
-- **`obs-rec.state` is not a source of truth** — only `obs-rec` writes
-  `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state`, and the Omarchy bar
-  widget watches that file. Recording started/stopped from the HUD or an MCP agent does not
-  update it, so the widget dot can lag; query `obs-ws req GetRecordStatus` for truth.
+  both `doctor`'s `capture_probe` and `obs-ws settings` drop secret-looking input keys
+  (`RestoreToken`, `stream_key`, `auth_header`, …) and list them in
+  `redacted_settings_keys`. Never assume a raw token will be printed; never paste secrets
+  into issues. `doctor` is also read-only: it detects a stale portal but never restarts
+  it — `obs-ws repair` is the action.
+- **`obs-rec.state` is synced across surfaces** — `record_action_with` writes
+  `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state` on every successful
+  record start/stop from the CLI, MCP and the HUD, and the Omarchy bar widget watches that
+  file. Still query `obs-ws req GetRecordStatus` for live truth if a request may have raced.
+- **Demo DND never clobbers user DND** — demo start arms `makoctl` DND and creates
+  `<state_dir>/demo-dnd.active`; a stop pulls DND only when that marker exists, so a
+  user-enabled do-not-disturb survives a non-demo recording stop. `obs-rec`, `obs-ws`/MCP
+  and the HUD share the same marker state machine.
+- **Captions are always thermal-gated** — `obs-clip captions` checks `thermal_guard_c`
+  (refuses within 2 °C) before spawning local whisper whether or not `--burn` is passed;
+  only a `--burn` re-encode was gated in earlier waves.
+- **`ws_host` / `ws_port` in `config.toml` are read** — address precedence is
+  `OBS_WS_HOST`/`OBS_WS_PORT` env > `config.toml` `ws_host`/`ws_port` > OBS
+  `config.json` `server_port` > `127.0.0.1:4455`.
+- **`appimage` expands `~/`** — `OBS_APPIMAGE` env > `config.toml` `appimage` (leading
+  `~/` expanded via `$HOME`) > newest `~/Applications/OBS-Studio-Rust-*.AppImage`.
 - **Profile edits only while OBS is closed** — `obs-rust apply-profile` and the HUD's FIX
   VAAPI action refuse while `obs-studio-rust` is running (OBS rewrites `user.ini` and the
   profile files on exit). `apply-profile` backs existing files up to
@@ -53,10 +66,14 @@
 - **Live chapters live in `active-chapters.json`** (state dir) while recording; they move to
   `<stem>.chapters.json` next to the recording on stop, and the active file is removed.
   `autocut`/`bundle` read the sidecar or embedded ffprobe chapters.
-- **Disk guard** — `disk_free_gb`/`disk_low` come from the recordings directory (`videos_dir`);
-  the HUD header chip turns red and the REC button warns/blocks when low. `obs-ws selftest`
-  reports the same disk check plus zero HUD listening sockets.
+- **Disk guard** — `disk_free_gb`/`disk_low` come from the recordings directory
+  (`videos_dir`); below 10 GiB (`DISK_LOW_GB`) `StartRecord` is refused unless explicitly
+  forced (`--force` / `force: true`), and the HUD header chip turns red while REC warns.
+  `obs-ws selftest` reports the same disk check plus zero HUD listening sockets.
 - **`obs-ws mcp` stays 2 tools** — `tools/list` must stay under the 900-byte schema budget
   (`obs-ws selftest` enforces it); add ops to `obs_ctl` and document them in `obs_help`
   rather than adding tools.
+- **Wave 11 HUD fields are optional** — `get_state` may add `sources` and
+  `auto_stop_remaining_s`; `run_action` may add `source_toggle` and `max_minutes` on
+  `record`. The HUD must ignore absent fields and older backends must ignore extra keys.
 

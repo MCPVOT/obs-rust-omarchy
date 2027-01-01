@@ -26,8 +26,9 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 5. Optional: size OBS instantly with `obs-size medium` (no restart), and launch
    `obs-studio-hud` for the live preview, telemetry and clip export dashboard.
 6. Enable Demo DND / close private tabs and notifications so nothing leaks into the recording.
-   `obs-rec --demo` (or the HUD **DEMO DND** toggle) turns on `makoctl` do-not-disturb while
-   recording and always restores it on stop. Mute microphone/other inputs live with
+   `obs-rec --demo` (or the HUD **DEMO DND** toggle) arms `makoctl` do-not-disturb on start,
+   writes the shared `demo-dnd.active` marker, and pulls DND on stop only when that marker
+   exists — user-enabled DND is never clobbered. Mute microphone/other inputs live with
    `obs-ws mute` (list), `obs-ws mute Mic/Aux --on`, or the HUD **Audio Mixer** buttons.
 
 ## 2. Live recording with chapter markers
@@ -51,17 +52,19 @@ Live markers are appended to `<state_dir>/active-chapters.json` (reset on record
 Stop with `SUPER+ALT+O` or `obs_ctl {op:"record", arg:"stop"}`. Recordings save as
 crash-safe `.mkv` (so even a hard crash never corrupts the file); `obs-rec` / the record stop
 path finalizes `<stem>.chapters.json` next to the recording and removes the active sidecar.
-`obs-rec` also writes `<state_dir>/obs-rec.state` for the Omarchy bar widget — HUD/MCP
-toggles do not write that file, so the widget can show a stale dot until the next `obs-rec`
-toggle.
+Every record start/stop path (`record_action_with`: `obs-rec`, `obs-ws`, MCP and the HUD)
+writes `<state_dir>/obs-rec.state` for the Omarchy bar widget, so the widget dot stays in
+sync across all surfaces. `StartRecord` is also refused when `disk_low` is true (under
+10 GiB free in `videos_dir`) unless explicitly forced (`--force` / `force: true`).
 
 ## 3. One-command post-production (`obs-clip`, GPU-accelerated)
 
 `obs-clip` wraps FFmpeg with the matching hardware encoder and a thermal ceiling check
-(`thermal_guard_c` in `config.toml`, default 87 °C — heavy transcodes refuse to start within
+(`thermal_guard_c` in `config.toml`, default 87 °C — heavy work refuses to start within
 2 °C of the limit). The gate is enforced for `web`, `vertical`, `blur`, `sheet`,
-`autocut --web`, `trim --web`, `bundle`, and `captions --burn`; lossless `remux`, lossless
-`autocut`/`trim` and plain `captions` skip it. Never CPU x264 on the main path.
+`autocut --web`, `trim --web`, `bundle`, and `captions` — captions is **always** gated
+before spawning local whisper, with or without `--burn`; only lossless `remux` and lossless
+`autocut`/`trim` skip it. Never CPU x264 on the main path.
 
 ### Showcase bundle (recommended)
 
@@ -100,8 +103,9 @@ obs-clip captions input.mkv --burn       # also → <stem>-captioned.mp4
 
 Whisper binary discovery: `OBS_WHISPER_BIN` env → `whisper_bin` in `config.toml` →
 `whisper-cli` / `whisper-cpp` / `main` on `PATH`. Model: `--model <ggml-*.bin>` →
-`OBS_WHISPER_MODEL` env → `whisper_model` in `config.toml`. The Studio HUD shows a subtle
-`WHISPER READY / MISSING` pill from the same readiness check.
+`OBS_WHISPER_MODEL` env → `whisper_model` in `config.toml`. Paths expand a leading `~/`
+via `$HOME`. The thermal guard runs before whisper starts even without `--burn`. The Studio
+HUD shows a subtle `WHISPER READY / MISSING` pill from the same readiness check.
 
 ## 4. Agent-assisted QA before publishing
 
@@ -120,5 +124,9 @@ one-click `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERT
 `SHEET QA`, inline **TRIM** and **BLUR** drawers, `OPEN FOLDER`, plus a last-output bar whose
 **VIEW SHEET** opens the contact-sheet QA lightbox (filename label, `OPEN FILE`, `× CLOSE`,
 `Esc`) and **OPEN OUTPUT** hands the exported file to `xdg-open`. The HUD also shows the
-**Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`), and blocks font-zoom
-changes while recording because `obs-zoom` restarts OBS.
+**Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`, which also refuses
+`StartRecord` under 10 GiB free unless forced), and blocks font-zoom
+changes while recording because `obs-zoom` restarts OBS. The HUD also prepares the Wave 11
+controls — scene **Sources** visibility toggles, an optional **AUTO-STOP** minute limit, and
+a collapsible **Recent Log** with 1-click **OPEN** — and gracefully ignores those fields when
+the backend is older.

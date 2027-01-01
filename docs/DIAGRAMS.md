@@ -35,17 +35,17 @@ flowchart LR
     AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc] -->|backup + write| ENC
   end
 
-  WS[obs-websocket<br/>127.0.0.1:4455 loopback] -.-> OBS
+  WS[obs-websocket<br/>loopback · env > config.toml ws_host/ws_port > config.json] -.-> OBS
   KEY[Hyprland keybinds] --> CLI[Rust CLI<br/>obs-ws / obs-rec / obs-open / obs-close /<br/>obs-move / obs-zoom / obs-size / obs-clip]
   CLI --> WS
   MCP[obs-ws mcp<br/>obs_ctl + obs_help] --> WS
   HUD[obs-studio-hud<br/>Tauri v2 · in-process IPC · zero ports] --> CLI
-  HUD -->|Audio Mixer mute / Audio Mixer state| WS
-  DISK[disk guard<br/>disk_free_gb · disk_low] --> HUD
+  HUD -->|Audio Mixer mute · Sources visibility| WS
+  DISK[disk guard<br/>disk_free_gb · disk_low < 10 GiB] --> HUD
   HP[Hermes plugin obs-rust] --> CLI
   OB[Omarchy bar widget mcpvot.obs-rust] --> CLI
-  RECSTATE[obs-rec.state] --> OB
-  CLIP[obs-clip bundle / captions] --> MKV
+  RECSTATE[obs-rec.state<br/>written by every record start/stop<br/>record_action_with: CLI · MCP · HUD] --> OB
+  CLIP[obs-clip bundle / captions<br/>captions always thermal-gated] --> MKV
 ```
 
 ## 2. Capture start (sequence: read-only doctor vs repair)
@@ -76,6 +76,7 @@ sequenceDiagram
   OB->>PW: connect stream (BGRA, monitor resolution)
   PW-->>OB: frames at 60fps
   OB->>DOC: source settings saved (RestoreToken)
+  Note over OB,DOC: obs-ws settings (and doctor capture_probe) redact RestoreToken into redacted_settings_keys
   DOC-->>U: preview live, capture width/height non-zero
   Note over OB,P: after any PipeWire restart the token is void and repair + picker runs again
 ```
@@ -100,9 +101,10 @@ stateDiagram-v2
     Audio --> MKV: adv_file_output + active-chapters.json
   }
   note right of Recording
-    Demo DND: makoctl do-not-disturb armed on start, always restored on stop
+    Demo DND: arms makoctl DND + demo-dnd.active marker on start; stop pulls DND only when the marker exists (user DND never clobbered)
     Audio Mixer: obs-ws mute / HUD mute toggles SetInputMute
-    Disk guard: disk_low warns in the HUD header and blocks REC when low
+    Disk guard: disk_low (< 10 GiB free) warns in the HUD header and refuses StartRecord unless forced (--force / force: true)
+    obs-rec.state: record_action_with writes it on every start/stop path (CLI, MCP, HUD)
     Chapters: active-chapters.json lives in the state dir until stop
   end note
   Idle --> [*]: obs-close (ConfirmOnExit=false)
@@ -120,7 +122,7 @@ flowchart LR
   MKV --> SHEET[sheet · contact sheet PNG]
   MKV --> AC[autocut · drop RETAKE chapters]
   MKV --> TRIM[trim · start/end]
-  MKV --> CAP[captions · whisper.cpp SRT / --burn MP4]
+  MKV --> CAP[captions · whisper.cpp SRT / --burn MP4<br/>thermal gate before whisper]
   MKV --> BUN[bundle · autocut + web + sheet + rebased chapters.md]
   AC --> BUN
   GATE[thermal ceiling check<br/>config.toml thermal_guard_c<br/>refuses within 2 °C] -.-> BUN
@@ -130,7 +132,7 @@ flowchart LR
   GATE -.-> SHEET
   GATE -.->|only with --web| AC
   GATE -.->|only with --web| TRIM
-  GATE -.->|only with --burn| CAP
+  GATE -.->|always before whisper| CAP
 ```
 
 ## 5. Tuning lanes (hot paths)

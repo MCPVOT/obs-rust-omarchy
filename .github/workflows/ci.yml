@@ -16,6 +16,65 @@ jobs:
           cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path cli/Cargo.toml
           cargo build --release --manifest-path cli/Cargo.toml
+      - name: MCP JSON-RPC smoke check (2 tools, < 900 bytes)
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+
+          req = (
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+          )
+          proc = subprocess.run(
+              ["./cli/target/release/obs-ws", "mcp"],
+              input=req,
+              text=True,
+              capture_output=True,
+              timeout=20,
+          )
+          if proc.returncode != 0:
+              raise SystemExit(f"obs-ws mcp exited {proc.returncode}: {proc.stderr[:400]}")
+          lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+          by_id = {}
+          for line in lines:
+              msg = json.loads(line)
+              by_id[msg.get("id")] = (line, msg)
+          assert 1 in by_id, "missing initialize response"
+          assert by_id[1][1].get("result", {}).get("serverInfo", {}).get("name") == "obs-rust-mcp", \
+              "initialize did not report obs-rust-mcp"
+          assert 2 in by_id, "missing tools/list response"
+          raw, resp = by_id[2]
+          tools = resp.get("result", {}).get("tools", [])
+          assert len(tools) == 2, f"expected 2 MCP tools, got {len(tools)}"
+          names = sorted(t.get("name") for t in tools)
+          assert names == ["obs_ctl", "obs_help"], f"unexpected MCP tools: {names}"
+          size = len(raw.encode("utf-8"))
+          assert size < 900, f"tools/list is {size} bytes (budget < 900)"
+          print(f"mcp smoke ok: 2 tools, tools/list {size} bytes")
+          PY
+      - name: Studio HUD script syntax + forbidden API guard
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          html = pathlib.Path("studio/index.html").read_text(encoding="utf-8")
+          m = re.search(r"<script>([\s\S]*?)</script>", html)
+          assert m, "studio/index.html has no inline <script> block"
+          pathlib.Path("/tmp/studio-index.js").write_text(m.group(1), encoding="utf-8")
+
+          # Forbidden tokens are assembled so this workflow never quotes them literally.
+          forbidden = {
+              "window." + "prompt": "window prompt is unsupported in WebKitGTK",
+              "fe" + "tch(": "HUD must use zero-port Tauri IPC, not network fetch",
+              ":" + "44" + "56": "stale hardcoded HUD port",
+          }
+          for token, why in forbidden.items():
+              assert token not in html, f"studio/index.html contains {token!r}: {why}"
+          assert not re.search(r"#fff(?:fff)?\b", html, re.I), "studio/index.html must not use pure #fff"
+          assert not re.search(r"pink|purple", html, re.I), "studio/index.html must stay on the Cyan HUD palette"
+          print("studio/index.html guards ok")
+          PY
+          node --check /tmp/studio-index.js
       - name: Hermes plugin (Python) syntax + plugin.yaml
         run: |
           python3 -m py_compile hermes-plugin/__init__.py
@@ -40,7 +99,7 @@ jobs:
       - name: Secret & public-repo leak guard
         run: |
           # --exclude-dir=.github: this workflow file quotes the patterns it forbids.
-          ! grep -rEn "server_password\"?\s*:\s*\"[^\"]+" --exclude-dir=.git --exclude-dir=.github --include="*.json" --include="*.py" --include="*.yaml" --include="*.md" .
+          ! grep -rEn "server_password\"?\s*:\s*\"[^\"]+\"" --exclude-dir=.git --exclude-dir=.github --include="*.json" --include="*.py" --include="*.yaml" --include="*.md" .
           ! grep -rEn "BWS_ACCESS_TOKEN=|HERMES_PROVIDER_|OP_SERVICE_ACCOUNT_TOKEN|PRIVATE KEY-----" --exclude-dir=.git --exclude-dir=.github --include="*" .
           # generic personal-path guard: any /home/<name> other than the /home/user and /home/u placeholders
           ! grep -rnP "/home/(?!user\b|u\b)[a-z]" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target --exclude-dir=node_modules .
@@ -48,3 +107,18 @@ jobs:
       - name: Leaderboard up to date
         run: |
           ./cli/target/release/obs-leaderboard > /tmp/lb.txt && echo "leaderboard table computed ($(wc -l < /tmp/lb.txt) rows)"
+
+  studio-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install WebKitGTK / GTK / Tauri build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Studio HUD fmt + clippy + tests + release build
+        run: |
+          cargo fmt --manifest-path studio-app/Cargo.toml --check
+          cargo clippy --manifest-path studio-app/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path studio-app/Cargo.toml
+          cargo build --release --manifest-path studio-app/Cargo.toml
