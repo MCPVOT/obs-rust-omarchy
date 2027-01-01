@@ -5,24 +5,27 @@
 //! `window.__TAURI__.core.invoke` and calls these four commands:
 //!
 //!   get_state             -> {reachable, ws_address, portal_stale, tctl_c, font_scale,
-//!                             record, stats, current_scene, scenes, capture, whisper_ready}
+//!                             record, stats, current_scene, scenes, capture, audio,
+//!                             disk_free_gb, disk_low, whisper_ready}
 //!   get_preview_data_url  -> "data:image/png;base64,..." (empty string when offline/0x0)
 //!   get_clips             -> {dir, clips:[{name, path, size, modified}]}
 //!   run_action(payload)   -> {ok, detail, error?}
 //!
 //! This crate is only a thin Tauri IPC shell: every helper (WsPool, mako DND,
-//! demo flags, clip args, folder open, whisper readiness) lives in
-//! `obs-rust-cli`'s lib. All blocking work (obs-websocket round trips,
-//! obs-clip VAAPI encodes, hyprctl) runs inside `spawn_blocking` so long
+//! demo flags, clip args, folder open, whisper readiness, audio mute, disk
+//! guard) lives in `obs-rust-cli`'s lib. All blocking work (obs-websocket round
+//! trips, obs-clip VAAPI encodes, hyprctl) runs inside `spawn_blocking` so long
 //! bundles/captions/autocuts never freeze the HUD's event loop. A persistent
-//! obs-websocket connection and a 5-second `tctl_c`/`portal_stale` cache live
-//! in managed state so 2-second HUD polling stays cheap.
+//! obs-websocket connection and a 5-second `tctl_c`/`portal_stale`/
+//! `disk_free_gb` telemetry cache live in managed state so 2-second HUD polling
+//! stays cheap.
 use obs_rust_cli::{
-    base64, chapter_action_with, clip_action_args, demo_dnd_enabled, grab_preview_png, list_clips,
-    open_capture_properties, open_videos_folder, portal_status, record_action_with_demo,
-    repair_session_with, resize_obs_window, run_sibling, scene_action_with, state_snapshot_offline,
-    state_snapshot_with_env, tctl_c, whisper_ready, window_close, window_move, window_open,
-    zoom_obs_font, WsPool,
+    audio_inputs, base64, chapter_action_with, clip_action_args, demo_dnd_enabled, disk_free_gb,
+    disk_low, grab_preview_png, is_transport_error, list_clips, open_capture_properties,
+    open_videos_folder, portal_status, record_action_with_demo, repair_session_with,
+    resize_obs_window, run_sibling, scene_action_with, state_snapshot_offline,
+    state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value, whisper_ready, window_close,
+    window_move, window_open, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -35,6 +38,7 @@ struct EnvCache {
     at: Instant,
     tctl_c: Option<f64>,
     portal_stale: bool,
+    disk_free_gb: Option<f64>,
 }
 
 /// Managed app state: one shared persistent obs-websocket pool + env cache.
@@ -63,23 +67,26 @@ fn cache_fresh(age: Duration) -> bool {
     age < ENV_CACHE_TTL
 }
 
-/// 5-second-cached environment values (`tctl_c`, `portal_stale`).
-fn env_cache(state: &AppState) -> (Option<f64>, bool) {
+/// 5-second-cached telemetry (`tctl_c`, `portal_stale`, `disk_free_gb`) so HUD
+/// polling triggers zero extra I/O per request inside the TTL.
+fn env_cache(state: &AppState) -> (Option<f64>, bool, Option<f64>) {
     let mut guard = state.env.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = guard.as_ref() {
         if cache_fresh(c.at.elapsed()) {
-            return (c.tctl_c, c.portal_stale);
+            return (c.tctl_c, c.portal_stale, c.disk_free_gb);
         }
     }
     let portal = portal_status();
     let tctl = tctl_c();
+    let disk = disk_free_gb();
     let stale = portal.stale();
     *guard = Some(EnvCache {
         at: Instant::now(),
         tctl_c: tctl,
         portal_stale: stale,
+        disk_free_gb: disk,
     });
-    (tctl, stale)
+    (tctl, stale, disk)
 }
 
 fn preview_data_url(png: &[u8]) -> String {
@@ -94,21 +101,57 @@ fn with_whisper_ready(mut snapshot: Value) -> Value {
     snapshot
 }
 
+/// Attach the audio mixer array (`[{name, kind, muted}]`, empty when offline).
+fn with_audio(mut snapshot: Value, audio: Vec<Value>) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("audio".into(), json!(audio));
+    }
+    snapshot
+}
+
+/// Attach cached disk-space telemetry (`disk_free_gb`, `disk_low`) to a snapshot.
+fn with_disk_status(mut snapshot: Value, disk_free_gb: Option<f64>) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("disk_free_gb".into(), json!(disk_free_gb));
+        obj.insert("disk_low".into(), json!(disk_low(disk_free_gb)));
+    }
+    snapshot
+}
+
+/// Parse the optional `muted` boolean from a mute action payload.
+fn parse_mute_flag(v: &Value) -> Result<Option<bool>, String> {
+    match v.get("muted") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::String(s)) => Ok(Some(truthy_value(s))),
+        Some(Value::Number(n)) => Ok(Some(n.as_i64() == Some(1))),
+        Some(_) => Err("mute `muted` must be a boolean".into()),
+    }
+}
+
 /* ---------------- IPC commands (all async, blocking work off the UI thread) ---------------- */
 
 #[tauri::command]
 async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (tctl, stale) = env_cache(&state);
-        let snapshot = match state
-            .ws
-            .with_ws(|ws| state_snapshot_with_env(ws, stale, tctl))
-        {
+        let (tctl, stale, disk) = env_cache(&state);
+        let snapshot = match state.ws.with_ws(|ws| {
+            let mut snap = state_snapshot_with_env(ws, stale, tctl)?;
+            let audio = match audio_inputs(ws) {
+                Ok(a) => a,
+                Err(e) if is_transport_error(&e) => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("audio".into(), json!(audio));
+            }
+            Ok(snap)
+        }) {
             Ok(v) => v,
-            Err(_) => state_snapshot_offline(stale, tctl),
+            Err(_) => with_audio(state_snapshot_offline(stale, tctl), Vec::new()),
         };
-        with_whisper_ready(snapshot)
+        with_disk_status(with_whisper_ready(snapshot), disk)
     })
     .await
     .map_err(|e| format!("get_state task failed: {e}"))
@@ -226,6 +269,20 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                 outcome_from_value(state.ws.with_ws(|ws| chapter_action_with(ws, label.trim())))
             }
             None => ActionOutcome::BadRequest("chapter requires a non-empty `label`".into()),
+        },
+        "mute" => match s("input").filter(|n| !n.trim().is_empty()) {
+            Some(input) => {
+                let muted = match parse_mute_flag(v) {
+                    Ok(m) => m,
+                    Err(e) => return ActionOutcome::BadRequest(e),
+                };
+                outcome_from_value(
+                    state
+                        .ws
+                        .with_ws(|ws| toggle_input_mute(ws, input.trim(), muted)),
+                )
+            }
+            None => ActionOutcome::BadRequest("mute requires a non-empty `input`".into()),
         },
         "repair" => match state.ws.with_ws(|ws| repair_session_with(ws, true)) {
             Ok(v) => ActionOutcome::Ok(v.to_string()),
@@ -354,6 +411,67 @@ mod tests {
         assert_eq!(v["reachable"], false);
         assert!(v["record"].is_object());
         assert!(v["capture"].is_object());
+    }
+
+    #[test]
+    fn state_snapshot_carries_audio_and_disk_telemetry() {
+        let offline = with_disk_status(
+            with_whisper_ready(with_audio(state_snapshot_offline(false, None), Vec::new())),
+            Some(42.5),
+        );
+        assert_eq!(offline["audio"], json!([]));
+        assert_eq!(offline["disk_free_gb"], 42.5);
+        assert_eq!(offline["disk_low"], false);
+        assert!(offline["whisper_ready"].is_boolean());
+
+        let audio = vec![json!({
+            "name": "Mic/Aux",
+            "kind": "pulse_input_capture",
+            "muted": true
+        })];
+        let with_mic = with_disk_status(
+            with_audio(state_snapshot_offline(false, None), audio),
+            Some(9.9),
+        );
+        assert_eq!(with_mic["audio"][0]["name"], "Mic/Aux");
+        assert_eq!(with_mic["audio"][0]["kind"], "pulse_input_capture");
+        assert_eq!(with_mic["audio"][0]["muted"], true);
+        assert_eq!(with_mic["disk_free_gb"], 9.9);
+        assert_eq!(with_mic["disk_low"], true);
+
+        let unknown = with_disk_status(state_snapshot_offline(true, None), None);
+        assert_eq!(unknown["disk_free_gb"], Value::Null);
+        assert_eq!(unknown["disk_low"], false);
+    }
+
+    #[test]
+    fn mute_action_validates_payload_without_touching_obs() {
+        let state = AppState::default();
+        let bad = |payload: Value, needle: &str| match dispatch_action(&state, &payload) {
+            ActionOutcome::BadRequest(e) => {
+                assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+            }
+            _ => panic!("expected bad request for {payload}"),
+        };
+        bad(json!({"action": "mute"}), "mute requires");
+        bad(json!({"action": "mute", "input": "  "}), "mute requires");
+        bad(
+            json!({"action": "mute", "input": "Mic/Aux", "muted": {"bad": 1}}),
+            "must be a boolean",
+        );
+
+        assert_eq!(parse_mute_flag(&json!({})).unwrap(), None);
+        assert_eq!(parse_mute_flag(&json!({"muted": null})).unwrap(), None);
+        assert_eq!(
+            parse_mute_flag(&json!({"muted": true})).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_mute_flag(&json!({"muted": "false"})).unwrap(),
+            Some(false)
+        );
+        assert_eq!(parse_mute_flag(&json!({"muted": 1})).unwrap(), Some(true));
+        assert_eq!(parse_mute_flag(&json!({"muted": 0})).unwrap(), Some(false));
     }
 
     #[test]

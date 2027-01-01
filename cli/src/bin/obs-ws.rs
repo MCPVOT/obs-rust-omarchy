@@ -1,22 +1,24 @@
 //! obs-ws — obs-websocket v5 CLI for OBS-Studio-Rust (localhost, auth from plugin config).
 //! Usage: obs-ws [info|list|settings [input]|props [input]|toggle-record|start-record|
-//!        stop-record|chapter <label>|pause|scene [name]|req <Type> [json]|doctor|
-//!        repair|preview [out.png]|mcp [--full]]
+//!        stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|
+//!        req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]
 //!
 //! Every subcommand prints the full JSON response and exits non-zero when the
 //! request fails (`requestStatus.result == false`, transport error, bad JSON).
 use obs_rust_cli::{
-    base64, chapter_action_with, clip_action_args, config_get, config_path, demo_dnd_enabled,
-    env_nonempty, expand_tilde, grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error,
-    launcher_path, obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running, obs_window,
-    obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
-    record_action_with_demo, repair_session, repair_session_with, resize_obs_window,
-    resolve_capture_input, run_sibling, scene_action_with, spawn_hud, state_dir,
-    state_snapshot_with, window_close, window_move, window_open, zoom_obs_font, Ws,
+    audio_inputs, base64, chapter_action_with, clip_action_args, config_get, config_path,
+    demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty, expand_tilde, grab_preview_png,
+    hypr_env, hypr_json, ini_get, is_transport_error, launcher_path, obs_config_dir, obs_ok as ok,
+    obs_pids, obs_req as req, obs_running, obs_window, obs_window_address, obs_ws_addr,
+    obs_ws_config_path, obs_ws_public_config, portal_status, record_action_with_demo,
+    repair_session, repair_session_with, resize_obs_window, resolve_capture_input, run_sibling,
+    scene_action_with, spawn_hud, state_dir, state_snapshot_with, toggle_input_mute,
+    truncate_chars, window_close, window_move, window_open, zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
@@ -248,6 +250,60 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                 }
             }
         },
+        "mute" => {
+            let mut input: Option<String> = None;
+            let mut on = false;
+            let mut off = false;
+            for a in args.iter().skip(2) {
+                match a.as_str() {
+                    "--on" => on = true,
+                    "--off" => off = true,
+                    other if other.starts_with('-') => {
+                        eprintln!("obs-ws: unknown mute flag {other}");
+                        return Ok(2);
+                    }
+                    other => {
+                        if input.is_some() {
+                            eprintln!("obs-ws: mute takes at most one input name");
+                            return Ok(2);
+                        }
+                        input = Some(other.to_string());
+                    }
+                }
+            }
+            if on && off {
+                eprintln!("obs-ws: mute --on and --off are mutually exclusive");
+                return Ok(2);
+            }
+            match input {
+                None => {
+                    if on || off {
+                        eprintln!("obs-ws: mute --on/--off requires an input name");
+                        return Ok(2);
+                    }
+                    let audio = audio_inputs(ws)?;
+                    println!("{}", pretty(&json!(audio)));
+                    Ok(0)
+                }
+                Some(name) => {
+                    let muted = if on {
+                        Some(true)
+                    } else if off {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let r = toggle_input_mute(ws, &name, muted)?;
+                    println!("{}", pretty(&r));
+                    if ok(&r) {
+                        Ok(0)
+                    } else {
+                        failed("mute", &r);
+                        Ok(1)
+                    }
+                }
+            }
+        }
         "req" => {
             let ty = args.get(2).map(String::as_str).unwrap_or("GetVersion");
             let data: Value = match args.get(3) {
@@ -623,6 +679,9 @@ fn doctor_json(ws: Option<&mut Ws>, connect_error: Option<String>, input: Option
     doc.insert("obs_process".into(), obs_process_probe());
     doc.insert("env".into(), env_probe());
     doc.insert("paths".into(), paths_probe());
+    let free_gb = disk_free_gb();
+    doc.insert("disk_free_gb".into(), json!(free_gb));
+    doc.insert("disk_low".into(), json!(disk_low(free_gb)));
 
     Value::Object(doc)
 }
@@ -638,6 +697,270 @@ fn doctor(input: Option<&str>) -> i32 {
         .unwrap_or(false);
     println!("{}", pretty(&value));
     if reachable {
+        0
+    } else {
+        1
+    }
+}
+
+/* ---------------- selftest ---------------- */
+
+const HUD_HTTP_PORT: u16 = 4456;
+const MCP_SCHEMA_LIMIT: usize = 900;
+
+/// Count LISTEN sockets (state `0A`) bound to `port` in /proc/net/tcp[6] text.
+pub fn count_listening_port(proc_net_tcp: &str, port: u16) -> usize {
+    let hex_port = format!("{port:04X}");
+    proc_net_tcp
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 || !cols[3].eq_ignore_ascii_case("0A") {
+                return false;
+            }
+            cols[1]
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.eq_ignore_ascii_case(&hex_port))
+        })
+        .count()
+}
+
+/// Listening sockets on the HUD HTTP port (:4456) across tcp + tcp6.
+pub fn hud_listening_sockets() -> usize {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .map(|text| count_listening_port(&text, HUD_HTTP_PORT))
+        .sum()
+}
+
+struct SelftestCheck {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+fn selftest_scorecard(
+    checks: &[SelftestCheck],
+    mcp_schema_bytes: Option<usize>,
+    disk_free_gb: Option<f64>,
+    zero_hud_ports: bool,
+) -> Value {
+    let ok = !checks.is_empty() && checks.iter().all(|c| c.ok);
+    let list: Vec<Value> = checks
+        .iter()
+        .map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail}))
+        .collect();
+    json!({
+        "ok": ok,
+        "checks": list,
+        "mcp_schema_bytes": mcp_schema_bytes,
+        "disk_free_gb": disk_free_gb,
+        "zero_hud_ports": zero_hud_ports,
+    })
+}
+
+fn check_setup_dry_run() -> Result<String, String> {
+    let (success, text) = run_sibling("obs-rust", &["setup", "--dry-run"])?;
+    if !success {
+        return Err(format!(
+            "obs-rust setup --dry-run exited non-zero: {}",
+            truncate_chars(&text, 160)
+        ));
+    }
+    let v: Value = serde_json::from_str(text.trim()).map_err(|e| format!("invalid JSON: {e}"))?;
+    for key in ["portal_dropin_active", "hud_binary_present", "mcp_ready"] {
+        if !v.get(key).is_some_and(|x| x.is_boolean()) {
+            return Err(format!("missing boolean `{key}`"));
+        }
+    }
+    Ok(format!(
+        "portal_dropin_active={} hud_binary_present={} mcp_ready={}",
+        v["portal_dropin_active"], v["hud_binary_present"], v["mcp_ready"]
+    ))
+}
+
+struct McpProbe {
+    schema_bytes: usize,
+    tool_count: usize,
+    has_ctl: bool,
+    has_help: bool,
+    initialized: bool,
+    help_ok: bool,
+}
+
+fn probe_mcp_stdio() -> Result<McpProbe, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child = Command::new(&exe)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn {} mcp: {e}", exe.display()))?;
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"obs_help\",\"arguments\":{}}}\n"
+    );
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("mcp stdin write: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("mcp wait: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut probe = McpProbe {
+        schema_bytes: 0,
+        tool_count: 0,
+        has_ctl: false,
+        has_help: false,
+        initialized: false,
+        help_ok: false,
+    };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("mcp returned non-JSON line: {e}"))?;
+        match v.get("id").and_then(|x| x.as_u64()) {
+            Some(1) => {
+                probe.initialized = v
+                    .pointer("/result/serverInfo/name")
+                    .and_then(|x| x.as_str())
+                    == Some(MCP_SERVER_NAME);
+            }
+            Some(2) => {
+                probe.schema_bytes = line.len();
+                if let Some(tools) = v.pointer("/result/tools").and_then(|x| x.as_array()) {
+                    probe.tool_count = tools.len();
+                    for t in tools {
+                        match t.get("name").and_then(|x| x.as_str()) {
+                            Some("obs_ctl") => probe.has_ctl = true,
+                            Some("obs_help") => probe.has_help = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some(3) => {
+                let t = v
+                    .pointer("/result/content/0/text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                probe.help_ok = v.get("error").is_none() && t.contains("obs_ctl");
+            }
+            _ => {}
+        }
+    }
+    Ok(probe)
+}
+
+fn selftest() -> i32 {
+    let mut checks: Vec<SelftestCheck> = Vec::new();
+
+    // 1. obs-rust setup --dry-run
+    let (ok1, detail1) = match check_setup_dry_run() {
+        Ok(d) => (true, d),
+        Err(e) => (false, e),
+    };
+    checks.push(SelftestCheck {
+        name: "setup_dry_run",
+        ok: ok1,
+        detail: detail1,
+    });
+
+    // 2. obs-ws mcp piped initialize + tools/list + obs_help
+    let mut mcp_schema_bytes: Option<usize> = None;
+    let (ok2, detail2) = match probe_mcp_stdio() {
+        Ok(p) => {
+            mcp_schema_bytes = Some(p.schema_bytes);
+            let mut errs: Vec<String> = Vec::new();
+            if !p.initialized {
+                errs.push("initialize failed".into());
+            }
+            if p.tool_count != 2 {
+                errs.push(format!("tool count {} != 2", p.tool_count));
+            }
+            if p.schema_bytes >= MCP_SCHEMA_LIMIT {
+                errs.push(format!(
+                    "tools/list {} bytes >= {MCP_SCHEMA_LIMIT}",
+                    p.schema_bytes
+                ));
+            }
+            if !p.has_ctl || !p.has_help {
+                errs.push("missing obs_ctl/obs_help".into());
+            }
+            if !p.help_ok {
+                errs.push("obs_help failed".into());
+            }
+            if errs.is_empty() {
+                (
+                    true,
+                    format!("2 tools, tools/list {} bytes, obs_help ok", p.schema_bytes),
+                )
+            } else {
+                (false, errs.join("; "))
+            }
+        }
+        Err(e) => (false, e),
+    };
+    checks.push(SelftestCheck {
+        name: "mcp_stdio",
+        ok: ok2,
+        detail: detail2,
+    });
+
+    // 3. obs-clip list
+    let (ok3, detail3) = match run_sibling("obs-clip", &["list"]) {
+        Ok((true, text)) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(_) => (true, "exit 0, JSON valid".to_string()),
+            Err(e) => (false, format!("invalid JSON: {e}")),
+        },
+        Ok((false, text)) => (
+            false,
+            format!(
+                "obs-clip list exited non-zero: {}",
+                truncate_chars(&text, 160)
+            ),
+        ),
+        Err(e) => (false, e),
+    };
+    checks.push(SelftestCheck {
+        name: "clip_list",
+        ok: ok3,
+        detail: detail3,
+    });
+
+    // 4. disk_free_gb readable
+    let disk = disk_free_gb();
+    let (ok4, detail4) = match disk {
+        Some(gb) => (
+            true,
+            format!("{gb:.1} GiB free (low={})", disk_low(Some(gb))),
+        ),
+        None => (false, "df -PB1 failed or unparseable".to_string()),
+    };
+    checks.push(SelftestCheck {
+        name: "disk_free",
+        ok: ok4,
+        detail: detail4,
+    });
+
+    // 5. zero listening HUD HTTP sockets on :4456
+    let hud_sockets = hud_listening_sockets();
+    let zero_hud_ports = hud_sockets == 0;
+    checks.push(SelftestCheck {
+        name: "hud_port_free",
+        ok: zero_hud_ports,
+        detail: format!("{hud_sockets} listening socket(s) on :{HUD_HTTP_PORT}"),
+    });
+
+    let card = selftest_scorecard(&checks, mcp_schema_bytes, disk, zero_hud_ports);
+    let all_ok = card["ok"].as_bool().unwrap_or(false);
+    println!("{card}");
+    if all_ok {
         0
     } else {
         1
@@ -661,14 +984,16 @@ const MCP_PROTOCOL: &str = "2024-11-05";
 const MCP_SERVER_NAME: &str = "obs-rust-mcp";
 const MCP_SERVER_VERSION: &str = "0.2.0";
 
-const OBS_CTL_DESC: &str = "OBS control: status, doctor, repair, record, pause, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
+const OBS_CTL_DESC: &str = "OBS control: status, audio, doctor, repair, record, pause, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
 const OBS_HELP_DESC: &str = "Show terse obs_ctl usage and examples.";
 
 const OBS_HELP: &str = "\
 obs_ctl — one dispatcher for OBS-Studio-Rust. Args: {op, arg?, args?}
 ops:
-  status                     JSON snapshot (reachable, record, stats, scene, capture)
-  doctor                     diagnostics (portal staleness, capture, GPU, paths)
+  status                     JSON snapshot (reachable, record, stats, scene, capture, audio, disk)
+  audio [name]               list audio inputs + mute states (omit arg); mute/unmute input
+                             (arg) with args {muted:true|false}, omitted toggles
+  doctor                     diagnostics (portal staleness, capture, GPU, paths, disk)
   repair                     restart stale portal, fit capture, open picker if 0x0
   record [start|stop|toggle] recording control (arg defaults to toggle;
                              args {demo:true} toggles mako DND with the recording)
@@ -684,6 +1009,8 @@ ops:
                                     vertical? (bundle bool), burn? (captions bool), model? (captions path)}
 examples:
   {op:\"status\"}
+  {op:\"audio\"}
+  {op:\"audio\", arg:\"Mic/Aux\", args:{muted:true}}
   {op:\"record\", arg:\"start\"}
   {op:\"scene\", arg:\"Demo\"}
   {op:\"chapter\", arg:\"intro\"}
@@ -704,6 +1031,20 @@ fn arg_str(args: &Value, key: &str) -> Option<String> {
         Some(Value::Number(n)) => Some(n.to_string()),
         Some(Value::Bool(b)) => Some(b.to_string()),
         _ => None,
+    }
+}
+
+/// Optional boolean flag for mute ops: absent/null -> None (toggle).
+fn parse_mute_arg(v: &Value, key: &str) -> Result<Option<bool>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::String(s)) => Ok(Some(matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ))),
+        Some(Value::Number(n)) => Ok(Some(n.as_i64() == Some(1))),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
     }
 }
 
@@ -757,6 +1098,7 @@ impl McpSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CtlOp {
     Status,
+    Audio,
     Doctor,
     Repair,
     Record,
@@ -771,6 +1113,7 @@ enum CtlOp {
 fn ctl_op(op: &str) -> Option<CtlOp> {
     match op.trim().to_lowercase().as_str() {
         "status" => Some(CtlOp::Status),
+        "audio" => Some(CtlOp::Audio),
         "doctor" => Some(CtlOp::Doctor),
         "repair" => Some(CtlOp::Repair),
         "record" => Some(CtlOp::Record),
@@ -873,7 +1216,7 @@ fn mcp_tools(full: bool) -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["status", "doctor", "repair", "record", "pause", "scene", "chapter", "preview", "window", "clip"]
+                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "scene", "chapter", "preview", "window", "clip"]
                     },
                     "arg": {"type": "string"},
                     "args": {"type": "object"}
@@ -1009,6 +1352,15 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
     let sub = args.get("args").cloned().unwrap_or(Value::Null);
     match op {
         CtlOp::Status => session.with_ws(state_snapshot_with).map(|v| v.to_string()),
+        CtlOp::Audio => match arg.filter(|a| !a.trim().is_empty()) {
+            None => session.with_ws(audio_inputs).map(|v| json!(v).to_string()),
+            Some(name) => {
+                let muted = parse_mute_arg(&sub, "muted")?;
+                session
+                    .with_ws(|ws| toggle_input_mute(ws, &name, muted))
+                    .map(|v| v.to_string())
+            }
+        },
         CtlOp::Doctor => Ok(mcp_doctor(session)),
         CtlOp::Repair => session
             .with_ws(|ws| repair_session_with(ws, true))
@@ -1221,14 +1573,17 @@ fn mcp_main(full: bool) -> i32 {
 }
 
 const USAGE: &str = "usage: obs-ws [info|list|settings [input]|props [input]|toggle-record|\n\
-       start-record|stop-record|chapter <label>|pause|scene [name]|req <Type> [json]|doctor|\n\
-       repair|preview [out.png]|mcp [--full]]";
+       start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|\n\
+       req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("info");
     if cmd == "doctor" {
         std::process::exit(doctor(args.get(2).map(String::as_str)));
+    }
+    if cmd == "selftest" {
+        std::process::exit(selftest());
     }
     if cmd == "repair" {
         match repair_session(true) {
@@ -1358,9 +1713,25 @@ mod tests {
         }
         let ctl = &tools[0];
         let props = &ctl["inputSchema"]["properties"];
-        assert!(props["op"]["enum"].as_array().unwrap().len() == 10);
+        assert!(props["op"]["enum"].as_array().unwrap().len() == 11);
+        assert!(props["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("audio")));
         assert!(props["arg"].is_object());
         assert!(props["args"].is_object());
+
+        let raw = mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            false,
+            &mut McpSession::new(),
+        )
+        .unwrap();
+        assert!(
+            raw.len() < 900,
+            "tools/list response is {} bytes (limit 900)",
+            raw.len()
+        );
     }
 
     #[test]
@@ -1410,6 +1781,7 @@ mod tests {
     #[test]
     fn mcp_obs_ctl_dispatches_every_op() {
         assert_eq!(ctl_op("status"), Some(CtlOp::Status));
+        assert_eq!(ctl_op("audio"), Some(CtlOp::Audio));
         assert_eq!(ctl_op("doctor"), Some(CtlOp::Doctor));
         assert_eq!(ctl_op("repair"), Some(CtlOp::Repair));
         assert_eq!(ctl_op("record"), Some(CtlOp::Record));
@@ -1438,6 +1810,25 @@ mod tests {
         let err = mcp_ctl(&mut session, &json!({"op": "window", "arg": "bogus"})).unwrap_err();
         assert!(err.contains("unknown window action"));
         assert!(err.contains("hud"));
+        let err = mcp_ctl(
+            &mut session,
+            &json!({"op": "audio", "arg": "Mic/Aux", "args": {"muted": {"bad": 1}}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("must be a boolean"));
+        assert_eq!(
+            parse_mute_arg(&json!({"muted": true}), "muted").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_mute_arg(&json!({"muted": "off"}), "muted").unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            parse_mute_arg(&json!({"muted": 0}), "muted").unwrap(),
+            Some(false)
+        );
+        assert_eq!(parse_mute_arg(&json!({}), "muted").unwrap(), None);
         // `demo` is read from the nested args object (or config); demo:true always enables it.
         let call = json!({"op": "record", "args": {"demo": true}});
         let sub = call.get("args").cloned().unwrap();
@@ -1623,5 +2014,55 @@ mod tests {
         png.extend_from_slice(&540u32.to_be_bytes());
         assert_eq!(png_dimensions(&png), (960, 540));
         assert_eq!(png_dimensions(b"not a png"), (0, 0));
+    }
+
+    #[test]
+    fn proc_net_tcp_parser_counts_listening_port() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1168 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:1168 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 101 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:1169 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 102 1 0000000000000000 100 0 0 10 0
+   3: 00000000000000000000000000000000:1168 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 103 1 0000000000000000 100 0 0 10 0
+";
+        // 0x1168 == 4456: one IPv4 + one IPv6 LISTEN socket; state 01 is not listening.
+        assert_eq!(count_listening_port(sample, 4456), 2);
+        assert_eq!(count_listening_port(sample, 4457), 1);
+        assert_eq!(count_listening_port(sample, 4455), 0);
+        assert_eq!(count_listening_port("", 4456), 0);
+        assert_eq!(count_listening_port("header\n", 4456), 0);
+        assert_eq!(HUD_HTTP_PORT, 4456);
+        assert_eq!(format!("{:04X}", HUD_HTTP_PORT), "1168");
+    }
+
+    #[test]
+    fn selftest_scorecard_aggregates_checks() {
+        let mk = |name: &'static str, ok: bool| SelftestCheck {
+            name,
+            ok,
+            detail: String::new(),
+        };
+        let all_ok = selftest_scorecard(
+            &[mk("a", true), mk("b", true)],
+            Some(589),
+            Some(1436.2),
+            true,
+        );
+        assert_eq!(all_ok["ok"], true);
+        assert_eq!(all_ok["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(all_ok["mcp_schema_bytes"], 589);
+        assert_eq!(all_ok["disk_free_gb"], 1436.2);
+        assert_eq!(all_ok["zero_hud_ports"], true);
+
+        let failed = selftest_scorecard(&[mk("a", true), mk("b", false)], Some(1200), None, false);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["checks"][0]["ok"], true);
+        assert_eq!(failed["checks"][1]["ok"], false);
+        assert_eq!(failed["checks"][1]["name"], "b");
+        assert_eq!(failed["disk_free_gb"], Value::Null);
+        assert_eq!(failed["zero_hud_ports"], false);
+
+        let empty = selftest_scorecard(&[], None, None, true);
+        assert_eq!(empty["ok"], false);
     }
 }

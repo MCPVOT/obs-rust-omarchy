@@ -1097,6 +1097,48 @@ pub fn videos_dir() -> PathBuf {
     }
 }
 
+/* ---------------- disk-space guard ---------------- */
+
+/// Below this many GiB free on `videos_dir`, recordings risk filling the disk.
+pub const DISK_LOW_GB: f64 = 10.0;
+
+/// Parse available bytes from `df -PB1` output (last data line, `Available`).
+/// POSIX `df -P` may wrap a long filesystem name onto its own line: that data
+/// line then has 5 columns (blocks used avail capacity mount) instead of 6.
+pub fn parse_df_avail_bytes(out: &str) -> Option<u64> {
+    let line = out.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let avail = match cols.len() {
+        n if n >= 6 => cols[3],
+        5 => cols[2],
+        _ => return None,
+    };
+    avail.parse::<u64>().ok()
+}
+
+/// Bytes -> GiB rounded to one decimal (`df -PB1` reports 1-byte blocks).
+pub fn bytes_to_gb(bytes: u64) -> f64 {
+    ((bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0
+}
+
+/// True when the free-space reading is known and below [`DISK_LOW_GB`].
+pub fn disk_low(disk_free_gb: Option<f64>) -> bool {
+    disk_free_gb.is_some_and(|gb| gb < DISK_LOW_GB)
+}
+
+/// Free GiB (1 decimal) on [`videos_dir`], read via `df -PB1` (zero extra crates).
+pub fn disk_free_gb() -> Option<f64> {
+    let dir = videos_dir();
+    let out = Command::new("df")
+        .args(["-PB1", &dir.to_string_lossy()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_avail_bytes(&String::from_utf8_lossy(&out.stdout)).map(bytes_to_gb)
+}
+
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1248,6 +1290,139 @@ pub fn first_kind_input(ws: &mut Ws, kind: &str) -> Result<Option<String>, Strin
         .and_then(|n| n.as_str())
         .map(String::from);
     Ok(found)
+}
+
+/* ---------------- audio mixer helpers ---------------- */
+
+/// Input kinds considered audio sources (Pulse/PipeWire/ALSA/audio capture).
+/// Video/screen/window/image capture kinds are excluded even when they share
+/// a backend marker with audio (e.g. `pipewire-screen-capture-source`).
+pub fn is_audio_input_kind(kind: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return false;
+    }
+    const NON_AUDIO: [&str; 9] = [
+        "video",
+        "screen",
+        "display",
+        "window",
+        "image",
+        "slideshow",
+        "camera",
+        "v4l2",
+        "browser",
+    ];
+    if NON_AUDIO.iter().any(|m| k.contains(m)) {
+        return false;
+    }
+    const AUDIO: [&str; 9] = [
+        "pulse",
+        "pipewire",
+        "alsa",
+        "audio",
+        "sound",
+        "wasapi",
+        "coreaudio",
+        "sndio",
+        "jack",
+    ];
+    AUDIO.iter().any(|m| k.contains(m))
+}
+
+/// Extract `(inputName, inputKind)` pairs for audio inputs from a GetInputList response.
+pub fn audio_inputs_from_list(list_response: &serde_json::Value) -> Vec<(String, String)> {
+    list_response
+        .pointer("/responseData/inputs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|inp| {
+                    let name = inp
+                        .get("inputName")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)?
+                        .to_string();
+                    let kind = inp
+                        .get("inputKind")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if name.is_empty() || !is_audio_input_kind(&kind) {
+                        return None;
+                    }
+                    Some((name, kind))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Query OBS for audio inputs and their mute state: `[{name, kind, muted}]`.
+pub fn audio_inputs(ws: &mut Ws) -> Result<Vec<serde_json::Value>, String> {
+    let list = obs_req(ws, "GetInputList", serde_json::json!({}))?;
+    if !obs_ok(&list) {
+        return Err(format!(
+            "GetInputList failed: {}",
+            obs_request_status(&list)
+        ));
+    }
+    let mut out = Vec::new();
+    for (name, kind) in audio_inputs_from_list(&list) {
+        let r = obs_req(ws, "GetInputMute", serde_json::json!({"inputName": name}))?;
+        let muted = r
+            .pointer("/responseData/inputMuted")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        out.push(serde_json::json!({
+            "name": name,
+            "kind": kind,
+            "muted": muted,
+        }));
+    }
+    Ok(out)
+}
+
+/// Mute/unmute an input explicitly (`Some(bool)`, SetInputMute) or toggle it
+/// (`None`, ToggleInputMute); reports the resulting mute state.
+pub fn toggle_input_mute(
+    ws: &mut Ws,
+    input_name: &str,
+    muted: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let name = input_name.trim();
+    if name.is_empty() {
+        return Err("mute requires a non-empty input name".into());
+    }
+    let (ty, data) = match muted {
+        Some(m) => (
+            "SetInputMute",
+            serde_json::json!({"inputName": name, "inputMuted": m}),
+        ),
+        None => ("ToggleInputMute", serde_json::json!({"inputName": name})),
+    };
+    let r = obs_req(ws, ty, data)?;
+    let ok = obs_ok(&r);
+    let mut state = r
+        .pointer("/responseData/inputMuted")
+        .and_then(|x| x.as_bool());
+    if ok && state.is_none() {
+        if let Ok(g) = obs_req(ws, "GetInputMute", serde_json::json!({"inputName": name})) {
+            if obs_ok(&g) {
+                state = g
+                    .pointer("/responseData/inputMuted")
+                    .and_then(|x| x.as_bool());
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": ok,
+        "action": ty,
+        "requestType": ty,
+        "input": name,
+        "muted": state,
+        "requestStatus": obs_request_status(&r),
+    }))
 }
 
 pub fn resolve_capture_input(
@@ -2844,6 +3019,85 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     fn toml_kv_escapes() {
         let m = parse_toml_kv("k = \"a\\tb\\nc\"\n");
         assert_eq!(m.get("k").map(String::as_str), Some("a\tb\nc"));
+    }
+
+    #[test]
+    fn df_output_parses_available_bytes() {
+        let normal = "Filesystem    1-blocks        Used   Available Capacity Mounted on\n/dev/mapper/root 2000000000000 450000000000 1550000000000 23% /home\n";
+        assert_eq!(parse_df_avail_bytes(normal), Some(1_550_000_000_000));
+
+        // POSIX `df -P` line-wraps a long filesystem name: its data line has 5 columns.
+        let wrapped = "Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/mapper/very-long-volume-name\n2000000000000 450000000000 900000000 23% /home\n";
+        assert_eq!(parse_df_avail_bytes(wrapped), Some(900_000_000));
+
+        assert_eq!(parse_df_avail_bytes(""), None);
+        assert_eq!(
+            parse_df_avail_bytes("Filesystem 1-blocks Used Available\n"),
+            None
+        );
+        assert_eq!(
+            parse_df_avail_bytes(
+                "Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/x 1 2 nope 3% /home"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn disk_free_rounds_to_one_decimal_and_flags_low_threshold() {
+        assert_eq!(bytes_to_gb(1_073_741_824), 1.0);
+        assert_eq!(bytes_to_gb(1_610_612_736), 1.5);
+        assert_eq!(bytes_to_gb(0), 0.0);
+        assert_eq!(bytes_to_gb(1_550_000_000_000), 1443.5);
+
+        assert_eq!(DISK_LOW_GB, 10.0);
+        assert!(disk_low(Some(0.0)));
+        assert!(disk_low(Some(9.9)));
+        assert!(disk_low(Some(9.99)));
+        assert!(!disk_low(Some(10.0)));
+        assert!(!disk_low(Some(10.1)));
+        assert!(!disk_low(Some(1436.2)));
+        assert!(!disk_low(None));
+    }
+
+    #[test]
+    fn audio_input_kinds_filter_and_parse() {
+        assert!(is_audio_input_kind("pulse_input_capture"));
+        assert!(is_audio_input_kind("pulse_output_capture"));
+        assert!(is_audio_input_kind("alsa_input_capture"));
+        assert!(is_audio_input_kind("pipewire_audio_capture"));
+        assert!(is_audio_input_kind("wasapi_input_capture"));
+        assert!(is_audio_input_kind("  Pulse_Input_Capture "));
+        assert!(!is_audio_input_kind(""));
+        assert!(!is_audio_input_kind("pipewire-screen-capture-source"));
+        assert!(!is_audio_input_kind("v4l2_input"));
+        assert!(!is_audio_input_kind("image_source"));
+        assert!(!is_audio_input_kind("browser_source"));
+
+        let list = serde_json::json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {
+                "inputs": [
+                    {"inputName": "Mic/Aux", "inputKind": "pulse_input_capture"},
+                    {"inputName": "Screen Capture DP-1", "inputKind": "pipewire-screen-capture-source"},
+                    {"inputName": "Desktop Audio", "inputKind": "pulse_output_capture"},
+                    {"inputName": "", "inputKind": "alsa_input_capture"},
+                    {"inputName": "USB Mic", "inputKind": "alsa_input_capture"}
+                ]
+            }
+        });
+        assert_eq!(
+            audio_inputs_from_list(&list),
+            vec![
+                ("Mic/Aux".to_string(), "pulse_input_capture".to_string()),
+                (
+                    "Desktop Audio".to_string(),
+                    "pulse_output_capture".to_string()
+                ),
+                ("USB Mic".to_string(), "alsa_input_capture".to_string()),
+            ]
+        );
+        assert!(audio_inputs_from_list(&serde_json::json!({})).is_empty());
     }
 
     #[test]
