@@ -41,7 +41,8 @@ lead the fork upstream.
 - `themes/CyanHUD.ovt` → `~/.config/obs-studio-rust/themes/` (OBS theme variant; extend
   `com.obsproject.Yami` via `@OBSThemeMeta` / `@OBSThemeVars` + appended QSS).
 - `profiles/HUD Game/` → `~/.config/obs-studio-rust/basic/profiles/HUD Game/`
-  (`basic.ini` + `recordEncoder.json`; VAAPI HEVC 40 Mbps CBR MKV 1440p60).
+  (`basic.ini` + `recordEncoder.json`; VAAPI HEVC Main10 (integer `profile: 2`), CQP 20
+  constant quality, `[Video] ColorFormat=P010`, MKV 1440p60 → `~/Videos/OBS-Rust`).
 - `systemd/` → `~/.config/systemd/user/`: `obs.slice` (`CPUQuota=150%`, `MemoryHigh=4G`,
   `MemoryMax=6G`) and `xdg-desktop-portal-hyprland.partof-pipewire.conf` (`PartOf=pipewire.service`
   prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
