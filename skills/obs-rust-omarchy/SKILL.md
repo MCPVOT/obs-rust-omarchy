@@ -49,7 +49,7 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
   - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
   - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
-  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0` (`SUPER+ALT+=/-/0`), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`), `obs-leaderboard`.
+  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
   zero-port desktop app using direct in-process Rust IPC (`get_state`, `get_preview_data_url`,
   `get_image_data_url({path})`, `get_chapters_md({path})`, `get_clips`, `run_action`;
@@ -154,14 +154,21 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   Properties dialog and does not reconnect a stale portal). `doctor` is read-only — it
   reports, it never repairs.
 - **Edit OBS configs only while closed** (OBS rewrites `user.ini` on exit). `apply-profile`
-  and the HUD FIX VAAPI button enforce this; the HUD button is disabled while OBS runs.
+  and the HUD FIX VAAPI button enforce this; the HUD button is disabled while OBS runs. Theme
+  files are different: `themes/CyanHUD.ovt` reloads live with `[Appearance] AutoReload=true`.
 - **DND backend passes through omarchy-shell → makoctl → dunstctl** — on Omarchy 4.6 only
   `omarchy-shell` exists; the HUD DEMO DND checkbox disables itself when neither backend is
   available (`dnd_supported: false`).
 - **`$HOME` is never expanded by OBS** — output paths in `basic.ini` must be absolute; write
   them via `obs-rust apply-profile`/config `videos_dir`, never hand-edit to `$HOME/...`.
-- **Zoom restarts OBS:** `obs-zoom` / HUD `A−/100%/A+` restarts OBS (~10 s) and is hard-blocked
-  while recording (HUD + CLI/MCP) because it destroys a live take. Change text scale between takes.
+- **Live zoom via theme override:** `obs-zoom` writes `--font_base_value` in
+  `themes/CyanHUD.ovt` (inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true`, set by
+  `obs-rust setup`), instant, works while recording — no OBS restart/recording guard. `--get`
+  reads the theme override else `[Appearance] FontScale` (default 10). The `FontScale` slider
+  only affects themes that use `obsFontScale`; the theme override outranks it. `--restart`, or
+  missing AutoReload / active theme file, falls back to legacy `FontScale` + OBS restart, which
+  is recording-guarded. HUD `A−/100%/A+` buttons still use that legacy restart path and are
+  blocked while recording; OBS rewrites `user.ini` on exit, so edit it only while closed.
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns
   red, and the HUD warns/blocks REC when `disk_low` is true — free space before a long take.
 - **`obs-rec.state` sync:** every record surface writes it through `record_action_with`

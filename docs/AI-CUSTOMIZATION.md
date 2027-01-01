@@ -66,12 +66,13 @@ HUD listening sockets.
    and refuses while OBS is running (`--dry-run` reports `obs_running` without failing).
 4. Build the 100% Rust CLI (`cargo build --release --manifest-path cli/Cargo.toml`, install
    the 10 binaries to `~/.local/bin/`), then run `obs-rust setup` (idempotent; `--dry-run`
-   prints the plan as JSON). `setup` writes exactly four files: `config.toml` (only when
+   prints the plan as JSON). `setup` manages five targets: `config.toml` (only when
    absent), `~/.config/systemd/user/obs.slice`, the portal drop-in
-   `~/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf` and
-   `~/.local/share/applications/obs-studio-hud.desktop`, then runs `systemctl --user
-   daemon-reload` best-effort. Theme, profile and `hypr/obs.lua` are copied separately while
-   OBS is closed.
+   `~/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf`,
+   `~/.local/share/applications/obs-studio-hud.desktop`, and `user.ini` `[Appearance]
+   AutoReload=true` (patched in place, never duplicated, so theme edits apply live), then
+   runs `systemctl --user daemon-reload` best-effort. Theme, profile and `hypr/obs.lua` are
+   copied separately while OBS is closed.
 5. Optional: install the Omarchy bar widget (`omarchy-plugin/mcpvot.obs-rust/`, or
    `omarchy plugin add https://github.com/MCPVOT/omarchy-obs-rust.git`) and Hermes plugin
    (`hermes-plugin/`), and build the native Studio HUD (Tauri v2, zero Node/npm, needs

@@ -15,10 +15,12 @@
    ```bash
    obs-rust setup            # --dry-run prints the plan as JSON
    ```
-   `setup` writes exactly four files — `~/.config/obs-rust-omarchy/config.toml` (created
+   `setup` installs/patches five targets — `~/.config/obs-rust-omarchy/config.toml` (created
    only when absent, never overwritten), `~/.config/systemd/user/obs.slice`, the portal
-   drop-in `~/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf`
-   and `~/.local/share/applications/obs-studio-hud.desktop` — then runs
+   drop-in `~/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf`,
+   `~/.local/share/applications/obs-studio-hud.desktop` and the existing/created OBS
+   `~/.config/obs-studio-rust/user.ini` `[Appearance] AutoReload=true` (patched in place,
+   never duplicated — enables live theme reload for `obs-zoom`) — then runs
    `systemctl --user daemon-reload` best-effort and prints a compact JSON summary
    (`installed`, `skipped`, `portal_dropin_active`, `hud_binary_present`, `mcp_ready`).
 4. Copy the OBS-side and desktop assets separately (OBS must be closed while editing its
@@ -28,6 +30,10 @@
    cp -r "profiles/HUD Game" ~/.config/obs-studio-rust/basic/profiles/
    cp hypr/obs.lua ~/.config/hypr/obs.lua   # require("obs") from hyprland.lua
    ```
+   The shipped theme carries `--font_base_value: 13;` inside `@OBSThemeVars`; `obs-zoom`
+   upserts that line and OBS reloads it live when `[Appearance] AutoReload=true`. The
+   `FontScale` slider (and legacy `obs-zoom --restart`) only affects themes that use
+   `obsFontScale`, so the theme override outranks it.
    The repo profile ships a `/home/user/Videos/OBS-Rust` placeholder because **OBS does not
    expand `$HOME`** in output paths — replace it with your real absolute path (or let
    `obs-rust apply-profile` write it from `videos_dir`). Prefer a generated encoder preset
@@ -39,7 +45,8 @@
 5. `user.ini`: `FirstRun=false`, `[Basic] Profile=HUD Game`, `ProfileDir=HUD_Game`
    (must match the folder name under `basic/profiles/`; if they disagree OBS silently
    creates a fresh default profile — see G), `[Appearance]
-   Theme=com.obsproject.Yami.CyanHUD`, `[BasicWindow] ConfirmOnExit=false`;
+   Theme=com.obsproject.Yami.CyanHUD`, `AutoReload=true` (required for live theme reload;
+   `obs-rust setup` ensures it), `[BasicWindow] ConfirmOnExit=false`;
    obs-websocket `server_enabled: true` (keep auth, loopback only).
 6. Optional native Studio HUD (Tauri v2, zero Node/npm, requires `webkit2gtk-4.1`):
    ```bash
@@ -116,7 +123,7 @@
 
 | What | How |
 |---|---|
-| UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, restarts OBS ≈10 s; blocked while recording) |
+| UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, live: upserts `--font_base_value` in `themes/CyanHUD.ovt` inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true` — set by `obs-rust setup`; instant, works while recording; `--restart` or missing AutoReload falls back to `FontScale` + OBS restart) |
 | Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc` (OBS closed; backs up; `--dry-run` first) |
 | Recording dir / profile reset | `obs-ws doctor` → `encoders.profile_dir`, `record_dir`, `record_dir_ok`; repair per G |
 | Demo DND backend | `omarchy-shell notifications setDnd on\|off` (Omarchy 4.6), fallback `makoctl` → `dunstctl`; HUD checkbox disabled if `dnd_supported:false` |

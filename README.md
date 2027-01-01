@@ -44,7 +44,8 @@ git clone https://github.com/MCPVOT/obs-rust-omarchy && cd obs-rust-omarchy
 cargo build --release --manifest-path cli/Cargo.toml
 install -m755 cli/target/release/{obs-rust,obs-ws,obs-rec,obs-open,obs-close,obs-move,obs-size,obs-zoom,obs-clip,obs-leaderboard} ~/.local/bin/
 # 2. install the portable assets idempotently: config.toml (only when absent), obs.slice,
-#    portal drop-in and the obs-studio-hud.desktop entry (daemon-reload runs best-effort)
+#    portal drop-in, the obs-studio-hud.desktop entry and user.ini [Appearance]
+#    AutoReload=true (theme live reload; daemon-reload runs best-effort)
 obs-rust setup              # add --dry-run to print the plan as JSON
 # 3. copy the OBS-side assets separately (OBS must be closed while editing its config):
 install -Dm644 themes/CyanHUD.ovt ~/.config/obs-studio-rust/themes/CyanHUD.ovt
@@ -87,7 +88,7 @@ obs-open && obs-ws doctor
 | SUPER+ALT+K | focus or launch OBS (`obs-open`) |
 | SUPER+ALT+M | move window left ↔ right screen, re-centred (`obs-move`) |
 | SUPER+ALT+SHIFT+O | close OBS cleanly (`obs-close`) |
-| SUPER+ALT+= / - / 0 | bigger / smaller / reset UI text (`obs-zoom`) |
+| SUPER+ALT+= / - / 0 | bigger / smaller / reset UI text (`obs-zoom` — live theme override: instant, works while recording; `--restart` falls back to FontScale + OBS restart) |
 | **F1 / F2** | **global start / stop recording** — Hyprland binds (`obs-ws start-record` / `obs-ws stop-record`); they fire with **any** window focused (fullscreen games included) and the game never sees F1/F2 |
 | SUPER + drag | move (left) / resize (right) the floating window |
 
@@ -100,6 +101,8 @@ contact-sheet lightbox.
 - `themes/CyanHUD.ovt` — OBS theme variant extending `com.obsproject.Yami`: navy glass
   `#04080c`, cyan `#38e8f2` linework, green `#a7f25a` OK, amber `#f6c453` warn, red
   `#ff6157` crit, ink `#e6f3f8` (never `#fff`), no pink/purple, mono font, cyan hairlines.
+  Ships `--font_base_value: 13;` inside `@OBSThemeVars` — `obs-zoom` upserts it live so OBS
+  reloads the theme instantly (needs `[Appearance] AutoReload=true`, set by `obs-rust setup`).
 - `profiles/HUD Game/` — Advanced output, `hevc_ffmpeg_vaapi_tex` VAAPI HEVC Main10
   (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames, MKV → `~/Videos/OBS-Rust`,
   2560×1440@60 P010/BT.709, 48 kHz AAC 256k. 10-bit needs `[Video] ColorFormat=P010`
@@ -112,7 +115,9 @@ contact-sheet lightbox.
   scripts, 0 listening ports):
   - `obs-rust` — AppImage launcher in `obs.slice`; `obs-rust setup [--dry-run]` installs
     `config.toml` (create-only), `obs.slice`, the portal drop-in and the
-    `obs-studio-hud.desktop` entry into the XDG dirs; `obs-rust apply-profile [--dry-run]
+    `obs-studio-hud.desktop` entry into the XDG dirs and ensures
+    `[Appearance] AutoReload=true` in `~/.config/obs-studio-rust/user.ini` (patched in place,
+    never duplicated; enables live theme reload for `obs-zoom`); `obs-rust apply-profile [--dry-run]
     [--preset vaapi-hevc|vaapi-h264|nvenc]` writes an encoder preset into the active OBS
     profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run` reports
     `obs_running` without failing)
@@ -129,6 +134,12 @@ contact-sheet lightbox.
     optional)
   - `obs-size` — instant transform-aware Hyprland floating window resize
     (`small|medium|large|full|+|-`, zero restart, JSON receipt)
+  - `obs-zoom` — live UI text scale: upserts `--font_base_value: N;` inside `@OBSThemeVars`
+    of the active theme (`themes/CyanHUD.ovt`; needs `[Appearance] AutoReload=true`, set by
+    `obs-rust setup`), so OBS reloads it **instantly with no restart, even while recording**.
+    `--get` reads the theme override first, then `FontScale` (default 10); `--restart` (or
+    missing AutoReload / theme file) falls back to the legacy `FontScale` + OBS restart path.
+    The `FontScale` slider only affects themes that use `obsFontScale`.
   - `obs-clip` — `list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions`:
     VAAPI GPU encoding with a `thermal_guard_c` ceiling check (heavy transcodes refuse
     within 2 °C), automatic RETAKE removal, one-command `bundle` with rebased `chapters.md`,
@@ -194,10 +205,11 @@ contact-sheet lightbox.
 - `docs/ARCHITECTURE.md` — zero-server system map, runtime wiring, health checks
 - `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes
 - `docs/WORKFLOWS.md` — install (`obs-rust setup`), preview recovery (the Share step), recording stint, tuning, publish
-- `docs/ROADMAP.md` — live FontScale patch, Omarchy plugin packaging, upstream PRs, fork build
+- `docs/ROADMAP.md` — live UI zoom theme override, Omarchy plugin packaging, upstream PRs, fork build
 - `docs/SKILL-AUDIT.md` — public/local boundary & cross-agent builder/reviewer pattern
 - `notes/pitfalls.md` — traps learned the hard way (VAAPI profile id, PipeWire restart side
-  effects, `hyprbars:no_bar`, theme var sizes, zoom restart, `obs-rec.state` sync)
+  effects, `hyprbars:no_bar`, theme var sizes, live zoom theme override + restart fallback,
+  `obs-rec.state` sync)
 - `docs/LEADERBOARD.md` — contributor ranking
 
 ## Contributing & leaderboard

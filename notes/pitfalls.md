@@ -3,7 +3,10 @@
 - `--toggle_border` / `--toggle_handle` are SIZES in Yami.obt — assigning a colour logs
   `error: Math operand is not a size or number: toggle_border #... 0`. Do not override.
 - Edit `~/.config/obs-studio-rust/user.ini` / profile only while OBS is closed (it rewrites
-  user.ini on exit). Restart required for a theme change.
+  user.ini on exit). Theme files are the exception: `themes/CyanHUD.ovt` reloads live (even
+  while recording) when `user.ini` has `[Appearance] AutoReload=true` — without AutoReload the
+  QFileSystemWatcher is off and a theme change needs an OBS restart. `obs-rust setup` ensures
+  `AutoReload=true` (patched in place, never duplicated).
 - Idle cost (8060S, 1.1.3-beta.20261230): ~8% CPU of one core, RSS ~220 MB, gpu_busy 6–7%
   with preview ON; PreviewEnabled=false in [BasicWindow] → CPU ~6.2%.
 - Never restart OBS while the owner is clicking inside it.
@@ -29,11 +32,20 @@
 
 ## CLI / HUD pitfalls (Wave 7–10 audit)
 
-- **Zoom restarts OBS** — `obs-zoom` (and the HUD `A−/100%/A+` buttons) closes and relaunches
-  OBS to apply `[Appearance] FontScale`, which destroys a live take. It is hard-blocked while
-  `outputActive` is true in both the HUD state machine and Rust IPC; change text scale between
-  recordings, never mid-take. Never write `user.ini` before both the window and the
-  `obs-studio-rust` process have exited (OBS flushes `user.ini` on exit and overwrites it).
+- **Live zoom (root cause of the old restart):** `obs-zoom` upserts `--font_base_value: N;`
+  inside `@OBSThemeVars` of the active theme (`themes/CyanHUD.ovt`, derived from `user.ini`
+  `[Appearance] Theme`). OBS reloads the theme instantly **only when `[Appearance]
+  AutoReload=true`** (`QFileSystemWatcher` → `SetTheme`); without it the watcher is off. Works
+  while recording — no OBS close/relaunch and no recording guard on this path. `--get` reads
+  the theme override first, then `[Appearance] FontScale` (default 10). The theme override
+  outranks the `FontScale` slider; the slider only affects themes that use `obsFontScale`.
+  Write the theme file in place (same inode) so the watcher keeps watching.
+- **Fallback path still restarts OBS:** `obs-zoom --restart` (or auto-fallback when
+  `AutoReload=true` is missing, with a hint to run `obs-rust setup`, or the active theme file
+  is missing) uses the legacy `[Appearance] FontScale` write + OBS close/relaunch, which is
+  recording-guarded (HUD `A−/100%/A+` buttons use this in-process path too). Never write
+  `user.ini` before both the window and the `obs-studio-rust` process have exited (OBS flushes
+  `user.ini` on exit and overwrites it).
 - **`obs-ws doctor` / `obs-ws settings` redaction** — `doctor` reports only
   `server_enabled`/`auth_required`/`server_port`/`password_set` for obs-websocket, and
   both `doctor`'s `capture_probe` and `obs-ws settings` drop secret-looking input keys

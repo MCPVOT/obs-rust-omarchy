@@ -183,6 +183,9 @@
     --palette_text_active: var(--white1);
     --palette_text_inactive: var(--white4);
     --palette_text_disabled: var(--grey1);
+
+    /* Live UI zoom: obs-zoom upserts this override (Yami default: var(--obsFontScale)). */
+    --font_base_value: 13;
 }
 
 /* ---- HUD polish: thin cyan linework, quiet chrome ---- */

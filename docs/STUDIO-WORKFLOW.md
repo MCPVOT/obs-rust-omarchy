@@ -150,8 +150,13 @@ While a long bundle/clip runs its clip row shows `clipping… OP · Ns` with ela
 The HUD also shows the
 **Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`, which also refuses
 `StartRecord` under 10 GiB free unless forced), the amber **`REC DIR !`** chip when
-`record_dir_ok` is false (recording not landing in `videos_dir`), and blocks font-zoom
-changes while recording because `obs-zoom` restarts OBS. The HUD also prepares the Wave 11
+`record_dir_ok` is false (recording not landing in `videos_dir`). The HUD's `A−/A+` buttons
+still use the legacy restart path and are blocked while recording; the CLI `obs-zoom` is
+live — it upserts `--font_base_value: N;` inside `@OBSThemeVars` of the active theme
+(`themes/CyanHUD.ovt`; needs `[Appearance] AutoReload=true`, ensured by `obs-rust setup`), so
+UI text rescales instantly even while recording with no restart. The `FontScale` slider only
+affects themes that use `obsFontScale` (`--restart`, or missing AutoReload/theme, falls back
+to `FontScale` + OBS restart). The HUD also prepares the Wave 11
 controls — scene **Sources** visibility toggles, an optional **AUTO-STOP** minute limit, and
 a collapsible **Recent Log** with 1-click **OPEN** — and gracefully ignores those fields when
 the backend is older. Its compact layout fits 1100×863 (styled select/checkbox, 2 transport

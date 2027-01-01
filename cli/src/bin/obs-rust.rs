@@ -3,8 +3,10 @@
 //! the live Wayland/X session env, logging to `<state_dir>/obs-rust.log`.
 //!
 //! `obs-rust setup [--dry-run]` installs the config template, `obs.slice`, the
-//! portal PipeWire drop-in and the HUD desktop entry into the XDG dirs without
-//! any shell script (config.toml is only created when absent).
+//! portal PipeWire drop-in and the HUD desktop entry into the XDG dirs, and
+//! ensures `[Appearance] AutoReload=true` in OBS `user.ini` (so theme edits
+//! such as `obs-zoom` apply live), without any shell script (config.toml is
+//! only created when absent).
 //!
 //! Pure-Rust replacement for the old `bin/obs-rust` Bash launcher.
 use obs_rust_cli::{
@@ -33,7 +35,8 @@ const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
   overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
   --print  resolve and print the launch plan (JSON) without starting OBS\n\
   setup    install config template, obs.slice, portal drop-in and HUD desktop entry\n\
-           into the XDG dirs (config.toml is only created when absent)\n\
+           into the XDG dirs, and ensure user.ini [Appearance] AutoReload=true\n\
+           (config.toml is only created when absent)\n\
   setup --dry-run  print the JSON install plan without writing anything\n\
   apply-profile    write an encoder preset into the active OBS profile (backups first,\n\
                    refuses while OBS is running); --dry-run only reports the plan";
@@ -158,6 +161,7 @@ struct SetupPaths {
     slice_unit: PathBuf,
     portal_dropin: PathBuf,
     desktop_entry: PathBuf,
+    obs_user_ini: PathBuf,
 }
 
 fn setup_paths_from(
@@ -179,6 +183,7 @@ fn setup_paths_from(
         slice_unit: units.join("obs.slice"),
         portal_dropin: units.join("xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf"),
         desktop_entry: data.join("applications/obs-studio-hud.desktop"),
+        obs_user_ini: cfg.join("obs-studio-rust/user.ini"),
     }
 }
 
@@ -259,6 +264,37 @@ fn portal_dropin_active(paths: &SetupPaths) -> bool {
         .unwrap_or(false)
 }
 
+/// `user.ini` text with `[Appearance] AutoReload=true` ensured; `None` when it
+/// is already true (so setup is a no-op and never duplicates the key).
+fn ensure_autoreload_text(text: &str) -> Option<String> {
+    let already = obs_rust_cli::ini_get(text, "Appearance", "AutoReload")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if already {
+        return None;
+    }
+    let out = obs_rust_cli::ini_set(text, "Appearance", "AutoReload", "true");
+    if out == text {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn user_ini_action(path: &Path) -> FileAction {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            if ensure_autoreload_text(&text).is_some() {
+                FileAction::Update
+            } else {
+                FileAction::Unchanged
+            }
+        }
+        Err(_) if path.exists() => FileAction::Update,
+        Err(_) => FileAction::Create,
+    }
+}
+
 fn setup_flags() -> (bool, bool) {
     (
         sibling_bin("obs-studio-hud").is_file(),
@@ -284,6 +320,18 @@ fn setup_plan_json(paths: &SetupPaths) -> serde_json::Value {
             "action": action.as_str(),
         }));
     }
+    let user_ini = &paths.obs_user_ini;
+    let action = user_ini_action(user_ini);
+    if action.writes() {
+        to_install.push(user_ini.display().to_string());
+    } else {
+        to_skip.push(user_ini.display().to_string());
+    }
+    files.push(serde_json::json!({
+        "label": "user_ini",
+        "path": user_ini.display().to_string(),
+        "action": action.as_str(),
+    }));
     let (hud, mcp) = setup_flags();
     serde_json::json!({
         "dry_run": true,
@@ -330,6 +378,22 @@ fn apply_setup(paths: &SetupPaths, reload: bool) -> Result<(Vec<String>, Vec<Str
         }
         std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
         installed.push(path.display().to_string());
+    }
+    // Patch OBS user.ini in place (never overwrite the rest): ensure
+    // `[Appearance] AutoReload=true` so theme edits (obs-zoom) apply live.
+    let user_ini = &paths.obs_user_ini;
+    let existing = std::fs::read_to_string(user_ini).unwrap_or_default();
+    match ensure_autoreload_text(&existing) {
+        Some(out) => {
+            if let Some(parent) = user_ini.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            std::fs::write(user_ini, out)
+                .map_err(|e| format!("write {}: {e}", user_ini.display()))?;
+            installed.push(user_ini.display().to_string());
+        }
+        None => skipped.push(user_ini.display().to_string()),
     }
     if reload {
         if let Err(e) = daemon_reload() {
@@ -738,6 +802,10 @@ mod tests {
             p.desktop_entry,
             PathBuf::from("/home/u/.local/share/applications/obs-studio-hud.desktop")
         );
+        assert_eq!(
+            p.obs_user_ini,
+            PathBuf::from("/home/u/.config/obs-studio-rust/user.ini")
+        );
 
         let q = setup_paths_from(Some("/tmp/cfg"), Some("/tmp/data"), "/home/u");
         assert_eq!(
@@ -754,6 +822,10 @@ mod tests {
         assert_eq!(
             q.desktop_entry,
             PathBuf::from("/tmp/data/applications/obs-studio-hud.desktop")
+        );
+        assert_eq!(
+            q.obs_user_ini,
+            PathBuf::from("/tmp/cfg/obs-studio-rust/user.ini")
         );
 
         // Empty / blank XDG values fall back to the home defaults.
@@ -779,10 +851,10 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(installed.len(), 4);
+        assert_eq!(installed.len(), 5);
         assert_eq!(plan["skipped"].as_array().unwrap().len(), 0);
         let files = plan["files"].as_array().unwrap();
-        assert_eq!(files.len(), 4);
+        assert_eq!(files.len(), 5);
         let action_of = |label: &str| {
             files.iter().find(|f| f["label"] == label).unwrap()["action"]
                 .as_str()
@@ -793,6 +865,7 @@ mod tests {
         assert_eq!(action_of("obs_slice"), "create");
         assert_eq!(action_of("portal_dropin"), "create");
         assert_eq!(action_of("desktop_entry"), "create");
+        assert_eq!(action_of("user_ini"), "create");
         assert_eq!(plan["portal_dropin_active"], false);
         assert!(plan["hud_binary_present"].is_boolean());
         assert!(plan["mcp_ready"].is_boolean());
@@ -802,6 +875,7 @@ mod tests {
         assert!(!paths.slice_unit.exists());
         assert!(!paths.portal_dropin.exists());
         assert!(!paths.desktop_entry.exists());
+        assert!(!paths.obs_user_ini.exists());
         assert!(!root.join("config").exists());
         assert!(!root.join("data").exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -811,7 +885,7 @@ mod tests {
     fn setup_install_is_idempotent() {
         let (root, paths) = setup_fixture("apply");
         let (installed, skipped) = apply_setup(&paths, false).unwrap();
-        assert_eq!(installed.len(), 4);
+        assert_eq!(installed.len(), 5);
         assert!(skipped.is_empty());
         assert_eq!(
             std::fs::read_to_string(&paths.config_file).unwrap(),
@@ -829,10 +903,14 @@ mod tests {
             std::fs::read_to_string(&paths.desktop_entry).unwrap(),
             HUD_DESKTOP
         );
+        assert_eq!(
+            std::fs::read_to_string(&paths.obs_user_ini).unwrap(),
+            "[Appearance]\nAutoReload=true\n"
+        );
         assert!(portal_dropin_active(&paths));
 
         let summary = setup_summary_json(&paths, installed, skipped);
-        assert_eq!(summary["installed"].as_array().unwrap().len(), 4);
+        assert_eq!(summary["installed"].as_array().unwrap().len(), 5);
         assert_eq!(summary["skipped"].as_array().unwrap().len(), 0);
         assert_eq!(summary["portal_dropin_active"], true);
         assert!(summary["hud_binary_present"].is_boolean());
@@ -848,13 +926,13 @@ mod tests {
             assert!(obj.contains_key(key), "summary missing {key}");
         }
 
-        // Second run changes nothing: all four files are unchanged/skipped.
+        // Second run changes nothing: all five files are unchanged/skipped.
         let (installed2, skipped2) = apply_setup(&paths, false).unwrap();
         assert!(installed2.is_empty());
-        assert_eq!(skipped2.len(), 4);
+        assert_eq!(skipped2.len(), 5);
         let plan = setup_plan_json(&paths);
         assert_eq!(plan["installed"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["skipped"].as_array().unwrap().len(), 4);
+        assert_eq!(plan["skipped"].as_array().unwrap().len(), 5);
         assert_eq!(plan["portal_dropin_active"], true);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -880,7 +958,8 @@ mod tests {
         assert_eq!(action_of("obs_slice"), "update");
         assert_eq!(action_of("portal_dropin"), "create");
         assert_eq!(action_of("desktop_entry"), "create");
-        assert_eq!(plan["installed"].as_array().unwrap().len(), 3);
+        assert_eq!(action_of("user_ini"), "create");
+        assert_eq!(plan["installed"].as_array().unwrap().len(), 4);
         assert_eq!(plan["skipped"].as_array().unwrap().len(), 1);
 
         let (installed, skipped) = apply_setup(&paths, false).unwrap();
@@ -889,15 +968,112 @@ mod tests {
             "videos_dir = \"/custom\"\n"
         );
         assert_eq!(skipped, vec![paths.config_file.display().to_string()]);
-        assert_eq!(installed.len(), 3);
+        assert_eq!(installed.len(), 4);
         assert!(installed.contains(&paths.slice_unit.display().to_string()));
         assert!(installed.contains(&paths.portal_dropin.display().to_string()));
         assert!(installed.contains(&paths.desktop_entry.display().to_string()));
+        assert!(installed.contains(&paths.obs_user_ini.display().to_string()));
         assert_eq!(
             std::fs::read_to_string(&paths.slice_unit).unwrap(),
             OBS_SLICE_UNIT
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_patches_autoreload_into_existing_user_ini() {
+        let (root, paths) = setup_fixture("userini");
+        std::fs::create_dir_all(paths.obs_user_ini.parent().unwrap()).unwrap();
+        let original = "[General]\nConfirmOnExit=false\n\n[Appearance]\nFontScale=10\nTheme=com.obsproject.Yami.CyanHUD\n\n[Basic]\nProfile=HUD Game\n";
+        std::fs::write(&paths.obs_user_ini, original).unwrap();
+
+        // Missing AutoReload → plan says update, apply patches only Appearance.
+        let plan = setup_plan_json(&paths);
+        let files = plan["files"].as_array().unwrap();
+        let user = files.iter().find(|f| f["label"] == "user_ini").unwrap();
+        assert_eq!(user["action"], "update");
+        let (installed, skipped) = apply_setup(&paths, false).unwrap();
+        assert!(installed.contains(&paths.obs_user_ini.display().to_string()));
+        assert!(!skipped.contains(&paths.obs_user_ini.display().to_string()));
+        let out = std::fs::read_to_string(&paths.obs_user_ini).unwrap();
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Appearance", "AutoReload").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Appearance", "FontScale").as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Appearance", "Theme").as_deref(),
+            Some("com.obsproject.Yami.CyanHUD")
+        );
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "General", "ConfirmOnExit").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Basic", "Profile").as_deref(),
+            Some("HUD Game")
+        );
+        assert_eq!(out.matches("AutoReload=").count(), 1);
+        assert!(out.ends_with('\n'));
+        assert_eq!(
+            out.matches("ConfirmOnExit=false").count(),
+            1,
+            "other sections duplicated: {out}"
+        );
+
+        // Second run is a byte-identical no-op (never duplicates AutoReload).
+        let (installed2, skipped2) = apply_setup(&paths, false).unwrap();
+        assert!(!installed2.contains(&paths.obs_user_ini.display().to_string()));
+        assert!(skipped2.contains(&paths.obs_user_ini.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&paths.obs_user_ini).unwrap(), out);
+        let plan2 = setup_plan_json(&paths);
+        let user2 = plan2["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["label"] == "user_ini")
+            .unwrap();
+        assert_eq!(user2["action"], "unchanged");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_autoreload_text_replaces_false_and_ignores_other_sections() {
+        assert_eq!(
+            ensure_autoreload_text("[Appearance]\nAutoReload=true\n"),
+            None
+        );
+        assert_eq!(
+            ensure_autoreload_text("[Appearance]\nAutoReload=TRUE\n"),
+            None
+        );
+        let out = ensure_autoreload_text("[Appearance]\nAutoReload=false\n").unwrap();
+        assert_eq!(out, "[Appearance]\nAutoReload=true\n");
+        assert_eq!(out.matches("AutoReload=").count(), 1);
+        // AutoReload in another section does not count; add to Appearance.
+        let out = ensure_autoreload_text("[Other]\nAutoReload=true\n[Appearance]\nFontScale=10\n")
+            .unwrap();
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Appearance", "AutoReload").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            obs_rust_cli::ini_get(&out, "Other", "AutoReload").as_deref(),
+            Some("true")
+        );
+        assert_eq!(out.matches("AutoReload=").count(), 2);
+        // Missing file/section → created.
+        assert_eq!(
+            ensure_autoreload_text("").unwrap(),
+            "[Appearance]\nAutoReload=true\n"
+        );
+        assert_eq!(
+            ensure_autoreload_text("[General]\nConfirmOnExit=false\n").unwrap(),
+            "[General]\nConfirmOnExit=false\n\n[Appearance]\nAutoReload=true\n"
+        );
     }
 
     #[test]

@@ -37,8 +37,19 @@
   `<stem>.chapters.json` next to the recording on stop.
 - Floating window rules (no tiling, no `hyprbars:no_bar`); instant transform-aware
   `obs-size` S/M/L/FULL; `obs-move` left↔right.
-- UI font zoom: `obs-zoom +/-/0` (FontScale 8–16, default 10) bound SUPER+ALT+= / - / 0;
-  refused while recording because it restarts OBS.
+- UI font zoom: `obs-zoom +/-/0` (clamps 8–16 for +/-, 6–20 for N, default 10) bound
+  SUPER+ALT+= / - / 0 — **live theme override** (`--font_base_value` inside `@OBSThemeVars`
+  of the active theme), instant and works while recording.
+- **Live UI zoom (ROADMAP #1 done)**: `obs-zoom` upserts `--font_base_value: N;` inside
+  `@OBSThemeVars` of the active theme (`themes/CyanHUD.ovt`, ships override 13; resolved from
+  `user.ini [Appearance] Theme`). OBS's theme watcher reloads it instantly when
+  `[Appearance] AutoReload=true` — no OBS close/relaunch and no recording guard on this path.
+  `--get` reads the theme override first, then `FontScale` (default 10); `--restart`, missing
+  AutoReload or a missing theme file falls back to legacy `FontScale` + OBS restart (with a
+  one-line `obs-rust setup` hint on auto-fallback). `obs-rust setup` patches
+  `[Appearance] AutoReload=true` into `user.ini` (created if absent, never duplicated,
+  other sections untouched). Theme override outranks the `FontScale` slider (the slider only
+  affects themes that use `obsFontScale`).
 - **Zero-server native Studio HUD**: standalone Tauri v2 app (`studio-app/` → `obs-studio-hud`,
   ~6 MB stripped ELF, zero Node/npm, zero listening ports, direct in-process IPC, Wayland AMD
   DMABUF guard), embedding `studio/index.html` with live preview + S/M/L/WIDE, Audio Mixer
@@ -71,14 +82,11 @@
 
 ## Next (ordered, small steps)
 
-1. **Seamless zoom**: avoid the ~10 s restart — patch OBS-Studio-Rust to apply FontScale live
-   from the Appearance signal (upstream-friendly change) or add a View → UI Scale menu. Until
-   then `obs-zoom` restarts the app cleanly and is blocked while recording.
-2. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
+1. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
    change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be an integer; string
    names land as 0 → "No usable encoding profile found").
-3. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
+2. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
    (preview off during gameplay, bitrate 30–40 M, keyint, VRR check); tune from data.
-4. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs
+3. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs
    from obs-studio-libs), start upstreaming UI/UX fixes (theme var validation for the
    toggle_border trap, portal app-id registration warning, memory-leaks=2 at exit).
