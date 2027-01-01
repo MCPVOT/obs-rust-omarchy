@@ -7,3 +7,7 @@
 -- Do NOT set hyprbars:no_bar on OBS: it removes the Omarchy titlebar (with the ×
 -- close / min / max buttons), leaving the Wayland window with no visible frame.
 o.window({ class = "^io\\.github\\.obs_rust\\.OBSStudioRust$" }, { float = true })
+
+-- OBS Studio HUD (native Tauri v2 app): always a compact centered floating cockpit,
+-- never tiled into a tall column (designed for ~1100×860 – 1280×860).
+o.window({ class = "^obs-studio-hud$" }, { float = true, center = true, size = { 1180, 840 } })
