@@ -109,6 +109,12 @@ fn heavy_gate(op: &str) -> Option<i32> {
     heavy_gate_named(op, matches!(op, "web" | "vertical" | "blur" | "sheet"))
 }
 
+/// Captions always pay the thermal gate before whisper is invoked, whether or
+/// not `--burn` was requested (`--burn` only decides whether to transcode after).
+fn captions_heavy_gate(_burn: bool) -> bool {
+    true
+}
+
 /// Parse and validate `x:y:w:h` blur coordinates (non-negative integers, w,h > 0).
 fn parse_region(s: &str) -> Result<(u32, u32, u32, u32), String> {
     let parts: Vec<&str> = s.split(':').collect();
@@ -1302,7 +1308,8 @@ const CAPTIONS_HELP: &str = "usage: obs-clip captions <file> [--burn] [--model <
   Extracts 16 kHz mono WAV into a scratch temp dir, writes <stem>.srt next to the\n\
   clip, deletes the temp WAV. Missing binary/model prints an actionable JSON error\n\
   {\"ok\":false,\"error\":...,\"hint\":...} and exits 1 (never crashes).\n\
-  --burn  also burn subtitles into <stem>-captioned.mp4 via h264_vaapi (thermal_guard_c checked)";
+  --burn  also burn subtitles into <stem>-captioned.mp4 via h264_vaapi
+  (thermal_guard_c is checked before whisper/captions runs, with or without --burn)";
 
 #[derive(Debug, PartialEq, Eq)]
 struct CaptionsArgs {
@@ -1409,6 +1416,13 @@ fn op_captions(args_in: &[String]) -> i32 {
         Ok(p) => p,
         Err(e) => return fail_json("captions", &e),
     };
+    // Whisper transcription is CPU/GPU heavy: always enforce the thermal guard
+    // before invoking whisper (not only for --burn).
+    if captions_heavy_gate(parsed.burn) {
+        if let Some(code) = heavy_gate_named("captions", true) {
+            return code;
+        }
+    }
     let path_dirs = path_dirs_from(env_nonempty("PATH").as_deref());
     let whisper_bin = discover_whisper_bin(
         env_nonempty("OBS_WHISPER_BIN").as_deref(),
@@ -1453,11 +1467,6 @@ fn op_captions(args_in: &[String]) -> i32 {
             })
         );
         return 1;
-    }
-    if parsed.burn {
-        if let Some(code) = heavy_gate_named("captions", true) {
-            return code;
-        }
     }
     let srt = srt_path_for(&input);
     let tmp = temp_work_dir("captions");
@@ -1641,6 +1650,12 @@ mod tests {
         // Custom guard from config.
         assert!(thermal_refusal(Some(78.5), 80.0));
         assert!(!thermal_refusal(Some(77.5), 80.0));
+    }
+
+    #[test]
+    fn captions_thermal_gate_is_always_applied_before_whisper() {
+        assert!(captions_heavy_gate(false));
+        assert!(captions_heavy_gate(true));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! any shell script (config.toml is only created when absent).
 //!
 //! Pure-Rust replacement for the old `bin/obs-rust` Bash launcher.
-use obs_rust_cli::{config_get, env_nonempty, home, hypr_env, sibling_bin, state_dir, unique_unit};
+use obs_rust_cli::{
+    config_get, env_nonempty, expand_tilde, home, hypr_env, sibling_bin, state_dir, unique_unit,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,32 +78,59 @@ fn find_appimage(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// `OBS_APPIMAGE` env > config.toml `appimage` > newest AppImage in ~/Applications.
-fn resolve_appimage() -> Result<PathBuf, String> {
+/// `OBS_APPIMAGE` env > config.toml `appimage` > newest AppImage in
+/// ~/Applications; candidate paths are `expand_tilde`-expanded first so
+/// `appimage = "~/..."` works.
+fn resolve_appimage_with(
+    env_candidate: Option<&str>,
+    cfg_candidate: Option<&str>,
+    apps_dir: &Path,
+    expand: impl Fn(&str) -> PathBuf,
+) -> Result<PathBuf, String> {
     for (label, cand) in [
-        ("OBS_APPIMAGE", env_nonempty("OBS_APPIMAGE")),
-        ("config appimage", config_get("appimage")),
+        ("OBS_APPIMAGE", env_candidate),
+        ("config appimage", cfg_candidate),
     ] {
-        if let Some(p) = cand {
-            let pb = PathBuf::from(&p);
+        if let Some(p) = cand.map(str::trim).filter(|s| !s.is_empty()) {
+            let pb = expand(p);
             if !pb.exists() {
-                return Err(format!("{label} does not exist: {p}"));
+                return Err(format!("{label} does not exist: {}", pb.display()));
             }
             return Ok(pb);
         }
     }
-    let dir = apps_dir();
-    find_appimage(&dir).ok_or_else(|| format!("no {APP_PREFIX}*{APP_SUFFIX} in {}", dir.display()))
+    find_appimage(apps_dir)
+        .ok_or_else(|| format!("no {APP_PREFIX}*{APP_SUFFIX} in {}", apps_dir.display()))
+}
+
+fn resolve_appimage() -> Result<PathBuf, String> {
+    resolve_appimage_with(
+        env_nonempty("OBS_APPIMAGE").as_deref(),
+        config_get("appimage").as_deref(),
+        &apps_dir(),
+        expand_tilde,
+    )
+}
+
+const LAUNCH_ENV_KEYS: [&str; 4] = [
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+];
+
+fn resolved_env_from(mut get: impl FnMut(&str) -> Option<String>) -> Vec<(String, String)> {
+    LAUNCH_ENV_KEYS
+        .iter()
+        .filter_map(|k| get(k).map(|v| ((*k).to_string(), v)))
+        .collect()
 }
 
 /// Session env passed to the AppImage: current values, with `hypr_env()` filling
 /// in anything missing (`/run/user/<uid>` from the real uid, never hardcoded).
 fn resolved_env() -> Vec<(String, String)> {
     hypr_env();
-    ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY"]
-        .iter()
-        .filter_map(|k| env_nonempty(k).map(|v| ((*k).to_string(), v)))
-        .collect()
+    resolved_env_from(env_nonempty)
 }
 
 fn stamp() -> String {
@@ -601,6 +630,78 @@ mod tests {
         assert_eq!(find_appimage(&dir), None);
         assert_eq!(find_appimage(Path::new("/nonexistent/obs-rust-test")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_appimage_expands_tilde_from_config_and_env() {
+        let root = tmp_dir("appimage-tilde");
+        let home = root.join("home");
+        let apps = home.join("Applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let app = apps.join("OBS-Studio-Rust-1.2.0.AppImage");
+        std::fs::write(&app, b"app").unwrap();
+        let home_s = home.display().to_string();
+        let expand = |p: &str| obs_rust_cli::expand_tilde_in(p, &home_s);
+
+        // config appimage = "~/Applications/..." works.
+        let got = resolve_appimage_with(
+            None,
+            Some("~/Applications/OBS-Studio-Rust-1.2.0.AppImage"),
+            &apps,
+            expand,
+        )
+        .unwrap();
+        assert_eq!(got, app);
+
+        // env candidate takes precedence and also expands `~`.
+        let env_app = apps.join("OBS-Studio-Rust-9.9.9.AppImage");
+        std::fs::write(&env_app, b"app").unwrap();
+        let got = resolve_appimage_with(
+            Some("~/Applications/OBS-Studio-Rust-9.9.9.AppImage"),
+            Some("~/Applications/OBS-Studio-Rust-1.2.0.AppImage"),
+            &apps,
+            expand,
+        )
+        .unwrap();
+        assert_eq!(got, env_app);
+
+        // Missing expanded candidate produces a resolved-path error.
+        let err =
+            resolve_appimage_with(None, Some("~/Applications/missing.AppImage"), &apps, expand)
+                .unwrap_err();
+        assert!(err.contains("config appimage does not exist"), "{err}");
+        assert!(err.contains(&home_s), "{err}");
+
+        // No explicit candidate falls back to the newest AppImage in apps dir.
+        let got = resolve_appimage_with(None, None, &apps, expand).unwrap();
+        assert_eq!(
+            got.file_name().unwrap().to_string_lossy(),
+            "OBS-Studio-Rust-9.9.9.AppImage"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_env_forwards_hyprland_signature() {
+        let keys = [
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DISPLAY",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+        ];
+        let envs = resolved_env_from(|k| {
+            if keys.contains(&k) {
+                Some(format!("val-{k}"))
+            } else {
+                None
+            }
+        });
+        let names: Vec<&str> = envs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, keys.to_vec());
+        assert!(LAUNCH_ENV_KEYS.contains(&"HYPRLAND_INSTANCE_SIGNATURE"));
+        assert!(LAUNCH_ENV_KEYS.contains(&"WAYLAND_DISPLAY"));
+        assert!(LAUNCH_ENV_KEYS.contains(&"XDG_RUNTIME_DIR"));
+        assert!(LAUNCH_ENV_KEYS.contains(&"DISPLAY"));
     }
 
     fn setup_fixture(tag: &str) -> (PathBuf, SetupPaths) {

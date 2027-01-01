@@ -7,14 +7,15 @@
 //! request fails (`requestStatus.result == false`, transport error, bad JSON).
 use obs_rust_cli::{
     apply_profile, audio_inputs, base64, chapter_action_with, clip_action_args, config_get,
-    config_path, demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty, expand_tilde,
-    grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error, launcher_path,
-    obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running, obs_window,
-    obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
-    record_action_with_demo, repair_session, repair_session_with, resize_obs_window,
+    config_path, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty,
+    expand_tilde, grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error,
+    launcher_path, mako_dnd, obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running,
+    obs_window, obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config,
+    portal_status, record_action_with_demo_force, record_action_with_force, repair_offline_message,
+    repair_portal, repair_session, repair_session_with_portal, resize_obs_window,
     resolve_capture_input, run_sibling, scene_action_with, spawn_hud, state_dir,
-    state_snapshot_with, toggle_input_mute, truncate_chars, truthy_value, window_close,
-    window_move, window_open, zoom_obs_font, Ws,
+    state_snapshot_status_offline, state_snapshot_status_with, toggle_input_mute, truncate_chars,
+    truthy_value, window_close, window_move, window_open, zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -34,22 +35,25 @@ fn failed(ty: &str, r: &Value) {
 fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
     match cmd {
         "toggle-record" => {
-            let st = req(ws, "GetRecordStatus", json!({}))?;
-            let active = st
-                .pointer("/responseData/outputActive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let (ty, word) = if active {
-                ("StopRecord", "stopped")
-            } else {
-                ("StartRecord", "started")
-            };
-            let r = req(ws, ty, json!({}))?;
-            let path = r
-                .pointer("/responseData/outputPath")
+            let force = args.iter().skip(2).any(|a| a == "--force");
+            let demo = args.iter().skip(2).any(|a| a == "--demo");
+            let r = record_action_with_force(ws, "toggle", force)?;
+            let ty = r
+                .get("action")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .unwrap_or("StartRecord");
+            let word = if ty == "StartRecord" {
+                "started"
+            } else {
+                "stopped"
+            };
+            let path = r.get("outputPath").and_then(|v| v.as_str()).unwrap_or("");
             let success = ok(&r);
+            if success {
+                if let Some(add) = demo_dnd_apply(demo, ty) {
+                    mako_dnd(add);
+                }
+            }
             println!("{word} {} {path}", if success { "ok" } else { "FAILED" });
             if success {
                 Ok(0)
@@ -59,14 +63,23 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
             }
         }
         "start-record" | "stop-record" => {
-            let ty = if cmd == "start-record" {
-                "StartRecord"
+            let mode = if cmd == "start-record" {
+                "start"
             } else {
-                "StopRecord"
+                "stop"
             };
-            let r = req(ws, ty, json!({}))?;
+            let force = args.iter().skip(2).any(|a| a == "--force");
+            let demo = args.iter().skip(2).any(|a| a == "--demo");
+            let r = record_action_with_force(ws, mode, force)?;
+            let ty = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let success = ok(&r);
+            if success {
+                if let Some(add) = demo_dnd_apply(demo, ty) {
+                    mako_dnd(add);
+                }
+            }
             println!("{}", pretty(&r));
-            if ok(&r) {
+            if success {
                 Ok(0)
             } else {
                 failed(ty, &r);
@@ -160,7 +173,8 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                 return Ok(1);
             }
             let rd = r.get("responseData").cloned().unwrap_or(Value::Null);
-            println!("{}", pretty(&rd));
+            let (redacted_rd, _keys) = redact_input_settings_response(&rd);
+            println!("{}", pretty(&redacted_rd));
             Ok(0)
         }
         "props" => {
@@ -351,6 +365,40 @@ fn looks_secret(s: &str) -> bool {
     .any(|w| l.contains(w))
 }
 
+/// Split an input-settings map into public keys and redacted secret keys
+/// (shared by `doctor` capture_probe and `obs-ws settings`).
+fn redact_settings_map(
+    s: &serde_json::Map<String, Value>,
+) -> (serde_json::Map<String, Value>, Vec<String>) {
+    let mut public = serde_json::Map::new();
+    let mut redacted = Vec::new();
+    for (k, v) in s {
+        if looks_secret(k) {
+            redacted.push(k.clone());
+        } else {
+            public.insert(k.clone(), v.clone());
+        }
+    }
+    (public, redacted)
+}
+
+/// Apply the doctor-style redaction to a `GetInputSettings` `responseData`
+/// object: secrets (e.g. Wayland `RestoreToken`) are dropped and their key
+/// names are listed in `redacted_settings_keys`.
+fn redact_input_settings_response(rd: &Value) -> (Value, Vec<String>) {
+    let mut out = rd.clone();
+    let mut redacted = Vec::new();
+    if let Some(input) = rd.get("inputSettings").and_then(|v| v.as_object()) {
+        let (public, keys) = redact_settings_map(input);
+        redacted = keys;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("inputSettings".into(), Value::Object(public));
+            obj.insert("redacted_settings_keys".into(), json!(redacted));
+        }
+    }
+    (out, redacted)
+}
+
 fn newest_obs_log() -> Option<PathBuf> {
     let rd = std::fs::read_dir(obs_config_dir().join("logs")).ok()?;
     rd.flatten()
@@ -465,20 +513,13 @@ fn capture_probe(ws: &mut Ws, arg: Option<&str>) -> Value {
         Err(e) => return json!({"error": e}),
     };
     let settings = req(ws, "GetInputSettings", json!({"inputName": name})).unwrap_or(Value::Null);
-    let mut public = serde_json::Map::new();
-    let mut redacted: Vec<String> = Vec::new();
-    if let Some(s) = settings
+    let (public, redacted) = match settings
         .pointer("/responseData/inputSettings")
         .and_then(|v| v.as_object())
     {
-        for (k, v) in s {
-            if looks_secret(k) {
-                redacted.push(k.clone());
-            } else {
-                public.insert(k.clone(), v.clone());
-            }
-        }
-    }
+        Some(s) => redact_settings_map(s),
+        None => (serde_json::Map::new(), Vec::new()),
+    };
     let mut items = Vec::new();
     if let Ok(sc) = req(ws, "GetSceneList", json!({})) {
         for s in sc
@@ -997,7 +1038,8 @@ ops:
   doctor                     diagnostics (portal staleness, capture, GPU, paths, disk)
   repair                     restart stale portal, fit capture, open picker if 0x0
   record [start|stop|toggle] recording control (arg defaults to toggle;
-                             args {demo:true} toggles mako DND with the recording)
+                             args {demo:true} toggles mako DND + demo-dnd.active marker;
+                             args {force:true} bypasses the <10 GiB low-disk guard)
   pause                      toggle record pause
   scene [name]               switch scene (omit arg to list scenes)
   chapter <label>            insert a recording chapter marker
@@ -1314,6 +1356,32 @@ fn mcp_doctor(session: &mut McpSession) -> String {
     }
 }
 
+/// MCP repair: run `repair_portal(true)` (which calls `ensure_portal_fresh()`)
+/// BEFORE the WS connect attempt; when OBS is offline return the clean
+/// portal-aware `repair_offline_message(restarted)` instead of a raw transport error.
+fn mcp_repair(session: &mut McpSession) -> Result<String, String> {
+    let portal = repair_portal(true);
+    match session.with_ws(|ws| repair_session_with_portal(ws, &portal)) {
+        Ok(v) => Ok(v.to_string()),
+        Err(e) if is_transport_error(&e) || e.contains("obs-websocket connect failed") => {
+            Err(repair_offline_message(portal.restarted).to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// MCP status: full HUD `get_state` 1:1 telemetry (audio, disk_free_gb,
+/// disk_low, profile, encoder, whisper_ready); offline returns the same schema.
+fn mcp_status(session: &mut McpSession) -> Result<String, String> {
+    match session.with_ws(state_snapshot_status_with) {
+        Ok(v) => Ok(v.to_string()),
+        Err(e) if is_transport_error(&e) || e.contains("obs-websocket connect failed") => {
+            Ok(state_snapshot_status_offline().to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn mcp_preview(session: &mut McpSession, path: Option<&str>) -> Result<String, String> {
     let bytes = session.with_ws(|ws| grab_preview_png(ws, None, 960, 80))?;
     let out = match path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1367,7 +1435,7 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
     let arg = arg_str(args, "arg");
     let sub = args.get("args").cloned().unwrap_or(Value::Null);
     match op {
-        CtlOp::Status => session.with_ws(state_snapshot_with).map(|v| v.to_string()),
+        CtlOp::Status => mcp_status(session),
         CtlOp::Audio => match arg.filter(|a| !a.trim().is_empty()) {
             None => session.with_ws(audio_inputs).map(|v| json!(v).to_string()),
             Some(name) => {
@@ -1378,9 +1446,7 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
             }
         },
         CtlOp::Doctor => Ok(mcp_doctor(session)),
-        CtlOp::Repair => session
-            .with_ws(|ws| repair_session_with(ws, true))
-            .map(|v| v.to_string()),
+        CtlOp::Repair => mcp_repair(session),
         CtlOp::Record => {
             let mode = arg_str(&sub, "action")
                 .or_else(|| arg_str(&sub, "mode"))
@@ -1388,12 +1454,13 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
                 .unwrap_or_else(|| "toggle".into());
             let mode = mode.trim().to_string();
             let demo = demo_dnd_enabled(&sub) || demo_dnd_enabled(args);
+            let force = arg_bool(&sub, "force") || arg_bool(args, "force");
             session
-                .with_ws(|ws| record_action_with_demo(ws, &mode, demo))
+                .with_ws(|ws| record_action_with_demo_force(ws, &mode, demo, force))
                 .map(|v| v.to_string())
         }
         CtlOp::Pause => session
-            .with_ws(|ws| record_action_with_demo(ws, "pause", false))
+            .with_ws(|ws| record_action_with_demo_force(ws, "pause", false, false))
             .map(|v| v.to_string()),
         CtlOp::Scene => {
             let scene = arg_str(&sub, "name")
@@ -1441,10 +1508,8 @@ fn mcp_call_tool(session: &mut McpSession, name: &str, args: &Value) -> Result<S
         "obs_help" => Ok(OBS_HELP.to_string()),
         "obs_ctl" => mcp_ctl(session, args),
         "obs_doctor" => Ok(mcp_doctor(session)),
-        "obs_repair" => session
-            .with_ws(|ws| repair_session_with(ws, true))
-            .map(|v| v.to_string()),
-        "obs_status" => session.with_ws(state_snapshot_with).map(|v| v.to_string()),
+        "obs_repair" => mcp_repair(session),
+        "obs_status" => mcp_status(session),
         "obs_record" => {
             let mode = arg_str(args, "action")
                 .or_else(|| arg_str(args, "arg"))
@@ -1452,8 +1517,9 @@ fn mcp_call_tool(session: &mut McpSession, name: &str, args: &Value) -> Result<S
                 .unwrap_or_else(|| "toggle".into());
             let mode = mode.trim().to_string();
             let demo = demo_dnd_enabled(args);
+            let force = arg_bool(args, "force");
             session
-                .with_ws(|ws| record_action_with_demo(ws, &mode, demo))
+                .with_ws(|ws| record_action_with_demo_force(ws, &mode, demo, force))
                 .map(|v| v.to_string())
         }
         "obs_scene" => {
@@ -1672,6 +1738,35 @@ mod tests {
         assert!(looks_secret("auth_header"));
         assert!(!looks_secret("show_cursor"));
         assert!(!looks_secret("width"));
+    }
+
+    #[test]
+    fn settings_redaction_drops_restore_token() {
+        let rd = json!({
+            "inputKind": "pipewire-screen-capture-source",
+            "inputSettings": {
+                "RestoreToken": "dummy-restore-value-123",
+                "ShowCursor": true,
+                "RestorePolicy": "1"
+            }
+        });
+        let (safe, keys) = redact_input_settings_response(&rd);
+        let printed = safe.to_string();
+        assert!(
+            !printed.contains("dummy-restore-value-123"),
+            "secret value leaked: {printed}"
+        );
+        assert!(safe["inputSettings"].get("RestoreToken").is_none());
+        assert_eq!(keys, vec!["RestoreToken".to_string()]);
+        assert_eq!(safe["redacted_settings_keys"][0], "RestoreToken");
+        assert_eq!(safe["inputSettings"]["ShowCursor"], true);
+        assert_eq!(safe["inputSettings"]["RestorePolicy"], "1");
+
+        // Non-secret settings are unchanged.
+        let clean = json!({"inputSettings": {"ShowCursor": false}});
+        let (safe2, keys2) = redact_input_settings_response(&clean);
+        assert!(keys2.is_empty());
+        assert_eq!(safe2["inputSettings"]["ShowCursor"], false);
     }
 
     #[test]

@@ -366,19 +366,38 @@ pub fn obs_ws_password() -> String {
         .to_string()
 }
 
-/// Resolve `host:port`: `OBS_WS_HOST`/`OBS_WS_PORT` env > OBS `config.json`
-/// `server_port` > `127.0.0.1:4455`.
+/// Resolve `host:port` with full precedence: `OBS_WS_HOST`/`OBS_WS_PORT` env
+/// > config.toml `ws_host`/`ws_port` > OBS `config.json` `server_port`
+/// > `127.0.0.1:4455`.
+pub fn obs_ws_addr_from_sources(
+    env_host: Option<&str>,
+    env_port: Option<&str>,
+    toml_host: Option<&str>,
+    toml_port: Option<&str>,
+    obs_port: Option<u16>,
+) -> String {
+    let host = [env_host, toml_host]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1");
+    let port = [env_port, toml_port]
+        .into_iter()
+        .flatten()
+        .find_map(|p| p.trim().parse::<u16>().ok())
+        .or(obs_port)
+        .unwrap_or(4455);
+    format!("{host}:{port}")
+}
+
+/// Backwards-compatible three-source resolver (env > OBS config.json > default).
 pub fn obs_ws_addr_from(
     host: Option<&str>,
     port_env: Option<&str>,
     cfg_port: Option<u16>,
 ) -> String {
-    let host = host.filter(|h| !h.is_empty()).unwrap_or("127.0.0.1");
-    let port = port_env
-        .and_then(|p| p.trim().parse::<u16>().ok())
-        .or(cfg_port)
-        .unwrap_or(4455);
-    format!("{host}:{port}")
+    obs_ws_addr_from_sources(host, port_env, None, None, cfg_port)
 }
 
 pub fn obs_ws_addr() -> String {
@@ -387,9 +406,12 @@ pub fn obs_ws_addr() -> String {
         .get("server_port")
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok());
-    obs_ws_addr_from(
+    let toml = config();
+    obs_ws_addr_from_sources(
         env_nonempty("OBS_WS_HOST").as_deref(),
         env_nonempty("OBS_WS_PORT").as_deref(),
+        toml.get("ws_host").map(String::as_str),
+        toml.get("ws_port").map(String::as_str),
         cfg_port,
     )
 }
@@ -1475,15 +1497,20 @@ pub fn apply_profile(preset: &str, dry_run: bool) -> Result<serde_json::Value, S
 
 /* ---------------- recordings directory / clip listing ---------------- */
 
-/// Expand a leading `~` / `~/` against `$HOME`.
-pub fn expand_tilde(path: &str) -> PathBuf {
+/// Expand a leading `~` / `~/` against an explicit home directory.
+pub fn expand_tilde_in(path: &str, home: &str) -> PathBuf {
     if path == "~" {
-        return PathBuf::from(home());
+        return PathBuf::from(home);
     }
     if let Some(rest) = path.strip_prefix("~/") {
-        return PathBuf::from(home()).join(rest);
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
+}
+
+/// Expand a leading `~` / `~/` against `$HOME`.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    expand_tilde_in(path, &home())
 }
 
 /// `videos_dir` from config.toml (default `~/Videos/OBS-Rust`).
@@ -1580,6 +1607,21 @@ pub fn bytes_to_gb(bytes: u64) -> f64 {
 /// True when the free-space reading is known and below [`DISK_LOW_GB`].
 pub fn disk_low(disk_free_gb: Option<f64>) -> bool {
     disk_free_gb.is_some_and(|gb| gb < DISK_LOW_GB)
+}
+
+/// Exact user-facing refusal when a new recording would start below the
+/// [`DISK_LOW_GB`] floor.
+pub const DISK_LOW_RECORD_MSG: &str =
+    "Low disk space (< 10 GiB free) — free space before recording";
+
+/// Refuse a new recording when free space is known to be below [`DISK_LOW_GB`]
+/// unless the caller explicitly opts in with `force`.
+pub fn start_record_disk_guard(disk_free_gb: Option<f64>, force: bool) -> Result<(), String> {
+    if !force && disk_low(disk_free_gb) {
+        Err(DISK_LOW_RECORD_MSG.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// Free GiB (1 decimal) on [`videos_dir`], read via `df -PB1` (zero extra crates).
@@ -1826,10 +1868,7 @@ pub fn audio_inputs(ws: &mut Ws) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
     for (name, kind) in audio_inputs_from_list(&list) {
         let r = obs_req(ws, "GetInputMute", serde_json::json!({"inputName": name}))?;
-        let muted = r
-            .pointer("/responseData/inputMuted")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
+        let muted = muted_from_response(&r)?;
         out.push(serde_json::json!({
             "name": name,
             "kind": kind,
@@ -1837,6 +1876,17 @@ pub fn audio_inputs(ws: &mut Ws) -> Result<Vec<serde_json::Value>, String> {
         }));
     }
     Ok(out)
+}
+
+/// Interpret a `GetInputMute` response: a failed request must never be
+/// silently reported as "unmuted" (`false`).
+pub fn muted_from_response(r: &serde_json::Value) -> Result<bool, String> {
+    if !obs_ok(r) {
+        return Err(format!("GetInputMute failed: {}", obs_request_status(r)));
+    }
+    Ok(r.pointer("/responseData/inputMuted")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false))
 }
 
 /// Mute/unmute an input explicitly (`Some(bool)`, SetInputMute) or toggle it
@@ -2032,20 +2082,71 @@ fn restart_portal_service() -> Result<(), String> {
     }
 }
 
+/// Single portal-repair outcome captured *before* any obs-websocket connect:
+/// `before` remains the stale snapshot that justified the restart even after
+/// `after` is fresh, so `portal_restarted` is reported accurately.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalRepair {
+    pub before: PortalStatus,
+    pub after: PortalStatus,
+    pub restarted: bool,
+    pub restart_error: Option<String>,
+}
+
+/// Pure seam around the restart attempt for unit tests.
+pub fn repair_portal_with<R, A>(
+    before: PortalStatus,
+    restart_portal: bool,
+    restart: R,
+    after_status: A,
+) -> PortalRepair
+where
+    R: FnOnce() -> Result<bool, String>,
+    A: FnOnce() -> PortalStatus,
+{
+    let mut restarted = false;
+    let mut restart_error = None;
+    if restart_portal {
+        match restart() {
+            Ok(r) => restarted = r,
+            Err(e) => restart_error = Some(e),
+        }
+    }
+    PortalRepair {
+        before,
+        after: after_status(),
+        restarted,
+        restart_error,
+    }
+}
+
+/// Run `ensure_portal_fresh()` once (before obs-websocket connect) while
+/// capturing the pre-restart snapshot for the receipt.
+pub fn repair_portal(restart_portal: bool) -> PortalRepair {
+    repair_portal_with(
+        portal_status(),
+        restart_portal,
+        ensure_portal_fresh,
+        portal_status,
+    )
+}
+
 /// Restart a stale portal, fit the capture source to the canvas and open the
 /// input properties dialog when the capture source has no live stream (0x0).
 pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_json::Value, String> {
-    let before = portal_status();
+    let portal = repair_portal(restart_portal);
+    repair_session_with_portal(ws, &portal)
+}
+
+/// Apply the repair against an already-captured [`PortalRepair`] (the caller
+/// ran `repair_portal()` before connecting / evaluating offline state).
+pub fn repair_session_with_portal(
+    ws: &mut Ws,
+    portal: &PortalRepair,
+) -> Result<serde_json::Value, String> {
+    let before = &portal.before;
+    let after = &portal.after;
     let stale_before = before.stale();
-    let mut portal_restarted = false;
-    let mut portal_restart_error: Option<String> = None;
-    if stale_before && restart_portal {
-        match restart_portal_service() {
-            Ok(()) => portal_restarted = true,
-            Err(e) => portal_restart_error = Some(e),
-        }
-    }
-    let after = portal_status();
 
     let video = obs_req(ws, "GetVideoSettings", serde_json::json!({}))?;
     if !obs_ok(&video) {
@@ -2128,7 +2229,7 @@ pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_js
         "ok": transform_ok,
         "portal_stale_before": stale_before,
         "portal_stale_after": after.stale(),
-        "portal_restarted": portal_restarted,
+        "portal_restarted": portal.restarted,
         "portal_pid_before": before.portal_pid,
         "pipewire_pid": before.pipewire_pid,
         "portal_pid_after": after.portal_pid,
@@ -2149,7 +2250,7 @@ pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_js
         "window_focused": window_focused,
         "window_address": window_address,
     });
-    if let Some(e) = portal_restart_error {
+    if let Some(e) = &portal.restart_error {
         receipt["portal_restart_error"] = serde_json::json!(e);
     }
     if let Some(e) = props_error {
@@ -2162,22 +2263,44 @@ pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_js
 }
 
 pub fn repair_session(restart_portal: bool) -> Result<serde_json::Value, String> {
-    let portal_restarted = if restart_portal {
-        ensure_portal_fresh().unwrap_or(false)
-    } else {
-        false
-    };
+    // Portal freshness is handled once, before the WS connect, and the same
+    // outcome is carried into the receipt (never double-checked after restart).
+    let portal = repair_portal(restart_portal);
     let mut ws = match Ws::connect() {
         Ok(ws) => ws,
         Err(e) if is_transport_error(&e) || e.contains("obs-websocket connect failed") => {
-            return Err(repair_offline_message(portal_restarted).to_string());
+            return Err(repair_offline_message(portal.restarted).to_string());
         }
         Err(e) => return Err(e),
     };
-    repair_session_with(&mut ws, restart_portal)
+    repair_session_with_portal(&mut ws, &portal)
 }
 
-pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
+/// Omarchy bar-widget state value for a successful record transition.
+pub fn rec_state_for_action(action: &str) -> Option<&'static str> {
+    match action {
+        "StartRecord" => Some("rec"),
+        "StopRecord" => Some("idle"),
+        _ => None,
+    }
+}
+
+/// Write `<dir>/obs-rec.state` atomically-enough for the bar widget (`rec`/`idle`).
+pub fn write_rec_state_in(dir: &Path, value: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join("obs-rec.state"), format!("{value}\n"));
+}
+
+/// Sync the Omarchy bar widget state file under the live state dir.
+pub fn write_rec_state(value: &str) {
+    write_rec_state_in(&state_dir(), value);
+}
+
+pub fn record_action_with_force(
+    ws: &mut Ws,
+    mode: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
     let mode = match mode.trim() {
         "" => "toggle",
         m => m,
@@ -2213,6 +2336,9 @@ pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
             ));
         }
     };
+    if ty == "StartRecord" {
+        start_record_disk_guard(disk_free_gb(), force)?;
+    }
     let r = obs_req(ws, ty, serde_json::json!({}))?;
     let ok = obs_ok(&r);
     let output_path = r
@@ -2226,6 +2352,11 @@ pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
         "outputPath": output_path,
         "requestStatus": obs_request_status(&r),
     });
+    if ok {
+        if let Some(state_value) = rec_state_for_action(ty) {
+            write_rec_state(state_value);
+        }
+    }
     if ok && ty == "StartRecord" {
         match reset_active_chapters() {
             Ok(p) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
@@ -2242,9 +2373,18 @@ pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
     Ok(out)
 }
 
+pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
+    record_action_with_force(ws, mode, false)
+}
+
 pub fn record_action(mode: &str) -> Result<serde_json::Value, String> {
     let mut ws = Ws::connect()?;
     record_action_with(&mut ws, mode)
+}
+
+pub fn record_action_force(mode: &str, force: bool) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    record_action_with_force(&mut ws, mode, force)
 }
 
 pub fn scene_action_with(ws: &mut Ws, scene: Option<&str>) -> Result<serde_json::Value, String> {
@@ -2471,6 +2611,28 @@ pub fn state_snapshot_offline(portal_stale: bool, tctl_c: Option<f64>) -> serde_
     })
 }
 
+/// Attach the exact telemetry set the HUD `get_state` exposes (`audio`,
+/// `disk_free_gb`, `disk_low`, `profile`, `encoder`, `whisper_ready`) so CLI
+/// and MCP status snapshots match the HUD 1:1.
+pub fn attach_status_telemetry(
+    mut snapshot: serde_json::Value,
+    audio: Vec<serde_json::Value>,
+    disk_free_gb: Option<f64>,
+    profile: &str,
+    encoder: &str,
+    whisper_ready: bool,
+) -> serde_json::Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("audio".into(), serde_json::json!(audio));
+        obj.insert("disk_free_gb".into(), serde_json::json!(disk_free_gb));
+        obj.insert("disk_low".into(), serde_json::json!(disk_low(disk_free_gb)));
+        obj.insert("profile".into(), serde_json::json!(profile));
+        obj.insert("encoder".into(), serde_json::json!(encoder));
+        obj.insert("whisper_ready".into(), serde_json::json!(whisper_ready));
+    }
+    snapshot
+}
+
 /// Full `/api/state` snapshot using caller-supplied cached environment values.
 /// Returns `Err` on obs-websocket transport errors so keep-alive servers can
 /// reconnect instead of silently caching an empty snapshot.
@@ -2556,6 +2718,42 @@ pub fn state_snapshot_with_env(
 pub fn state_snapshot_with(ws: &mut Ws) -> Result<serde_json::Value, String> {
     let portal = portal_status();
     state_snapshot_with_env(ws, portal.stale(), tctl_c())
+}
+
+/// Complete status snapshot (HUD `get_state` 1:1 telemetry) for CLI/MCP.
+pub fn state_snapshot_status_with(ws: &mut Ws) -> Result<serde_json::Value, String> {
+    let portal = portal_status();
+    let snapshot = state_snapshot_with_env(ws, portal.stale(), tctl_c())?;
+    let audio = match audio_inputs(ws) {
+        Ok(a) => a,
+        Err(e) if is_transport_error(&e) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let disk = disk_free_gb();
+    let (profile, encoder) = profile_encoder_telemetry();
+    Ok(attach_status_telemetry(
+        snapshot,
+        audio,
+        disk,
+        &profile,
+        &encoder,
+        whisper_ready(),
+    ))
+}
+
+/// Offline counterpart of [`state_snapshot_status_with`] with the same schema.
+pub fn state_snapshot_status_offline() -> serde_json::Value {
+    let portal = portal_status();
+    let disk = disk_free_gb();
+    let (profile, encoder) = profile_encoder_telemetry();
+    attach_status_telemetry(
+        state_snapshot_offline(portal.stale(), tctl_c()),
+        Vec::new(),
+        disk,
+        &profile,
+        &encoder,
+        whisper_ready(),
+    )
 }
 
 pub fn state_snapshot() -> serde_json::Value {
@@ -2969,9 +3167,31 @@ pub fn zoom_blocked_while_recording(recording_active: bool) -> Result<(), String
     }
 }
 
+/// Best-effort recording state for the zoom guard: query OBS over a short
+/// obs-websocket connection only when the process is running; `None` means
+/// the state could not be confirmed (offline / connect failure).
+pub fn recording_active_best_effort() -> Option<bool> {
+    if !obs_running() {
+        return Some(false);
+    }
+    let mut ws = Ws::connect().ok()?;
+    let r = obs_req(&mut ws, "GetRecordStatus", serde_json::json!({})).ok()?;
+    if !obs_ok(&r) {
+        return None;
+    }
+    r.pointer("/responseData/outputActive")
+        .and_then(|v| v.as_bool())
+}
+
+/// Universal zoom guard pure seam: only an explicit active recording blocks.
+pub fn zoom_guard_from_status(active: Option<bool>) -> Result<(), String> {
+    zoom_blocked_while_recording(active == Some(true))
+}
+
 /// `obs-zoom` action in-process: `+|-|0|N` (restarts OBS when the value changes).
 pub fn zoom_obs_font(arg: &str) -> Result<String, String> {
     hypr_env();
+    zoom_guard_from_status(recording_active_best_effort())?;
     let ini = obs_config_dir().join("user.ini");
     let cur = std::fs::read_to_string(&ini)
         .ok()
@@ -3118,6 +3338,31 @@ pub fn mako_dnd(add: bool) {
         .status();
 }
 
+/// Cross-surface DND-armed marker:
+/// `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/demo-dnd.active`.
+pub fn demo_dnd_marker_path() -> PathBuf {
+    state_dir().join("demo-dnd.active")
+}
+
+pub fn demo_dnd_marker_exists_in(path: &Path) -> bool {
+    path.is_file()
+}
+
+pub fn set_demo_dnd_marker_in(path: &Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, "demo\n").map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+pub fn clear_demo_dnd_marker_in(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
 /// Pure demo-DND state machine result: which mako transition to apply (if any)
 /// and the `demo_dnd_active` flag afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3126,9 +3371,9 @@ pub struct DemoDndStep {
     pub armed_after: bool,
 }
 
-/// Arming happens when a recording starts with Demo Safe Mode requested; ANY
-/// stop disarms and always restores notifications, even if `demo` was
-/// unchecked mid-recording.
+/// Arming happens when a recording starts with Demo Safe Mode requested; a
+/// stop disarms, but only pulls DND when WE armed it (marker exists) — a
+/// user-enabled do-not-disturb is never clobbered.
 pub fn demo_dnd_step(armed: bool, demo_requested: bool, record_action: &str) -> DemoDndStep {
     match record_action {
         "StartRecord" => {
@@ -3145,7 +3390,7 @@ pub fn demo_dnd_step(armed: bool, demo_requested: bool, record_action: &str) -> 
             }
         }
         "StopRecord" => DemoDndStep {
-            dnd: Some(false),
+            dnd: if armed { Some(false) } else { None },
             armed_after: false,
         },
         _ => DemoDndStep {
@@ -3153,6 +3398,29 @@ pub fn demo_dnd_step(armed: bool, demo_requested: bool, record_action: &str) -> 
             armed_after: armed,
         },
     }
+}
+
+/// Apply [`demo_dnd_step`] against a marker file (test seam): creates the
+/// marker on demo start, removes it on stop only when it was present, and
+/// returns the mako transition the caller should perform.
+pub fn demo_dnd_apply_in(marker: &Path, demo_requested: bool, record_action: &str) -> Option<bool> {
+    let armed = demo_dnd_marker_exists_in(marker);
+    let step = demo_dnd_step(armed, demo_requested, record_action);
+    match step.dnd {
+        Some(true) => {
+            let _ = set_demo_dnd_marker_in(marker);
+        }
+        Some(false) if armed => {
+            let _ = clear_demo_dnd_marker_in(marker);
+        }
+        _ => {}
+    }
+    step.dnd
+}
+
+/// Cross-surface marker-backed DND transition (HUD, obs-rec, MCP all agree).
+pub fn demo_dnd_apply(demo_requested: bool, record_action: &str) -> Option<bool> {
+    demo_dnd_apply_in(&demo_dnd_marker_path(), demo_requested, record_action)
 }
 
 /// Apply [`demo_dnd_step`] to the shared armed flag; the caller performs the
@@ -3167,32 +3435,40 @@ pub fn update_demo_dnd_state(
     step
 }
 
-/// Record action + optional Demo Safe Mode DND: on success, toggles mako DND to
-/// match the transition (`StartRecord` -> on, `StopRecord` -> off) and records
-/// `demo_dnd` in the response.
+/// Record action + optional Demo Safe Mode DND backed by the cross-surface
+/// `demo-dnd.active` marker: demo start arms DND + creates the marker; a stop
+/// pulls DND only when the marker exists so user-enabled DND is untouched.
+pub fn record_action_with_demo_force(
+    ws: &mut Ws,
+    mode: &str,
+    demo: bool,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let mut val = record_action_with_force(ws, mode, force)?;
+    let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+    let act = val
+        .get("action")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if ok {
+        if let Some(add) = demo_dnd_apply(demo, &act) {
+            mako_dnd(add);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("demo_dnd".into(), serde_json::json!(add));
+            }
+        }
+    }
+    Ok(val)
+}
+
+/// Record action + optional Demo Safe Mode DND (`force: false` disk guard).
 pub fn record_action_with_demo(
     ws: &mut Ws,
     mode: &str,
     demo: bool,
 ) -> Result<serde_json::Value, String> {
-    let mut val = record_action_with(ws, mode)?;
-    if demo {
-        let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-        let act = val
-            .get("action")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        if ok {
-            if let Some(add) = dnd_action(&act) {
-                mako_dnd(add);
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("demo_dnd".into(), serde_json::json!(add));
-                }
-            }
-        }
-    }
-    Ok(val)
+    record_action_with_demo_force(ws, mode, demo, false)
 }
 
 const CLIP_OPS: [&str; 11] = [
@@ -3653,6 +3929,77 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
+    fn ws_addr_precedence_env_over_config_over_obs() {
+        // config.toml ws_host/ws_port beats OBS config.json server_port.
+        assert_eq!(
+            obs_ws_addr_from_sources(None, None, Some("10.0.0.5"), Some("4500"), Some(4460)),
+            "10.0.0.5:4500"
+        );
+        // Env host/port override config.toml completely.
+        assert_eq!(
+            obs_ws_addr_from_sources(
+                Some("127.0.0.9"),
+                Some("5001"),
+                Some("10.0.0.5"),
+                Some("4500"),
+                Some(4460)
+            ),
+            "127.0.0.9:5001"
+        );
+        // Invalid/blank config values fall through to the next source.
+        assert_eq!(
+            obs_ws_addr_from_sources(None, None, Some("  "), Some("notaport"), Some(4460)),
+            "127.0.0.1:4460"
+        );
+        // Config host with OBS config port (config port missing).
+        assert_eq!(
+            obs_ws_addr_from_sources(None, Some("bad"), Some("localhost"), None, Some(4456)),
+            "localhost:4456"
+        );
+        // Nothing configured -> default.
+        assert_eq!(
+            obs_ws_addr_from_sources(None, None, None, None, None),
+            "127.0.0.1:4455"
+        );
+    }
+
+    #[test]
+    fn muted_from_response_requires_ok_status() {
+        let ok_muted = serde_json::json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {"inputMuted": true}
+        });
+        assert!(muted_from_response(&ok_muted).unwrap());
+        let ok_unmuted = serde_json::json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {"inputMuted": false}
+        });
+        assert!(!muted_from_response(&ok_unmuted).unwrap());
+        let failed = serde_json::json!({
+            "requestStatus": {"result": false, "code": 600},
+            "responseData": {}
+        });
+        let err = muted_from_response(&failed).unwrap_err();
+        assert!(err.contains("GetInputMute failed"), "{err}");
+    }
+
+    #[test]
+    fn start_record_disk_guard_refuses_low_disk_unless_forced() {
+        assert!(start_record_disk_guard(None, false).is_ok());
+        assert!(start_record_disk_guard(Some(50.0), false).is_ok());
+        assert!(start_record_disk_guard(Some(10.0), false).is_ok());
+        let err = start_record_disk_guard(Some(9.9), false).unwrap_err();
+        assert_eq!(err, DISK_LOW_RECORD_MSG);
+        assert_eq!(
+            err,
+            "Low disk space (< 10 GiB free) — free space before recording"
+        );
+        // force bypasses the refusal.
+        assert!(start_record_disk_guard(Some(9.9), true).is_ok());
+        assert!(start_record_disk_guard(Some(0.0), true).is_ok());
+    }
+
+    #[test]
     fn truncate_is_char_safe() {
         assert_eq!(truncate_chars("hello", 10), "hello");
         assert_eq!(truncate_chars("hello", 5), "hello");
@@ -4109,6 +4456,37 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
+    fn universal_zoom_guard_uses_best_effort_recording_status() {
+        assert!(zoom_guard_from_status(Some(false)).is_ok());
+        assert!(zoom_guard_from_status(None).is_ok());
+        let err = zoom_guard_from_status(Some(true)).unwrap_err();
+        assert_eq!(
+            err,
+            "Stop recording before changing OBS text scale (restarts OBS)"
+        );
+    }
+
+    #[test]
+    fn rec_state_sync_writes_obs_rec_state() {
+        assert_eq!(rec_state_for_action("StartRecord"), Some("rec"));
+        assert_eq!(rec_state_for_action("StopRecord"), Some("idle"));
+        assert_eq!(rec_state_for_action("ToggleRecordPause"), None);
+        let dir = std::env::temp_dir().join(format!("obs-rec-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_rec_state_in(&dir, "rec");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("obs-rec.state")).unwrap(),
+            "rec\n"
+        );
+        write_rec_state_in(&dir, "idle");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("obs-rec.state")).unwrap(),
+            "idle\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn repair_offline_messages_are_clean() {
         assert_eq!(
             repair_offline_message(false),
@@ -4122,7 +4500,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
-    fn demo_dnd_state_machine_arms_on_demo_start_and_restores_on_any_stop() {
+    fn demo_dnd_state_machine_arms_on_demo_start_and_never_clobbers_user_dnd() {
         let armed = AtomicBool::new(false);
         // Start with demo -> arms and enables DND.
         let step = update_demo_dnd_state(&armed, true, "StartRecord");
@@ -4130,15 +4508,17 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         assert!(step.armed_after);
         assert!(armed.load(Ordering::SeqCst));
 
-        // User unchecks demo mid-recording; stop still restores DND & disarms.
+        // User unchecks demo mid-recording; stop still restores DND & disarms
+        // because the marker proves WE armed DND.
         let step = update_demo_dnd_state(&armed, false, "StopRecord");
         assert_eq!(step.dnd, Some(false));
         assert!(!step.armed_after);
         assert!(!armed.load(Ordering::SeqCst));
 
-        // Stop without ever arming still restores DND (always).
+        // Stop without ever arming must NOT pull user-enabled DND.
         let step = update_demo_dnd_state(&armed, false, "StopRecord");
-        assert_eq!(step.dnd, Some(false));
+        assert_eq!(step.dnd, None);
+        assert!(!step.armed_after);
         assert!(!armed.load(Ordering::SeqCst));
 
         // Pause transitions leave the armed state untouched.
@@ -4150,6 +4530,119 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         let step = demo_dnd_step(false, false, "StartRecord");
         assert_eq!(step.dnd, None);
         assert!(!step.armed_after);
+    }
+
+    #[test]
+    fn demo_dnd_marker_file_is_cross_surface_and_non_clobbering() {
+        let root =
+            std::env::temp_dir().join(format!("obs-demo-dnd-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let marker = root.join("obs-rust-omarchy/demo-dnd.active");
+
+        // Stop without marker: never touches DND (user may have enabled it).
+        assert_eq!(demo_dnd_apply_in(&marker, false, "StopRecord"), None);
+        assert!(!demo_dnd_marker_exists_in(&marker));
+
+        // Demo start creates the marker and enables DND.
+        assert_eq!(demo_dnd_apply_in(&marker, true, "StartRecord"), Some(true));
+        assert!(demo_dnd_marker_exists_in(&marker));
+
+        // Another surface (demo=false on stop) sees the marker and restores.
+        assert_eq!(demo_dnd_apply_in(&marker, false, "StopRecord"), Some(false));
+        assert!(!demo_dnd_marker_exists_in(&marker));
+
+        // Second stop without marker is a no-op (non-clobbering).
+        assert_eq!(demo_dnd_apply_in(&marker, false, "StopRecord"), None);
+
+        // Pause never creates/removes the marker.
+        assert_eq!(demo_dnd_apply_in(&marker, true, "ToggleRecordPause"), None);
+        assert!(!demo_dnd_marker_exists_in(&marker));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portal_repair_reports_restart_accurately_without_double_check() {
+        let stale = PortalStatus {
+            portal_pid: Some(100),
+            portal_start: Some(10),
+            pipewire_pid: Some(200),
+            pipewire_start: Some(20),
+        };
+        let fresh = PortalStatus {
+            portal_pid: Some(300),
+            portal_start: Some(30),
+            pipewire_pid: Some(200),
+            pipewire_start: Some(20),
+        };
+        assert!(stale.stale());
+        assert!(!fresh.stale());
+
+        // Pre-restart snapshot stays `before`; the restart is reported true.
+        let outcome = repair_portal_with(stale.clone(), true, || Ok(true), || fresh.clone());
+        assert!(outcome.before.stale());
+        assert!(!outcome.after.stale());
+        assert!(outcome.restarted);
+        assert!(outcome.restart_error.is_none());
+
+        // Restart requested but portal was already fresh -> false.
+        let outcome = repair_portal_with(fresh.clone(), true, || Ok(false), || fresh.clone());
+        assert!(!outcome.restarted);
+
+        // Restart error is surfaced without claiming success.
+        let outcome =
+            repair_portal_with(stale.clone(), true, || Err("boom".into()), || stale.clone());
+        assert!(!outcome.restarted);
+        assert_eq!(outcome.restart_error.as_deref(), Some("boom"));
+
+        // restart_portal=false never calls the restart closure.
+        let outcome = repair_portal_with(
+            stale,
+            false,
+            || panic!("restart must not run"),
+            || fresh.clone(),
+        );
+        assert!(!outcome.restarted);
+        assert_eq!(outcome.after, fresh);
+    }
+
+    #[test]
+    fn status_telemetry_matches_hud_schema() {
+        let snap = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            vec![
+                serde_json::json!({"name": "Mic/Aux", "kind": "pulse_input_capture", "muted": true}),
+            ],
+            Some(42.5),
+            "HUD_Game",
+            "hevc_ffmpeg_vaapi_tex",
+            true,
+        );
+        assert_eq!(snap["audio"][0]["name"], "Mic/Aux");
+        assert_eq!(snap["disk_free_gb"], 42.5);
+        assert_eq!(snap["disk_low"], false);
+        assert_eq!(snap["profile"], "HUD_Game");
+        assert_eq!(snap["encoder"], "hevc_ffmpeg_vaapi_tex");
+        assert_eq!(snap["whisper_ready"], true);
+        let low = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            Vec::new(),
+            Some(9.9),
+            "",
+            "none",
+            false,
+        );
+        assert_eq!(low["disk_low"], true);
+        assert_eq!(low["whisper_ready"], false);
+        let unknown = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            Vec::new(),
+            None,
+            "",
+            "none",
+            false,
+        );
+        assert_eq!(unknown["disk_free_gb"], serde_json::Value::Null);
+        assert_eq!(unknown["disk_low"], false);
     }
 
     #[test]

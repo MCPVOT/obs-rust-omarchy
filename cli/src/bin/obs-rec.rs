@@ -2,11 +2,11 @@
 //! show a desktop toast (notify-send, optional) and write `<state_dir>/obs-rec.state`.
 //!
 //! `--demo` enables Demo Safe Mode: on record start it adds mako's
-//! `do-not-disturb` mode, on stop it removes it (best-effort; a missing
-//! `makoctl` is ignored). The same mode can be enabled persistently with
-//! `dnd_on_record = true` (e.g. under `[demo]` in config.toml).
-use obs_rust_cli::{config_get, record_action, state_dir};
-use std::path::Path;
+//! `do-not-disturb` mode + the cross-surface `demo-dnd.active` marker, on stop
+//! it removes them only when the marker exists (never clobbers user DND).
+//! The same mode can be enabled persistently with `dnd_on_record = true`
+//! (e.g. under `[demo]` in config.toml).
+use obs_rust_cli::{config_get, demo_dnd_apply, mako_dnd, record_action_force};
 use std::process::Command;
 
 fn arg_truthy(raw: &str) -> bool {
@@ -21,14 +21,6 @@ fn demo_dnd_enabled(demo_flag: bool) -> bool {
     demo_flag || config_get("dnd_on_record").is_some_and(|v| arg_truthy(&v))
 }
 
-/// Toggle mako's do-not-disturb mode best-effort; never fails the recording.
-fn mako_dnd(add: bool) {
-    let flag = if add { "-a" } else { "-r" };
-    let _ = Command::new("makoctl")
-        .args(["mode", flag, "do-not-disturb"])
-        .status();
-}
-
 /// Spawn `notify-send` directly; a missing binary is ignored (no shell probe).
 fn toast(title: &str, body: &str, icon: &str) {
     let _ = Command::new("notify-send")
@@ -36,14 +28,9 @@ fn toast(title: &str, body: &str, icon: &str) {
         .status();
 }
 
-fn write_state(dir: &Path, value: &str) {
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join("obs-rec.state"), format!("{value}\n"));
-}
-
 /// Toggle recording; returns `(started, detail, chapters_file)`.
-fn toggle() -> Result<(bool, String, Option<String>), String> {
-    let r = record_action("toggle")?;
+fn toggle(force: bool) -> Result<(bool, String, Option<String>), String> {
+    let r = record_action_force("toggle", force)?;
     let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let action = r
         .get("action")
@@ -70,18 +57,19 @@ fn toggle() -> Result<(bool, String, Option<String>), String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: obs-rec [--demo]  toggle recording (--demo: mako do-not-disturb while recording)");
+        println!("usage: obs-rec [--demo] [--force]  toggle recording (--demo: mako do-not-disturb while recording; --force: bypass low-disk guard)");
         return;
     }
     let demo = args.iter().any(|a| a == "--demo");
+    let force = args.iter().any(|a| a == "--force");
     let dnd = demo_dnd_enabled(demo);
-    let dir = state_dir();
-    match toggle() {
+    match toggle(force) {
         Ok((started, detail, chapters)) => {
-            if dnd {
-                mako_dnd(started);
+            let act = if started { "StartRecord" } else { "StopRecord" };
+            if let Some(add) = demo_dnd_apply(dnd, act) {
+                mako_dnd(add);
             }
-            let (word, value, title, icon) = if started {
+            let (word, _value, title, icon) = if started {
                 ("started", "rec", "OBS: recording started", "media-record")
             } else {
                 (
@@ -91,7 +79,6 @@ fn main() {
                     "media-playback-stop",
                 )
             };
-            write_state(&dir, value);
             let mut out = if detail.is_empty() {
                 format!("{word} ok")
             } else {

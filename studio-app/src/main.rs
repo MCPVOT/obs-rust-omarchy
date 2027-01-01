@@ -23,19 +23,18 @@
 #[cfg(test)]
 use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
-    apply_profile, audio_inputs, base64, base64_encode, chapter_action_with, clip_action_args,
-    confine_to_videos_dir, demo_dnd_enabled, disk_free_gb, disk_low, ensure_portal_fresh,
-    grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
-    open_videos_folder, portal_status, profile_encoder_telemetry, record_action_with,
-    repair_offline_message, repair_session_with, resize_obs_window, run_sibling, scene_action_with,
-    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
-    truthy_value, update_demo_dnd_state, whisper_ready, window_close, window_move, window_open,
-    zoom_blocked_while_recording, zoom_obs_font, WsPool,
+    apply_profile, attach_status_telemetry, audio_inputs, base64, base64_encode,
+    chapter_action_with, clip_action_args, confine_to_videos_dir, demo_dnd_apply, demo_dnd_enabled,
+    disk_free_gb, grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req,
+    open_capture_properties, open_videos_folder, portal_status, profile_encoder_telemetry,
+    record_action_with_force, repair_offline_message, repair_portal, repair_session_with_portal,
+    resize_obs_window, run_sibling, scene_action_with, spawn_detached, state_snapshot_offline,
+    state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value, whisper_ready, window_close,
+    window_move, window_open, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::State;
@@ -60,6 +59,7 @@ struct EnvTelemetry {
     disk_free_gb: Option<f64>,
     profile: String,
     encoder: String,
+    whisper_ready: bool,
 }
 
 struct EnvCache {
@@ -67,14 +67,13 @@ struct EnvCache {
     telemetry: EnvTelemetry,
 }
 
-/// Managed app state: one shared persistent obs-websocket pool + env cache +
-/// Demo Safe Mode DND arming flag.
+/// Managed app state: one shared persistent obs-websocket pool + 5 s env cache.
+/// Demo DND arming lives in the cross-surface `demo-dnd.active` marker file.
 /// `Arc`-backed so commands can clone it into `spawn_blocking` closures.
 #[derive(Default, Clone)]
 struct AppState {
     ws: Arc<WsPool>,
     env: Arc<Mutex<Option<EnvCache>>>,
-    demo_dnd_active: Arc<AtomicBool>,
 }
 
 fn needs_dmabuf_workaround(wayland_display: Option<&str>, dmabuf_renderer: Option<&str>) -> bool {
@@ -96,7 +95,8 @@ fn cache_fresh(age: Duration) -> bool {
 }
 
 /// Read all env telemetry from disk/proc (no obs-websocket calls): thermal,
-/// portal staleness, disk space and the active OBS profile/encoder.
+/// portal staleness, disk space, active OBS profile/encoder and whisper
+/// readiness (cached so 2 s polling never re-walks PATH/config).
 fn read_env_telemetry() -> EnvTelemetry {
     let portal = portal_status();
     let (profile, encoder) = profile_encoder_telemetry();
@@ -106,12 +106,13 @@ fn read_env_telemetry() -> EnvTelemetry {
         disk_free_gb: disk_free_gb(),
         profile,
         encoder,
+        whisper_ready: whisper_ready(),
     }
 }
 
 /// 5-second-cached telemetry (`tctl_c`, `portal_stale`, `disk_free_gb`,
-/// `profile`, `encoder`) so HUD polling triggers zero extra I/O per request
-/// inside the TTL.
+/// `profile`, `encoder`, `whisper_ready`) so HUD polling triggers zero extra
+/// I/O per request inside the TTL.
 fn env_cache(state: &AppState) -> EnvTelemetry {
     let mut guard = state.env.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = guard.as_ref() {
@@ -184,40 +185,6 @@ fn image_data_url_in(root: &Path, path: &str) -> Result<String, String> {
     image_data_url_from_file(&canon)
 }
 
-/// Attach the captions readiness flag to a state snapshot payload.
-fn with_whisper_ready(mut snapshot: Value) -> Value {
-    if let Some(obj) = snapshot.as_object_mut() {
-        obj.insert("whisper_ready".into(), json!(whisper_ready()));
-    }
-    snapshot
-}
-
-/// Attach the audio mixer array (`[{name, kind, muted}]`, empty when offline).
-fn with_audio(mut snapshot: Value, audio: Vec<Value>) -> Value {
-    if let Some(obj) = snapshot.as_object_mut() {
-        obj.insert("audio".into(), json!(audio));
-    }
-    snapshot
-}
-
-/// Attach cached disk-space telemetry (`disk_free_gb`, `disk_low`) to a snapshot.
-fn with_disk_status(mut snapshot: Value, disk_free_gb: Option<f64>) -> Value {
-    if let Some(obj) = snapshot.as_object_mut() {
-        obj.insert("disk_free_gb".into(), json!(disk_free_gb));
-        obj.insert("disk_low".into(), json!(disk_low(disk_free_gb)));
-    }
-    snapshot
-}
-
-/// Attach the active OBS profile basename and recording encoder telemetry.
-fn with_profile_encoder(mut snapshot: Value, profile: &str, encoder: &str) -> Value {
-    if let Some(obj) = snapshot.as_object_mut() {
-        obj.insert("profile".into(), json!(profile));
-        obj.insert("encoder".into(), json!(encoder));
-    }
-    snapshot
-}
-
 /// Parse the optional `muted` boolean from a mute action payload.
 fn parse_mute_flag(v: &Value) -> Result<Option<bool>, String> {
     match v.get("muted") {
@@ -236,28 +203,28 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let tel = env_cache(&state);
-        let snapshot = match state.ws.with_ws(|ws| {
-            let mut snap = state_snapshot_with_env(ws, tel.portal_stale, tel.tctl_c)?;
+        let (snapshot, audio) = match state.ws.with_ws(|ws| {
+            let snap = state_snapshot_with_env(ws, tel.portal_stale, tel.tctl_c)?;
             let audio = match audio_inputs(ws) {
                 Ok(a) => a,
                 Err(e) if is_transport_error(&e) => return Err(e),
                 Err(_) => Vec::new(),
             };
-            if let Some(obj) = snap.as_object_mut() {
-                obj.insert("audio".into(), json!(audio));
-            }
-            Ok(snap)
+            Ok((snap, audio))
         }) {
             Ok(v) => v,
-            Err(_) => with_audio(
+            Err(_) => (
                 state_snapshot_offline(tel.portal_stale, tel.tctl_c),
                 Vec::new(),
             ),
         };
-        with_profile_encoder(
-            with_disk_status(with_whisper_ready(snapshot), tel.disk_free_gb),
+        attach_status_telemetry(
+            snapshot,
+            audio,
+            tel.disk_free_gb,
             &tel.profile,
             &tel.encoder,
+            tel.whisper_ready,
         )
     })
     .await
@@ -744,7 +711,11 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
         "record" => {
             let mode = s("mode").unwrap_or_else(|| "toggle".into());
             let demo = demo_dnd_enabled(v);
-            match state.ws.with_ws(|ws| record_action_with(ws, &mode)) {
+            let force = parse_bool_flag(v, "force");
+            match state
+                .ws
+                .with_ws(|ws| record_action_with_force(ws, &mode, force))
+            {
                 Ok(mut val) => {
                     let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                     if !ok {
@@ -755,8 +726,7 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let step = update_demo_dnd_state(&state.demo_dnd_active, demo, &act);
-                    if let Some(add) = step.dnd {
+                    if let Some(add) = demo_dnd_apply(demo, &act) {
                         mako_dnd(add);
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("demo_dnd".into(), json!(add));
@@ -775,7 +745,7 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                     st.pointer("/responseData/outputPaused")
                         .and_then(|x| x.as_bool())
                 });
-            record_action_with(ws, "pause").map(|val| (was_paused, val))
+            record_action_with_force(ws, "pause", false).map(|val| (was_paused, val))
         }) {
             Ok((was_paused, val)) => ok_outcome(val, |val| pause_detail(was_paused, val)),
             Err(e) => ActionOutcome::Failed(e),
@@ -824,12 +794,17 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
             None => ActionOutcome::BadRequest("mute requires a non-empty `input`".into()),
         },
         "repair" => {
-            let portal_restarted = ensure_portal_fresh().unwrap_or(false);
-            match state.ws.with_ws(|ws| repair_session_with(ws, true)) {
+            // Capture/restart the portal once BEFORE connecting, then pass the
+            // same outcome into the receipt (no double-check => accurate flag).
+            let portal = repair_portal(true);
+            match state
+                .ws
+                .with_ws(|ws| repair_session_with_portal(ws, &portal))
+            {
                 Ok(val) => ok_outcome(val, repair_detail),
                 Err(e) => {
                     if is_transport_error(&e) || e.contains("obs-websocket connect failed") {
-                        ActionOutcome::Failed(repair_offline_message(portal_restarted).into())
+                        ActionOutcome::Failed(repair_offline_message(portal.restarted).into())
                     } else {
                         ActionOutcome::Failed(e)
                     }
@@ -852,18 +827,8 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
         }
         "zoom" => {
             let arg = s("arg").unwrap_or_else(|| "+".into());
-            let recording_active = state
-                .ws
-                .with_ws(|ws| obs_req(ws, "GetRecordStatus", json!({})))
-                .ok()
-                .and_then(|st| {
-                    st.pointer("/responseData/outputActive")
-                        .and_then(|x| x.as_bool())
-                })
-                .unwrap_or(false);
-            if let Err(msg) = zoom_blocked_while_recording(recording_active) {
-                return ActionOutcome::Failed(msg);
-            }
+            // zoom_obs_font() itself enforces the recording guard (best-effort
+            // WS check), so HUD/MCP/obs-zoom behave uniformly.
             match zoom_obs_font(&arg) {
                 Ok(msg) => {
                     let data = json!({"ok": true, "action": "zoom", "detail": msg});
@@ -926,7 +891,6 @@ fn main() {
 mod tests {
     use super::*;
     use obs_rust_cli::{demo_dnd_step, dnd_action, parse_demo_bool, truthy_value};
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn action_response_shapes_match_hud_contract() {
@@ -983,7 +947,15 @@ mod tests {
 
     #[test]
     fn state_snapshot_carries_whisper_ready_flag() {
-        let v = with_whisper_ready(state_snapshot_offline(false, None));
+        let v = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            Vec::new(),
+            None,
+            "",
+            "none",
+            true,
+        );
+        assert_eq!(v["whisper_ready"], true);
         assert!(
             v["whisper_ready"].is_boolean(),
             "whisper_ready must be bool"
@@ -996,23 +968,31 @@ mod tests {
 
     #[test]
     fn state_snapshot_carries_audio_and_disk_telemetry() {
-        let offline = with_disk_status(
-            with_whisper_ready(with_audio(state_snapshot_offline(false, None), Vec::new())),
+        let offline = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            Vec::new(),
             Some(42.5),
+            "",
+            "none",
+            false,
         );
         assert_eq!(offline["audio"], json!([]));
         assert_eq!(offline["disk_free_gb"], 42.5);
         assert_eq!(offline["disk_low"], false);
-        assert!(offline["whisper_ready"].is_boolean());
+        assert_eq!(offline["whisper_ready"], false);
 
         let audio = vec![json!({
             "name": "Mic/Aux",
             "kind": "pulse_input_capture",
             "muted": true
         })];
-        let with_mic = with_disk_status(
-            with_audio(state_snapshot_offline(false, None), audio),
+        let with_mic = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            audio,
             Some(9.9),
+            "",
+            "none",
+            false,
         );
         assert_eq!(with_mic["audio"][0]["name"], "Mic/Aux");
         assert_eq!(with_mic["audio"][0]["kind"], "pulse_input_capture");
@@ -1020,7 +1000,14 @@ mod tests {
         assert_eq!(with_mic["disk_free_gb"], 9.9);
         assert_eq!(with_mic["disk_low"], true);
 
-        let unknown = with_disk_status(state_snapshot_offline(true, None), None);
+        let unknown = attach_status_telemetry(
+            state_snapshot_offline(true, None),
+            Vec::new(),
+            None,
+            "",
+            "none",
+            false,
+        );
         assert_eq!(unknown["disk_free_gb"], Value::Null);
         assert_eq!(unknown["disk_low"], false);
     }
@@ -1170,6 +1157,29 @@ mod tests {
         assert!(cache_fresh(Duration::from_millis(4999)));
         assert!(!cache_fresh(Duration::from_secs(5)));
         assert!(!cache_fresh(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn env_cache_carries_whisper_ready_in_five_second_telemetry() {
+        let state = AppState::default();
+        {
+            let mut guard = state.env.lock().unwrap();
+            *guard = Some(EnvCache {
+                at: Instant::now(),
+                telemetry: EnvTelemetry {
+                    tctl_c: Some(51.0),
+                    portal_stale: false,
+                    disk_free_gb: Some(123.4),
+                    profile: "HUD_Game".into(),
+                    encoder: "hevc_ffmpeg_vaapi_tex".into(),
+                    whisper_ready: true,
+                },
+            });
+        }
+        let tel = env_cache(&state);
+        assert!(tel.whisper_ready);
+        assert_eq!(tel.profile, "HUD_Game");
+        assert_eq!(tel.disk_free_gb, Some(123.4));
     }
 
     #[test]
@@ -1344,24 +1354,38 @@ mod tests {
     }
 
     #[test]
-    fn demo_dnd_active_tracks_start_and_clears_on_stop_even_without_demo_flag() {
-        let state = AppState::default();
-        assert!(!state.demo_dnd_active.load(Ordering::SeqCst));
+    fn demo_dnd_active_uses_marker_and_never_clobbers_user_dnd() {
+        let _state = AppState::default();
+        let root = std::env::temp_dir().join(format!("obs-hud-dnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let marker = root.join("demo-dnd.active");
 
-        let step = update_demo_dnd_state(&state.demo_dnd_active, true, "StartRecord");
+        // No marker: stop is a no-op (user-enabled DND untouched).
+        assert_eq!(
+            obs_rust_cli::demo_dnd_apply_in(&marker, false, "StopRecord"),
+            None
+        );
+        // Demo start creates marker + enables DND.
+        assert_eq!(
+            obs_rust_cli::demo_dnd_apply_in(&marker, true, "StartRecord"),
+            Some(true)
+        );
+        assert!(obs_rust_cli::demo_dnd_marker_exists_in(&marker));
+        // User unchecks demo mid-recording: stop still restores because marker exists.
+        assert_eq!(
+            obs_rust_cli::demo_dnd_apply_in(&marker, false, "StopRecord"),
+            Some(false)
+        );
+        assert!(!obs_rust_cli::demo_dnd_marker_exists_in(&marker));
+
+        let step = demo_dnd_step(true, true, "StartRecord");
         assert_eq!(step.dnd, Some(true));
-        assert!(state.demo_dnd_active.load(Ordering::SeqCst));
-
-        // User unchecked DEMO DND mid-recording: stop still restores DND & disarms.
-        let step = update_demo_dnd_state(&state.demo_dnd_active, false, "StopRecord");
+        let step = demo_dnd_step(true, false, "StopRecord");
         assert_eq!(step.dnd, Some(false));
-        assert!(!state.demo_dnd_active.load(Ordering::SeqCst));
-
-        // Pause never alters the armed flag.
-        let step = update_demo_dnd_state(&state.demo_dnd_active, false, "ToggleRecordPause");
+        let step = demo_dnd_step(false, false, "StopRecord");
         assert_eq!(step.dnd, None);
-        assert!(!state.demo_dnd_active.load(Ordering::SeqCst));
         assert_eq!(demo_dnd_step(false, false, "ToggleRecordPause").dnd, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1392,18 +1416,35 @@ mod tests {
 
     #[test]
     fn state_snapshot_carries_profile_and_encoder_telemetry() {
-        let v = with_profile_encoder(
+        let v = attach_status_telemetry(
             state_snapshot_offline(false, None),
+            Vec::new(),
+            None,
             "HUD_Game",
             "hevc_ffmpeg_vaapi_tex",
+            false,
         );
         assert_eq!(v["profile"], "HUD_Game");
         assert_eq!(v["encoder"], "hevc_ffmpeg_vaapi_tex");
         assert_eq!(v["reachable"], false);
 
-        let none = with_profile_encoder(state_snapshot_offline(false, None), "HUD_Game", "none");
+        let none = attach_status_telemetry(
+            state_snapshot_offline(false, None),
+            Vec::new(),
+            None,
+            "HUD_Game",
+            "none",
+            false,
+        );
         assert_eq!(none["encoder"], "none");
-        let x264 = with_profile_encoder(state_snapshot_offline(true, Some(55.0)), "", "obs_x264");
+        let x264 = attach_status_telemetry(
+            state_snapshot_offline(true, Some(55.0)),
+            Vec::new(),
+            None,
+            "",
+            "obs_x264",
+            false,
+        );
         assert_eq!(x264["profile"], "");
         assert_eq!(x264["encoder"], "obs_x264");
     }

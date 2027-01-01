@@ -4,7 +4,10 @@
 //! The new value is written only after BOTH the Hyprland window and the
 //! obs-studio-rust process have exited: OBS rewrites user.ini from memory when
 //! it shuts down, so writing earlier silently loses the change.
-use obs_rust_cli::{home, hypr_env, launch_obs, obs_running, request_obs_close, wait_obs_gone};
+use obs_rust_cli::{
+    home, hypr_env, launch_obs, obs_running, recording_active_best_effort, request_obs_close,
+    wait_obs_gone, zoom_guard_from_status,
+};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -125,6 +128,10 @@ fn main() {
             }
         },
     };
+    if let Err(e) = zoom_guard_from_status(recording_active_best_effort()) {
+        eprintln!("obs-zoom: {e}");
+        std::process::exit(1);
+    }
     if new == cur {
         println!("FontScale already {cur}");
         return;
