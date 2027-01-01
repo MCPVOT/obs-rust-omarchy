@@ -45,8 +45,9 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 
 ## 2. Live recording with chapter markers
 
-Start recording via keybind (`SUPER+ALT+O`), the Omarchy bar widget (`○ OBS` → `● REC`), the
-native HUD (`R`), or an agent (`obs_ctl {op:"record", arg:"start"}`).
+Start recording via keybind (`F1` = global start, works with any window focused;
+`SUPER+ALT+O` toggles), the Omarchy bar widget (`○ OBS` → `● REC`), the native HUD (`R`),
+or an agent (`obs_ctl {op:"record", arg:"start"}`).
 
 While recording, drop markers live instead of hunting through timelines later:
 
@@ -67,7 +68,7 @@ keeps `outputPaused=false` and `outputBytes` keeps growing (an OBS limitation) �
 `obs-ws req GetRecordStatus` (`outputPaused:true` and `outputBytes` frozen).
 
 Live markers are appended to `<state_dir>/active-chapters.json` (reset on record start).
-Stop with `SUPER+ALT+O` or `obs_ctl {op:"record", arg:"stop"}`. Recordings save as
+Stop with `F2` (global stop), `SUPER+ALT+O` (toggle) or `obs_ctl {op:"record", arg:"stop"}`. Recordings save as
 crash-safe `.mkv` (so even a hard crash never corrupts the file) into `~/Videos/OBS-Rust`
 (check `record_dir` / `record_dir_ok` in `doctor`); `obs-rec` / the record stop
 path finalizes `<stem>.chapters.json` next to the recording and removes the active sidecar.

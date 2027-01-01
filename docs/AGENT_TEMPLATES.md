@@ -47,7 +47,7 @@ The bar widget is already packaged at omarchy-plugin/mcpvot.obs-rust/ (standalon
 MCPVOT/omarchy-obs-rust) — extend it rather than starting a new plugin.
 Goal: add <feature> as an Omarchy-friendly helper: a subcommand in the 100% Rust CLI (`cli/`,
 no shell scripts) or a Quickshell widget under omarchy-plugin/, one Hyprland bind in
-~/.config/hypr/bindings.lua (do not touch existing SUPER+ALT+O/K/M/SHIFT+O/=/-/0),
+~/.config/hypr/bindings.lua (do not touch existing SUPER+ALT+O/K/M/SHIFT+O/=/-/0 and the global F1/F2 record keys),
 optional row in ~/.config/omarchy/extensions/omarchy-menu.jsonc.
 Use obs-ws for state (GetRecordStatus/GetStats; remember obs-rec.state is written only by
 obs-rec and live chapters live in active-chapters.json), notifications via notify-send or

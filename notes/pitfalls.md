@@ -117,3 +117,11 @@
   · +/− zoom`, PREVIEW S/M/L/WIDE tags, and a disabled DEMO DND checkbox when
   `dnd_supported` is false.
 
+- **Global record keys F1/F2 must be Hyprland binds, not OBS hotkeys** — on Wayland OBS's own
+  hotkeys (`[Hotkeys] OBSBasic.StartRecording/StopRecording` in `basic.ini`) only fire while
+  the OBS window has keyboard focus, so pressing F1/F2 during a game does nothing. Add
+  compositor-level binds in `~/.config/hypr/bindings.lua`:
+  `o.bind("F1", "OBS Rust: start recording (global)", "/home/<user>/.local/bin/obs-ws start-record")`
+  and F2 -> `obs-ws stop-record`, then `hyprctl reload` and confirm with `hyprctl binds -j`.
+  Hyprland consumes F1/F2 for every app (games never see them).
+

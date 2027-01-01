@@ -88,6 +88,7 @@ obs-open && obs-ws doctor
 | SUPER+ALT+M | move window left ↔ right screen, re-centred (`obs-move`) |
 | SUPER+ALT+SHIFT+O | close OBS cleanly (`obs-close`) |
 | SUPER+ALT+= / - / 0 | bigger / smaller / reset UI text (`obs-zoom`) |
+| **F1 / F2** | **global start / stop recording** — Hyprland binds (`obs-ws start-record` / `obs-ws stop-record`); they fire with **any** window focused (fullscreen games included) and the game never sees F1/F2 |
 | SUPER + drag | move (left) / resize (right) the floating window |
 
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,

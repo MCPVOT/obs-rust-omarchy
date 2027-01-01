@@ -78,7 +78,7 @@
 ## C. Record a game / demo stint
 
 1. Start the game or demo scene (`obs-ws scene "Demo"`).
-2. `SUPER+ALT+O` (or Omarchy bar widget `○ OBS` → `● REC`, or native HUD `R`). Toast confirms.
+2. `F1` (global start — fires even while the game has focus) or `SUPER+ALT+O` (toggle); or Omarchy bar widget `○ OBS` → `● REC`, or native HUD `R`. Toast confirms.
    Every record start/stop path (`record_action_with`: `obs-rec`, `obs-ws`, MCP, HUD) writes
    `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state`, which the bar widget
    watches, so the widget stays in sync across surfaces. Enable Demo DND with
@@ -98,7 +98,7 @@
    on stop they are finalized to `<stem>.chapters.json` next to the recording.
    `obs-ws mute [input] [--on|--off]` (or the HUD Audio Mixer buttons) toggles an input mute
    live.
-4. Stop with `SUPER+ALT+O`. File: `~/Videos/OBS-Rust/<ts>.mkv` (+ `.chapters.json` sidecar).
+4. Stop with `F2` (global stop) or `SUPER+ALT+O` (toggle). File: `~/Videos/OBS-Rust/<ts>.mkv` (+ `.chapters.json` sidecar).
    If files land in `~` instead, the profile was reset (see G) — `doctor` shows
    `record_dir_ok: false`.
 5. One-command publish: `obs-clip bundle <clip.mkv>` — drop RETAKE takes, export 1080p

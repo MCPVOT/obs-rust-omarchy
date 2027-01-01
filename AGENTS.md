@@ -60,6 +60,7 @@ lead the fork upstream.
 | launch / focus OBS | `obs-open` (SUPER+ALT+K) |
 | close OBS | `obs-close` (SUPER+ALT+SHIFT+O) |
 | record toggle / Demo DND | `obs-rec` (SUPER+ALT+O) / `obs-rec --demo` |
+| global record keys | Hyprland binds F1 = `obs-ws start-record`, F2 = `obs-ws stop-record` (fire with any window focused) |
 | diagnostics & portal repair | `obs-ws doctor` / `obs-ws repair` |
 | lean 2-tool Rust MCP server | `obs-ws mcp` (`--full` for 8 tools) |
 | instant window size / move | `obs-size small\|medium\|large\|full\|+\|-` / `obs-move` |

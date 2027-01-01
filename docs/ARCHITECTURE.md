@@ -85,7 +85,10 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   plugin config). `obs-ws` is the CLI surface
   (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|scene|mute|req|doctor|selftest|repair|preview|mcp`),
   `obs-rec/obs-open/obs-close/obs-move/obs-zoom/obs-size` are the Hyprland keybind entry points
-  (SUPER+ALT+O / K / SHIFT+O / M / = - 0, `obs-size` for instant S/M/L/FULL resize).
+  (SUPER+ALT+O / K / SHIFT+O / M / = - 0, `obs-size` for instant S/M/L/FULL resize) plus the
+  **global** F1 = `obs-ws start-record`, F2 = `obs-ws stop-record` binds that fire even when a
+  fullscreen game has focus — OBS's own hotkeys only work while the OBS window is focused on
+  Wayland.
   `obs-ws mute [input] [--on|--off]` lists audio inputs with mute states or mutes/unmutes one
   input; `obs-ws selftest` prints a JSON scorecard for the install, MCP byte budget, clip
   listing, disk space and zero HUD listening sockets.

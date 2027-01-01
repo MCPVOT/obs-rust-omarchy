@@ -86,8 +86,8 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
   [*] --> Idle
-  Idle --> Recording: SUPER+ALT+O (obs-rec toggle) / HUD R / StartRecord
-  Recording --> Idle: SUPER+ALT+O / StopRecord
+  Idle --> Recording: F1 (global Hyprland bind) / SUPER+ALT+O (obs-rec toggle) / HUD R / StartRecord
+  Recording --> Idle: F2 (global Hyprland bind) / SUPER+ALT+O / StopRecord
   Recording --> Paused: ToggleRecordPause (obs-ws pause / HUD P)
   Paused --> Recording: ToggleRecordPause (resume)
   Paused --> Idle: StopRecord
