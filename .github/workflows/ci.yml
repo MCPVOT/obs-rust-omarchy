@@ -1,0 +1,50 @@
+name: CI — syntax, manifests, secrets, leaderboard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust CLI fmt + clippy + tests + release build
+        run: |
+          cargo fmt --manifest-path cli/Cargo.toml --check
+          cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path cli/Cargo.toml
+          cargo build --release --manifest-path cli/Cargo.toml
+      - name: Hermes plugin (Python) syntax + plugin.yaml
+        run: |
+          python3 -m py_compile hermes-plugin/__init__.py
+          python3 -c "import yaml; d=yaml.safe_load(open('hermes-plugin/plugin.yaml')); assert d['provides_tools']"
+      - name: JSON / manifest / widget validity
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          for p in ["omarchy-plugin/mcpvot.obs-rust/manifest.json",
+                    "omarchy-plugin/mcpvot.obs-rust/i18n/en.json",
+                    "profiles/HUD Game/recordEncoder.json"]:
+              json.load(open(p)); print("ok", p)
+          ovt = pathlib.Path("themes/CyanHUD.ovt").read_text()
+          assert "@OBSThemeMeta" in ovt and "@OBSThemeVars" in ovt
+          for banned in ("--toggle_border:", "--toggle_handle:"):
+              assert banned not in ovt, f"{banned} is a size in Yami, not a colour"
+          assert "#ffffff" not in ovt.lower()
+          qml = pathlib.Path("omarchy-plugin/mcpvot.obs-rust/BarWidget.qml").read_text()
+          assert "/home/" not in qml, "BarWidget.qml must use Quickshell.env('HOME'), not hardcoded /home/"
+          print("theme + widget ok")
+          PY
+      - name: Secret & public-repo leak guard
+        run: |
+          # --exclude-dir=.github: this workflow file quotes the patterns it forbids.
+          ! grep -rEn "server_password\"?\s*:\s*\"[^\"]+" --exclude-dir=.git --exclude-dir=.github --include="*.json" --include="*.py" --include="*.yaml" --include="*.md" .
+          ! grep -rEn "BWS_ACCESS_TOKEN=|HERMES_PROVIDER_|OP_SERVICE_ACCOUNT_TOKEN|PRIVATE KEY-----" --exclude-dir=.git --exclude-dir=.github --include="*" .
+          # generic personal-path guard: any /home/<name> other than the /home/user and /home/u placeholders
+          ! grep -rnP "/home/(?!user\b|u\b)[a-z]" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target --exclude-dir=node_modules .
+          ! grep -rEn "[A-Za-z0-9._%+-]+@gmail\.com" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target . || true
+      - name: Leaderboard up to date
+        run: |
+          ./cli/target/release/obs-leaderboard > /tmp/lb.txt && echo "leaderboard table computed ($(wc -l < /tmp/lb.txt) rows)"

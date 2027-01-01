@@ -1,0 +1,722 @@
+//! obs-rust — launch the newest OBS-Studio-Rust AppImage inside the capped
+//! `obs.slice` (CPUQuota 150 %, CPUWeight 50) of the user manager, forwarding
+//! the live Wayland/X session env, logging to `<state_dir>/obs-rust.log`.
+//!
+//! `obs-rust setup [--dry-run]` installs the config template, `obs.slice`, the
+//! portal PipeWire drop-in and the HUD desktop entry into the XDG dirs without
+//! any shell script (config.toml is only created when absent).
+//!
+//! Pure-Rust replacement for the old `bin/obs-rust` Bash launcher.
+use obs_rust_cli::{config_get, env_nonempty, home, hypr_env, sibling_bin, state_dir, unique_unit};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const APP_DIR: &str = "Applications";
+const APP_PREFIX: &str = "OBS-Studio-Rust-";
+const APP_SUFFIX: &str = ".AppImage";
+const SLICE: &str = "obs.slice";
+
+const CONFIG_TEMPLATE: &str = include_str!("../../../config.example.toml");
+const OBS_SLICE_UNIT: &str = include_str!("../../../systemd/obs.slice");
+const PORTAL_DROPIN: &str =
+    include_str!("../../../systemd/xdg-desktop-portal-hyprland.partof-pipewire.conf");
+const HUD_DESKTOP: &str = include_str!("../../../desktop/obs-studio-hud.desktop");
+
+const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
+       obs-rust setup [--dry-run]\n\
+  launches the newest ~/Applications/OBS-Studio-Rust-*.AppImage in obs.slice\n\
+  overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
+  --print  resolve and print the launch plan (JSON) without starting OBS\n\
+  setup    install config template, obs.slice, portal drop-in and HUD desktop entry\n\
+           into the XDG dirs (config.toml is only created when absent)\n\
+  setup --dry-run  print the JSON install plan without writing anything";
+
+fn apps_dir() -> PathBuf {
+    PathBuf::from(home()).join(APP_DIR)
+}
+
+/// Newest `OBS-Studio-Rust-*.AppImage` in `dir`. Release names are date-stamped
+/// (`OBS-Studio-Rust-<version>-<date>.AppImage`) so the name is the primary key
+/// and mtime only breaks ties (a `cp -p` of a newer release keeps an old mtime).
+fn find_appimage(dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<((String, SystemTime), PathBuf)> = None;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with(APP_PREFIX) || !name.ends_with(APP_SUFFIX) {
+            continue;
+        }
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let key = (name, mtime);
+        if best.as_ref().map(|(k, _)| key > *k).unwrap_or(true) {
+            best = Some((key, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// `OBS_APPIMAGE` env > config.toml `appimage` > newest AppImage in ~/Applications.
+fn resolve_appimage() -> Result<PathBuf, String> {
+    for (label, cand) in [
+        ("OBS_APPIMAGE", env_nonempty("OBS_APPIMAGE")),
+        ("config appimage", config_get("appimage")),
+    ] {
+        if let Some(p) = cand {
+            let pb = PathBuf::from(&p);
+            if !pb.exists() {
+                return Err(format!("{label} does not exist: {p}"));
+            }
+            return Ok(pb);
+        }
+    }
+    let dir = apps_dir();
+    find_appimage(&dir).ok_or_else(|| format!("no {APP_PREFIX}*{APP_SUFFIX} in {}", dir.display()))
+}
+
+/// Session env passed to the AppImage: current values, with `hypr_env()` filling
+/// in anything missing (`/run/user/<uid>` from the real uid, never hardcoded).
+fn resolved_env() -> Vec<(String, String)> {
+    hypr_env();
+    ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY"]
+        .iter()
+        .filter_map(|k| env_nonempty(k).map(|v| ((*k).to_string(), v)))
+        .collect()
+}
+
+fn stamp() -> String {
+    Command::new("date")
+        .arg("+%Y-%m-%d %H:%M:%S")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default()
+        })
+}
+
+/* ---------------- setup (pure-Rust XDG installer) ---------------- */
+
+/// Target paths for `obs-rust setup` (XDG config + data homes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetupPaths {
+    config_file: PathBuf,
+    slice_unit: PathBuf,
+    portal_dropin: PathBuf,
+    desktop_entry: PathBuf,
+}
+
+fn setup_paths_from(
+    xdg_config_home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: &str,
+) -> SetupPaths {
+    let cfg = match xdg_config_home.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(home).join(".config"),
+    };
+    let data = match xdg_data_home.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(home).join(".local/share"),
+    };
+    let units = cfg.join("systemd/user");
+    SetupPaths {
+        config_file: cfg.join("obs-rust-omarchy/config.toml"),
+        slice_unit: units.join("obs.slice"),
+        portal_dropin: units.join("xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf"),
+        desktop_entry: data.join("applications/obs-studio-hud.desktop"),
+    }
+}
+
+fn setup_paths() -> SetupPaths {
+    setup_paths_from(
+        env_nonempty("XDG_CONFIG_HOME").as_deref(),
+        env_nonempty("XDG_DATA_HOME").as_deref(),
+        &home(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Create,
+    Update,
+    Unchanged,
+    KeepExisting,
+}
+
+impl FileAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            FileAction::Create => "create",
+            FileAction::Update => "update",
+            FileAction::Unchanged => "unchanged",
+            FileAction::KeepExisting => "keep",
+        }
+    }
+
+    fn writes(self) -> bool {
+        matches!(self, FileAction::Create | FileAction::Update)
+    }
+}
+
+/// `(label, path, content, create_only)` for every file setup manages.
+fn managed_files(paths: &SetupPaths) -> Vec<(&'static str, PathBuf, &'static str, bool)> {
+    vec![
+        ("config", paths.config_file.clone(), CONFIG_TEMPLATE, true),
+        ("obs_slice", paths.slice_unit.clone(), OBS_SLICE_UNIT, false),
+        (
+            "portal_dropin",
+            paths.portal_dropin.clone(),
+            PORTAL_DROPIN,
+            false,
+        ),
+        (
+            "desktop_entry",
+            paths.desktop_entry.clone(),
+            HUD_DESKTOP,
+            false,
+        ),
+    ]
+}
+
+/// What setup would do with one managed file: `create` when absent, `unchanged`
+/// when byte-identical, `keep` for an existing create-only file (config.toml),
+/// otherwise `update`.
+fn decide_file(path: &Path, content: &str, create_only: bool) -> FileAction {
+    match std::fs::read_to_string(path) {
+        Ok(existing) if existing == content => FileAction::Unchanged,
+        Ok(_) if create_only => FileAction::KeepExisting,
+        Ok(_) => FileAction::Update,
+        Err(_) if path.exists() => {
+            if create_only {
+                FileAction::KeepExisting
+            } else {
+                FileAction::Update
+            }
+        }
+        Err(_) => FileAction::Create,
+    }
+}
+
+/// A drop-in is active when the installed file exists and binds `PartOf`.
+fn portal_dropin_active(paths: &SetupPaths) -> bool {
+    std::fs::read_to_string(&paths.portal_dropin)
+        .map(|s| s.contains("PartOf=pipewire.service"))
+        .unwrap_or(false)
+}
+
+fn setup_flags() -> (bool, bool) {
+    (
+        sibling_bin("obs-studio-hud").is_file(),
+        sibling_bin("obs-ws").is_file(),
+    )
+}
+
+/// Compact JSON plan for `--dry-run`: what would be written, nothing is touched.
+fn setup_plan_json(paths: &SetupPaths) -> serde_json::Value {
+    let mut to_install = Vec::new();
+    let mut to_skip = Vec::new();
+    let mut files = Vec::new();
+    for (label, path, content, create_only) in managed_files(paths) {
+        let action = decide_file(&path, content, create_only);
+        if action.writes() {
+            to_install.push(path.display().to_string());
+        } else {
+            to_skip.push(path.display().to_string());
+        }
+        files.push(serde_json::json!({
+            "label": label,
+            "path": path.display().to_string(),
+            "action": action.as_str(),
+        }));
+    }
+    let (hud, mcp) = setup_flags();
+    serde_json::json!({
+        "dry_run": true,
+        "installed": to_install,
+        "skipped": to_skip,
+        "files": files,
+        "daemon_reload": "skipped",
+        "portal_dropin_active": portal_dropin_active(paths),
+        "hud_binary_present": hud,
+        "mcp_ready": mcp,
+    })
+}
+
+fn daemon_reload() -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "systemctl --user daemon-reload failed".into()
+        } else {
+            err
+        })
+    }
+}
+
+/// Write every managed file that needs it, then (unless `reload` is false, as
+/// in unit tests) run `systemctl --user daemon-reload` best-effort.
+fn apply_setup(paths: &SetupPaths, reload: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+    for (_label, path, content, create_only) in managed_files(paths) {
+        if !decide_file(&path, content, create_only).writes() {
+            skipped.push(path.display().to_string());
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+        installed.push(path.display().to_string());
+    }
+    if reload {
+        if let Err(e) = daemon_reload() {
+            eprintln!("obs-rust setup: systemctl --user daemon-reload: {e}");
+        }
+    }
+    Ok((installed, skipped))
+}
+
+fn setup_summary_json(
+    paths: &SetupPaths,
+    installed: Vec<String>,
+    skipped: Vec<String>,
+) -> serde_json::Value {
+    let (hud, mcp) = setup_flags();
+    serde_json::json!({
+        "installed": installed,
+        "skipped": skipped,
+        "portal_dropin_active": portal_dropin_active(paths),
+        "hud_binary_present": hud,
+        "mcp_ready": mcp,
+    })
+}
+
+fn print_compact(v: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string(v).unwrap_or_else(|_| v.to_string())
+    );
+}
+
+fn run_setup(dry_run: bool) -> i32 {
+    let paths = setup_paths();
+    if dry_run {
+        print_compact(&setup_plan_json(&paths));
+        return 0;
+    }
+    match apply_setup(&paths, true) {
+        Ok((installed, skipped)) => {
+            print_compact(&setup_summary_json(&paths, installed, skipped));
+            0
+        }
+        Err(e) => {
+            eprintln!("obs-rust setup: {e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("setup") {
+        let dry_run = raw.iter().skip(1).any(|a| a == "--dry-run" || a == "-n");
+        std::process::exit(run_setup(dry_run));
+    }
+    if raw.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    let print_only = raw.iter().any(|a| a == "--print" || a == "--dry-run");
+    let passthrough: Vec<String> = raw
+        .into_iter()
+        .filter(|a| a != "--print" && a != "--dry-run" && a != "--")
+        .collect();
+
+    let app = match resolve_appimage() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("obs-rust: {e}");
+            std::process::exit(1);
+        }
+    };
+    let envs = resolved_env();
+    let unit = unique_unit("obs-rust-app");
+    let dir = state_dir();
+    let log = dir.join("obs-rust.log");
+
+    if print_only {
+        let env_map: std::collections::BTreeMap<String, String> = envs.iter().cloned().collect();
+        let plan = serde_json::json!({
+            "appimage": app.display().to_string(),
+            "exists": app.exists(),
+            "slice": SLICE,
+            "unit": unit,
+            "log": log.display().to_string(),
+            "env": env_map,
+            "args": passthrough,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).unwrap_or_else(|_| plan.to_string())
+        );
+        return;
+    }
+
+    if !app.exists() {
+        eprintln!("obs-rust: appimage not found: {}", app.display());
+        std::process::exit(1);
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("obs-rust: cannot create {}: {e}", dir.display());
+        std::process::exit(1);
+    }
+    let mut log_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("obs-rust: cannot open {}: {e}", log.display());
+            std::process::exit(1);
+        }
+    };
+    let _ = writeln!(
+        log_file,
+        "\n=== {} obs-rust launching {} (unit {unit}) ===",
+        stamp(),
+        app.display()
+    );
+    let out = log_file
+        .try_clone()
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let err = log_file
+        .try_clone()
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &format!("--slice={SLICE}"),
+        &format!("--unit={unit}"),
+    ]);
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    cmd.arg(&app);
+    for a in &passthrough {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+    println!(
+        "obs-rust: launching {} (slice {SLICE}, unit {unit}, log {})",
+        app.display(),
+        log.display()
+    );
+    match cmd.status() {
+        Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // No systemd-run available: run the AppImage directly, same env + log.
+            let open_log = || {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null())
+            };
+            let mut direct = Command::new(&app);
+            for (k, v) in &envs {
+                direct.env(k, v);
+            }
+            for a in &passthrough {
+                direct.arg(a);
+            }
+            direct
+                .stdin(Stdio::null())
+                .stdout(open_log())
+                .stderr(open_log());
+            match direct.status() {
+                Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("obs-rust: launch {}: {e}", app.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("obs-rust: systemd-run: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("obs-rust-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_appimage_picks_newest_release() {
+        let dir = tmp_dir("newest");
+        std::fs::write(
+            dir.join("OBS-Studio-Rust-1.1.3-beta.20261230.AppImage"),
+            b"old",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("OBS-Studio-Rust-1.1.4-beta.20270101.AppImage"),
+            b"new",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("OBS-Studio-Rust-1.1.4-beta.20270101.AppImage.zsync"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(dir.join("other.AppImage"), b"x").unwrap();
+        std::fs::create_dir(dir.join("OBS-Studio-Rust-9.9.9.AppImage")).unwrap();
+        let got = find_appimage(&dir).expect("candidate");
+        assert_eq!(
+            got.file_name().unwrap().to_string_lossy(),
+            "OBS-Studio-Rust-1.1.4-beta.20270101.AppImage"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_appimage_without_candidates() {
+        let dir = tmp_dir("empty");
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        assert_eq!(find_appimage(&dir), None);
+        assert_eq!(find_appimage(Path::new("/nonexistent/obs-rust-test")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_fixture(tag: &str) -> (PathBuf, SetupPaths) {
+        let root = tmp_dir(&format!("setup-{tag}"));
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let paths = setup_paths_from(
+            Some(&cfg.display().to_string()),
+            Some(&data.display().to_string()),
+            "/home/u",
+        );
+        (root, paths)
+    }
+
+    #[test]
+    fn setup_paths_follow_xdg_with_defaults() {
+        let p = setup_paths_from(None, None, "/home/u");
+        assert_eq!(
+            p.config_file,
+            PathBuf::from("/home/u/.config/obs-rust-omarchy/config.toml")
+        );
+        assert_eq!(
+            p.slice_unit,
+            PathBuf::from("/home/u/.config/systemd/user/obs.slice")
+        );
+        assert_eq!(
+            p.portal_dropin,
+            PathBuf::from(
+                "/home/u/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf"
+            )
+        );
+        assert_eq!(
+            p.desktop_entry,
+            PathBuf::from("/home/u/.local/share/applications/obs-studio-hud.desktop")
+        );
+
+        let q = setup_paths_from(Some("/tmp/cfg"), Some("/tmp/data"), "/home/u");
+        assert_eq!(
+            q.config_file,
+            PathBuf::from("/tmp/cfg/obs-rust-omarchy/config.toml")
+        );
+        assert_eq!(
+            q.slice_unit,
+            PathBuf::from("/tmp/cfg/systemd/user/obs.slice")
+        );
+        assert!(q
+            .portal_dropin
+            .starts_with("/tmp/cfg/systemd/user/xdg-desktop-portal-hyprland.service.d"));
+        assert_eq!(
+            q.desktop_entry,
+            PathBuf::from("/tmp/data/applications/obs-studio-hud.desktop")
+        );
+
+        // Empty / blank XDG values fall back to the home defaults.
+        let r = setup_paths_from(Some("  "), Some(""), "/home/u");
+        assert_eq!(r, p);
+
+        // Embedded templates are the repo files, not stubs.
+        assert!(CONFIG_TEMPLATE.contains("dnd_on_record"));
+        assert!(OBS_SLICE_UNIT.contains("CPUQuota=150%"));
+        assert!(PORTAL_DROPIN.contains("PartOf=pipewire.service"));
+        assert!(HUD_DESKTOP.contains("Exec=obs-studio-hud"));
+    }
+
+    #[test]
+    fn setup_dry_run_plan_writes_nothing() {
+        let (root, paths) = setup_fixture("plan");
+        let plan = setup_plan_json(&paths);
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["daemon_reload"], "skipped");
+        let installed: Vec<&str> = plan["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(installed.len(), 4);
+        assert_eq!(plan["skipped"].as_array().unwrap().len(), 0);
+        let files = plan["files"].as_array().unwrap();
+        assert_eq!(files.len(), 4);
+        let action_of = |label: &str| {
+            files.iter().find(|f| f["label"] == label).unwrap()["action"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(action_of("config"), "create");
+        assert_eq!(action_of("obs_slice"), "create");
+        assert_eq!(action_of("portal_dropin"), "create");
+        assert_eq!(action_of("desktop_entry"), "create");
+        assert_eq!(plan["portal_dropin_active"], false);
+        assert!(plan["hud_binary_present"].is_boolean());
+        assert!(plan["mcp_ready"].is_boolean());
+
+        // Nothing was written and no parent dir created.
+        assert!(!paths.config_file.exists());
+        assert!(!paths.slice_unit.exists());
+        assert!(!paths.portal_dropin.exists());
+        assert!(!paths.desktop_entry.exists());
+        assert!(!root.join("config").exists());
+        assert!(!root.join("data").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_install_is_idempotent() {
+        let (root, paths) = setup_fixture("apply");
+        let (installed, skipped) = apply_setup(&paths, false).unwrap();
+        assert_eq!(installed.len(), 4);
+        assert!(skipped.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file).unwrap(),
+            CONFIG_TEMPLATE
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.slice_unit).unwrap(),
+            OBS_SLICE_UNIT
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.portal_dropin).unwrap(),
+            PORTAL_DROPIN
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.desktop_entry).unwrap(),
+            HUD_DESKTOP
+        );
+        assert!(portal_dropin_active(&paths));
+
+        let summary = setup_summary_json(&paths, installed, skipped);
+        assert_eq!(summary["installed"].as_array().unwrap().len(), 4);
+        assert_eq!(summary["skipped"].as_array().unwrap().len(), 0);
+        assert_eq!(summary["portal_dropin_active"], true);
+        assert!(summary["hud_binary_present"].is_boolean());
+        assert!(summary["mcp_ready"].is_boolean());
+        let obj = summary.as_object().unwrap();
+        for key in [
+            "installed",
+            "skipped",
+            "portal_dropin_active",
+            "hud_binary_present",
+            "mcp_ready",
+        ] {
+            assert!(obj.contains_key(key), "summary missing {key}");
+        }
+
+        // Second run changes nothing: all four files are unchanged/skipped.
+        let (installed2, skipped2) = apply_setup(&paths, false).unwrap();
+        assert!(installed2.is_empty());
+        assert_eq!(skipped2.len(), 4);
+        let plan = setup_plan_json(&paths);
+        assert_eq!(plan["installed"].as_array().unwrap().len(), 0);
+        assert_eq!(plan["skipped"].as_array().unwrap().len(), 4);
+        assert_eq!(plan["portal_dropin_active"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_never_overwrites_existing_config_but_refreshes_units() {
+        let (root, paths) = setup_fixture("keep");
+        std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.config_file, "videos_dir = \"/custom\"\n").unwrap();
+        std::fs::create_dir_all(paths.slice_unit.parent().unwrap()).unwrap();
+        std::fs::write(&paths.slice_unit, "stale\n").unwrap();
+
+        // Plan: keep the user's config, update the stale slice, create the rest.
+        let plan = setup_plan_json(&paths);
+        let files = plan["files"].as_array().unwrap();
+        let action_of = |label: &str| {
+            files.iter().find(|f| f["label"] == label).unwrap()["action"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(action_of("config"), "keep");
+        assert_eq!(action_of("obs_slice"), "update");
+        assert_eq!(action_of("portal_dropin"), "create");
+        assert_eq!(action_of("desktop_entry"), "create");
+        assert_eq!(plan["installed"].as_array().unwrap().len(), 3);
+        assert_eq!(plan["skipped"].as_array().unwrap().len(), 1);
+
+        let (installed, skipped) = apply_setup(&paths, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file).unwrap(),
+            "videos_dir = \"/custom\"\n"
+        );
+        assert_eq!(skipped, vec![paths.config_file.display().to_string()]);
+        assert_eq!(installed.len(), 3);
+        assert!(installed.contains(&paths.slice_unit.display().to_string()));
+        assert!(installed.contains(&paths.portal_dropin.display().to_string()));
+        assert!(installed.contains(&paths.desktop_entry.display().to_string()));
+        assert_eq!(
+            std::fs::read_to_string(&paths.slice_unit).unwrap(),
+            OBS_SLICE_UNIT
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OBS Studio HUD
+Comment=Local Studio HUD dashboard for OBS-Studio-Rust
+Exec=obs-studio-hud
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Recorder;
+StartupNotify=false

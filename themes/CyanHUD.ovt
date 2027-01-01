@@ -1,0 +1,303 @@
+/* ------------------------------------------------------------------------- *
+ * Cyan HUD — OBS Studio dark HUD theme variant for Linux/Omarchy desktops.
+ *
+ * Based on Yami (.obt) and applied as a Variant Theme (.ovt).
+ * Palette: Cyan HUD — dark navy-black glass (#04080c), cyan linework
+ * (#38e8f2), green status (#a7f25a), amber warn (#f6c453), red crit (#ff6157),
+ * ink text (#e6f3f8, never pure white), no pink, no purple.
+ * Author: MCPVOT
+ * ------------------------------------------------------------------------- */
+
+@OBSThemeMeta {
+    name: 'Cyan HUD';
+    id: 'com.obsproject.Yami.CyanHUD';
+    extends: 'com.obsproject.Yami';
+    author: 'MCPVOT';
+    dark: 'true';
+}
+
+@OBSThemeVars {
+    /* Neutral ramp — navy-black glass */
+    --grey1: #5f808d;
+    --grey2: #35525f;
+    --grey3: #243f4b;
+    --grey4: #182e39;
+    --grey5: #12242e;
+    --grey6: #0a1820;
+    --grey7: #071118;
+    --grey8: #04080c;
+
+    /* Accent: HUD cyan */
+    --teal1: #9df6fb;
+    --teal2: #38e8f2;
+    --teal3: #23b6c4;
+    --teal4: #1b8c99;
+    --teal5: #145d68;
+    --teal6: #0d3d45;
+
+    /* Status: green (OK / live) */
+    --green1: #d0ffa0;
+    --green2: #a7f25a;
+    --green3: #7cc23e;
+    --green4: #5d942c;
+    --green5: #3f661d;
+    --green6: #2a4413;
+
+    /* Status: amber (warn, 70–86 °C) */
+    --yellow1: #ffe08f;
+    --yellow2: #f6c453;
+    --yellow3: #c99b3e;
+    --yellow4: #96732c;
+    --yellow5: #6b521e;
+    --yellow6: #453413;
+
+    /* Status: red (critical, ≥87 °C, recording) */
+    --red1: #ff958e;
+    --red2: #ff6157;
+    --red3: #d64239;
+    --red4: #a6322b;
+    --red5: #79231e;
+    --red6: #501610;
+
+    /* Secondary data series: blue (GPU) */
+    --blue1: #b3dcff;
+    --blue2: #5fb3ff;
+    --blue3: #3a8fdb;
+    --blue4: #2d70ad;
+    --blue5: #21527f;
+    --blue6: #153452;
+
+    /* Hard ban: no pink / purple in the HUD — map both families to blue/cyan */
+    --pink1: #b3dcff;
+    --pink2: #5fb3ff;
+    --pink3: #3a8fdb;
+    --pink4: #2d70ad;
+    --pink5: #21527f;
+    --pink6: #153452;
+
+    --purple1: #9df6fb;
+    --purple2: #38e8f2;
+    --purple3: #23b6c4;
+    --purple4: #1b8c99;
+    --purple5: #145d68;
+    --purple6: #0d3d45;
+
+    /* Ink (never pure white) */
+    --white1: #e6f3f8;
+    --white2: #cfe2ec;
+    --white3: #b3cbd7;
+    --white4: #90b3c1;
+    --white5: #6f95a4;
+
+    --black1: #04080c;
+    --black2: #0a141b;
+    --black3: #142631;
+    --black4: #1d3743;
+    --black5: #274855;
+
+    /* Base surfaces */
+    --bg_window: var(--grey7);
+    --bg_base: var(--grey6);
+    --bg_preview: var(--grey8);
+
+    --primary: #12454f;
+    --primary_light: #19616e;
+    --primary_lighter: #38e8f2;
+    --primary_dark: #0d323a;
+    --primary_darker: #082026;
+
+    --text: var(--white1);
+    --text_light: var(--white1);
+    --text_muted: var(--white4);
+    --text_disabled: var(--grey1);
+    --text_inactive: var(--white1);
+
+    --highlight_width: 1px;
+    --highlight_color: var(--teal2);
+    --preview_scale_width: 2px;
+
+    --border_color: #16333d;
+    --border_highlight: var(--teal2);
+
+    /* Inputs */
+    --input_bg: #0a1820;
+    --input_bg_hover: #0d1f29;
+    --input_bg_focus: #0f2531;
+    --input_border: #1d3d49;
+    --input_border_hover: #2b5b69;
+    --input_border_focus: var(--teal2);
+
+    --list_item_bg_selected: #10414c;
+    --list_item_bg_hover: #11303a;
+
+    --button_bg: #0d2731;
+    --button_bg_hover: #12404e;
+    --button_bg_down: #0a1c24;
+    --button_bg_disabled: #0a151c;
+    --button_border: #1a3e4a;
+    --button_border_hover: var(--teal2);
+    --button_border_focus: var(--teal2);
+
+    --button_bg_red: #7a2420;
+    --button_bg_red_hover: #9a2f2a;
+    --button_bg_red_down: #5a1714;
+
+    --tab_bg: #0a1820;
+    --tab_bg_hover: #102a35;
+    --tab_bg_down: #0d323a;
+    --tab_bg_disabled: #08121a;
+    --tab_border: #16333d;
+    --tab_border_hover: #1e4d5a;
+    --tab_border_focus: var(--teal2);
+    --tab_border_selected: var(--teal2);
+
+    --scrollbar_bg: var(--grey8);
+    --scrollbar_handle: #1a3a45;
+    --scrollbar_hover: var(--teal2);
+    --scrollbar_down: #1b8c99;
+    --scrollbar_border: #16333d;
+
+    --toolbutton_bg: #0c222b;
+    --toolbutton_bg_hover: #12404e;
+    --toolbutton_bg_down: #0a1c24;
+
+    --volume_slider: var(--teal2);
+    --volume_slider_box: #0a1820;
+    --volume_slider_label: var(--white4);
+
+    --separator_hover: var(--teal3);
+
+    /* NOTE: --toggle_border / --toggle_handle are SIZES in Yami, not colours.
+       Do not override them here (a colour value logs "Math operand is not a size"). */
+
+    /* QPalette (native dialogs, menus) */
+    --palette_window: var(--grey7);
+    --palette_base: var(--grey6);
+    --palette_button: var(--grey5);
+    --palette_mid: var(--grey4);
+    --palette_dark: var(--grey8);
+    --palette_light: var(--grey2);
+    --palette_highlight: #14707d;
+    --palette_link: var(--teal2);
+    --palette_text: var(--white1);
+    --palette_text_active: var(--white1);
+    --palette_text_inactive: var(--white4);
+    --palette_text_disabled: var(--grey1);
+}
+
+/* ---- HUD polish: thin cyan linework, quiet chrome ---- */
+
+QMainWindow, QDialog, QWidget {
+    color: var(--text);
+}
+
+QMenu, QMenuBar, QStatusBar, QToolBar {
+    background-color: var(--grey7);
+    border-color: var(--border_color);
+}
+
+QMenu::item:selected, QMenuBar::item:selected {
+    background-color: var(--primary_dark);
+    color: var(--teal1);
+}
+
+/* Panels/docks: flat glass cards with a fine cyan edge (no heavy shadows). */
+QDockWidget {
+    border: 1px solid var(--border_color);
+}
+
+QDockWidget::title {
+    background-color: var(--grey6);
+    color: var(--text_muted);
+    border-bottom: 1px solid var(--border_color);
+}
+
+/* Section headers become tiny letter-spaced caps like the HUD panel titles. */
+QLabel[themeId="sectionTitle"],
+QLabel[themeId="sectionSubtitle"] {
+    color: var(--teal2);
+}
+
+/* Buttons: quiet surfaces until hover/focus, then the cyan edge lights up. */
+QPushButton {
+    border: 1px solid var(--button_border);
+    border-radius: 6px;
+}
+
+QPushButton:hover, QPushButton:focus {
+    border-color: var(--button_border_hover);
+}
+
+QPushButton:checked, QPushButton:pressed {
+    border-color: var(--teal2);
+}
+
+/* Recording / streaming live states stay red (HUD critical), never pink. */
+#recordButton {
+    border-color: var(--button_border);
+}
+
+/* Tabs: underline the selected tab in cyan. */
+QTabBar::tab {
+    border-bottom: 2px solid transparent;
+}
+
+QTabBar::tab:selected {
+    border-bottom-color: var(--teal2);
+    color: var(--teal1);
+}
+
+/* Tree/list rows: selected row gets the cyan hairline, hover is a soft tint. */
+QTreeView, QListView, QTableView {
+    background-color: var(--grey7);
+    alternate-background-color: var(--grey6);
+    gridline-color: var(--border_color);
+}
+
+QTreeView::item:selected, QListView::item:selected, QTableView::item:selected {
+    background-color: var(--list_item_bg_selected);
+    color: var(--white1);
+}
+
+/* Scrollbars: minimal cyan handle. */
+QScrollBar:vertical, QScrollBar:horizontal {
+    background: transparent;
+    border: none;
+}
+
+QScrollBar::handle {
+    background-color: var(--scrollbar_handle);
+    border-radius: 4px;
+    min-height: 24px;
+    min-width: 24px;
+}
+
+QScrollBar::handle:hover {
+    background-color: var(--teal4);
+}
+
+/* Sliders (volume faders) in cyan. */
+QSlider::groove:horizontal {
+    height: 4px;
+    background: var(--input_bg);
+    border-radius: 2px;
+}
+
+QSlider::sub-page:horizontal {
+    background: var(--teal3);
+    border-radius: 2px;
+}
+
+QSlider::handle:horizontal {
+    width: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+    background: var(--teal2);
+    border: 1px solid var(--grey8);
+}
+
+/* Checkboxes / radios: cyan when on. */
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+    background-color: var(--teal3);
+    border-color: var(--teal2);
+}

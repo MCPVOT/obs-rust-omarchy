@@ -1,0 +1,3320 @@
+//! Shared plumbing for the obs-rust-omarchy CLI: SHA-256, base64, a minimal
+//! localhost WebSocket client for obs-websocket v5, environment/config
+//! discovery (never a hardcoded uid or home) and hyprctl helpers.
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/* ---------------- base64 ---------------- */
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18 & 63) as usize] as char);
+        out.push(B64[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decode standard base64 input (ASCII whitespace ignored, `=` padding optional).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut padded = false;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            padded = true;
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 character: {}", b as char)),
+        };
+        if padded {
+            return Err("base64 data after padding".into());
+        }
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= if bits == 0 { 0 } else { (1u32 << bits) - 1 };
+        }
+    }
+    if bits >= 6 {
+        return Err("truncated base64 input".into());
+    }
+    Ok(out)
+}
+
+/// Strip an optional `data:<mime>;base64,` prefix (any `data:...,`).
+pub fn strip_data_url_prefix(s: &str) -> &str {
+    let t = s.trim();
+    if t.starts_with("data:") {
+        if let Some((_, rest)) = t.split_once(',') {
+            return rest.trim();
+        }
+    }
+    t
+}
+
+/* ---------------- SHA-256 ---------------- */
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256(msg: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut data = msg.to_vec();
+    let bitlen = (msg.len() as u64) * 8;
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bitlen.to_be_bytes());
+    for block in data.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/* ---------------- environment / config discovery ---------------- */
+
+/// Read an environment variable, treating empty values as unset.
+pub fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Real uid of this process: from `/proc/self/status`, falling back to `id -u`.
+pub fn uid() -> Option<u32> {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(v) = s
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            return Some(v);
+        }
+    }
+    Command::new("id").arg("-u").output().ok().and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
+/// `$HOME` (falling back to the `/etc/passwd` entry for our uid).
+pub fn home() -> String {
+    if let Some(h) = env_nonempty("HOME") {
+        return h;
+    }
+    if let Some(u) = uid() {
+        if let Ok(s) = std::fs::read_to_string("/etc/passwd") {
+            for line in s.lines() {
+                let f: Vec<&str> = line.split(':').collect();
+                if f.len() >= 6 && f[2].parse::<u32>().ok() == Some(u) && !f[5].is_empty() {
+                    return f[5].to_string();
+                }
+            }
+        }
+    }
+    "/".into()
+}
+
+/// `$XDG_RUNTIME_DIR`, falling back to `/run/user/<uid>` (never a hardcoded uid).
+pub fn runtime_dir_from(xdg_runtime_dir: Option<&str>, uid: Option<u32>) -> Option<String> {
+    match xdg_runtime_dir {
+        Some(d) if !d.is_empty() => Some(d.to_string()),
+        _ => uid.map(|u| format!("/run/user/{u}")),
+    }
+}
+
+pub fn runtime_dir() -> String {
+    runtime_dir_from(env_nonempty("XDG_RUNTIME_DIR").as_deref(), uid()).unwrap_or_default()
+}
+
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/obs-rust-omarchy`.
+pub fn state_dir_from(xdg_state_home: Option<&str>, home: &str) -> PathBuf {
+    let base = match xdg_state_home {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(home).join(".local/state"),
+    };
+    base.join("obs-rust-omarchy")
+}
+
+pub fn state_dir() -> PathBuf {
+    state_dir_from(env_nonempty("XDG_STATE_HOME").as_deref(), &home())
+}
+
+/// `~/.config/obs-rust-omarchy/config.toml` (`OBS_RUST_CONFIG` overrides the file).
+pub fn config_path() -> PathBuf {
+    match env_nonempty("OBS_RUST_CONFIG") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(home()).join(".config/obs-rust-omarchy/config.toml"),
+    }
+}
+
+fn strip_comment(s: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '#' {
+                    return &s[..i];
+                }
+            }
+        }
+    }
+    s
+}
+
+fn unquote(s: &str) -> String {
+    let b = s.as_bytes();
+    if s.len() < 2 {
+        return s.to_string();
+    }
+    let dq = b[0] == b'"' && b[s.len() - 1] == b'"';
+    let sq = b[0] == b'\'' && b[s.len() - 1] == b'\'';
+    if !dq && !sq {
+        return s.to_string();
+    }
+    let inner = &s[1..s.len() - 1];
+    if !dq {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Tiny zero-dependency reader for `key = "value"` lines. `#` starts a comment
+/// outside quotes, `[section]` headers and blank lines are ignored, surrounding
+/// quotes are stripped (basic `\n`/`\t` escapes honoured in double quotes).
+pub fn parse_toml_kv(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        let key = line[..eq].trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = unquote(strip_comment(line[eq + 1..].trim()).trim());
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
+/// Parsed `~/.config/obs-rust-omarchy/config.toml` (empty when absent).
+pub fn config() -> BTreeMap<String, String> {
+    std::fs::read_to_string(config_path())
+        .map(|s| parse_toml_kv(&s))
+        .unwrap_or_default()
+}
+
+/// Single config value; `None` when absent or empty.
+pub fn config_get(key: &str) -> Option<String> {
+    config().get(key).cloned().filter(|v| !v.is_empty())
+}
+
+/* ---------------- obs-websocket config ---------------- */
+
+/// OBS-Studio-Rust config dir (`~/.config/obs-studio-rust`).
+pub fn obs_config_dir() -> PathBuf {
+    PathBuf::from(home()).join(".config/obs-studio-rust")
+}
+
+pub fn obs_ws_config_path() -> PathBuf {
+    obs_config_dir().join("plugin_config/obs-websocket/config.json")
+}
+
+fn obs_ws_config() -> serde_json::Value {
+    std::fs::read_to_string(obs_ws_config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+pub fn obs_ws_password() -> String {
+    obs_ws_config()
+        .get("server_password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Resolve `host:port`: `OBS_WS_HOST`/`OBS_WS_PORT` env > OBS `config.json`
+/// `server_port` > `127.0.0.1:4455`.
+pub fn obs_ws_addr_from(
+    host: Option<&str>,
+    port_env: Option<&str>,
+    cfg_port: Option<u16>,
+) -> String {
+    let host = host.filter(|h| !h.is_empty()).unwrap_or("127.0.0.1");
+    let port = port_env
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .or(cfg_port)
+        .unwrap_or(4455);
+    format!("{host}:{port}")
+}
+
+pub fn obs_ws_addr() -> String {
+    let cfg = obs_ws_config();
+    let cfg_port = cfg
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok());
+    obs_ws_addr_from(
+        env_nonempty("OBS_WS_HOST").as_deref(),
+        env_nonempty("OBS_WS_PORT").as_deref(),
+        cfg_port,
+    )
+}
+
+/// Secret-free summary of the obs-websocket plugin config (safe to print).
+pub fn obs_ws_public_config() -> serde_json::Value {
+    let cfg = obs_ws_config();
+    let path = obs_ws_config_path();
+    serde_json::json!({
+        "path": path.display().to_string(),
+        "exists": path.exists(),
+        "server_enabled": cfg.get("server_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        "auth_required": cfg.get("auth_required").and_then(|v| v.as_bool()).unwrap_or(false),
+        "server_port": cfg.get("server_port").and_then(|v| v.as_u64()).unwrap_or(4455),
+        "password_set": !obs_ws_password().is_empty(),
+    })
+}
+
+/* ---------------- obs-websocket v5 client ---------------- */
+pub struct Ws {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    n: u32,
+}
+
+impl Ws {
+    /// Connect to the obs-websocket endpoint (see [`obs_ws_addr`]) and complete
+    /// hello/identify (authenticating when the plugin requires it).
+    pub fn connect() -> Result<Ws, String> {
+        let addr = obs_ws_addr();
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("obs-websocket address {addr}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("obs-websocket address {addr}: no socket address"))?;
+        let stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+            .map_err(|e| format!("obs-websocket connect failed ({addr}; is OBS running?): {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(6))).ok();
+        let mut ws = Ws {
+            stream,
+            buf: Vec::new(),
+            n: 0,
+        };
+        let mut key = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut key);
+        }
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            base64(&key)
+        );
+        ws.stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
+        // read until end of headers
+        let mut head = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            ws.stream.read_exact(&mut b).map_err(|e| e.to_string())?;
+            head.push(b[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            if head.len() > 8192 {
+                return Err("handshake too long".into());
+            }
+        }
+        if !String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101") {
+            return Err(format!(
+                "handshake failed: {}",
+                String::from_utf8_lossy(&head).lines().next().unwrap_or("")
+            ));
+        }
+        // hello (op 0)
+        let hello: serde_json::Value =
+            serde_json::from_str(&ws.recv_text()?).map_err(|e| e.to_string())?;
+        let mut ident =
+            serde_json::json!({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}});
+        if let Some(a) = hello.pointer("/d/authentication") {
+            let salt = a.get("salt").and_then(|x| x.as_str()).unwrap_or("");
+            let challenge = a.get("challenge").and_then(|x| x.as_str()).unwrap_or("");
+            let pw = obs_ws_password();
+            let secret = base64(&sha256(format!("{pw}{salt}").as_bytes()));
+            let auth = base64(&sha256(format!("{secret}{challenge}").as_bytes()));
+            ident["d"]["authentication"] = serde_json::Value::String(auth);
+        }
+        ws.send_text(&ident.to_string())?;
+        let ack: serde_json::Value =
+            serde_json::from_str(&ws.recv_text()?).map_err(|e| e.to_string())?;
+        if ack.get("op").and_then(|x| x.as_u64()) != Some(2) {
+            return Err(format!("identify failed: {ack}"));
+        }
+        Ok(ws)
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mut hdr = vec![0x80 | opcode];
+        let len = payload.len();
+        if len < 126 {
+            hdr.push(0x80 | len as u8);
+        } else if len < 65536 {
+            hdr.push(0x80 | 126);
+            hdr.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            hdr.push(0x80 | 127);
+            hdr.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mut mask = [0u8; 4];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut mask);
+        }
+        hdr.extend_from_slice(&mask);
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        self.stream.write_all(&hdr).map_err(|e| e.to_string())?;
+        self.stream.write_all(&masked).map_err(|e| e.to_string())?;
+        self.stream.flush().ok();
+        Ok(())
+    }
+
+    pub fn send_text(&mut self, s: &str) -> Result<(), String> {
+        self.send_frame(1, s.as_bytes())
+    }
+
+    fn read_exact_buf(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        while self.buf.len() < n {
+            let mut tmp = [0u8; 4096];
+            let r = self
+                .stream
+                .read(&mut tmp)
+                .map_err(|e| format!("ws read: {e}"))?;
+            if r == 0 {
+                return Err("ws closed".into());
+            }
+            self.buf.extend_from_slice(&tmp[..r]);
+        }
+        let out = self.buf.drain(..n).collect();
+        Ok(out)
+    }
+
+    /// Read one complete text message (handles continuation and ping frames).
+    pub fn recv_text(&mut self) -> Result<String, String> {
+        let mut acc = Vec::new();
+        loop {
+            let h = self.read_exact_buf(2)?;
+            let fin = h[0] & 0x80 != 0;
+            let opcode = h[0] & 0x0f;
+            let masked = h[1] & 0x80 != 0;
+            let mut len = (h[1] & 0x7f) as u64;
+            if len == 126 {
+                let b = self.read_exact_buf(2)?;
+                len = u16::from_be_bytes([b[0], b[1]]) as u64;
+            } else if len == 127 {
+                let b = self.read_exact_buf(8)?;
+                len = u64::from_be_bytes(b.try_into().unwrap());
+            }
+            let mask = if masked {
+                self.read_exact_buf(4)?
+            } else {
+                vec![]
+            };
+            let mut payload = self.read_exact_buf(len as usize)?;
+            if masked {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+            }
+            match opcode {
+                0x9 => {
+                    self.send_frame(0xA, &payload)?;
+                    continue;
+                }
+                0xA => continue,
+                0x8 => return Err("ws close frame".into()),
+                0x1 | 0x0 => {
+                    acc.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(acc).map_err(|e| e.to_string());
+                    }
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Send an obs-websocket request and return its full response `d` object JSON string.
+    pub fn req(&mut self, request_type: &str, data: serde_json::Value) -> Result<String, String> {
+        self.n += 1;
+        let rid = format!("r{}", self.n);
+        let msg = serde_json::json!({"op": 6, "d": {"requestType": request_type, "requestId": rid, "requestData": data}});
+        self.send_text(&msg.to_string())?;
+        loop {
+            let txt = self.recv_text()?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if v.get("op").and_then(|x| x.as_u64()) == Some(7)
+                    && v.pointer("/d/requestId").and_then(|x| x.as_str()) == Some(rid.as_str())
+                {
+                    return Ok(v["d"].to_string());
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- hyprland helpers ---------------- */
+
+fn hypr_signature_in(runtime: &str) -> Option<String> {
+    let rd = std::fs::read_dir(format!("{runtime}/hypr")).ok()?;
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+/// Pick the Wayland socket name from runtime-dir entries (lowest `wayland-N` wins).
+fn pick_wayland_display<I: IntoIterator<Item = String>>(names: I) -> Option<String> {
+    let mut candidates: Vec<(u32, String)> = names
+        .into_iter()
+        .filter_map(|n| {
+            let rest = n.strip_prefix("wayland-")?;
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some((rest.parse::<u32>().ok()?, n))
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next().map(|(_, n)| n)
+}
+
+fn wayland_display_in(runtime: &str) -> Option<String> {
+    let rd = std::fs::read_dir(runtime).ok()?;
+    pick_wayland_display(
+        rd.flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()),
+    )
+}
+
+fn pick_x11_display<I: IntoIterator<Item = String>>(names: I) -> Option<String> {
+    names.into_iter().find_map(|n| {
+        let rest = n.strip_prefix('X')?;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            Some(format!(":{digits}"))
+        }
+    })
+}
+
+fn x11_display_host() -> Option<String> {
+    let rd = std::fs::read_dir("/tmp/.X11-unix").ok()?;
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    pick_x11_display(names)
+}
+
+/// Fill in missing session env vars (`HYPRLAND_INSTANCE_SIGNATURE`,
+/// `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`) from what is on disk.
+/// Nothing here hardcodes a uid: `/run/user/<uid>` comes from `uid()`.
+pub fn hypr_env() {
+    let runtime = runtime_dir();
+    if env_nonempty("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        if let Some(sig) = hypr_signature_in(&runtime) {
+            std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", sig);
+        }
+    }
+    if env_nonempty("XDG_RUNTIME_DIR").is_none() {
+        if let Some(r) = runtime_dir_from(None, uid()) {
+            std::env::set_var("XDG_RUNTIME_DIR", r);
+        }
+    }
+    if env_nonempty("WAYLAND_DISPLAY").is_none() {
+        let rt = env_nonempty("XDG_RUNTIME_DIR").unwrap_or_else(|| runtime.clone());
+        if let Some(w) = wayland_display_in(&rt) {
+            std::env::set_var("WAYLAND_DISPLAY", w);
+        }
+    }
+    if env_nonempty("DISPLAY").is_none() {
+        if let Some(d) = x11_display_host() {
+            std::env::set_var("DISPLAY", d);
+        }
+    }
+}
+
+/// Session env vars that must be forwarded to a detached OBS launch.
+pub fn session_env() -> Vec<(String, String)> {
+    [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+    ]
+    .iter()
+    .filter_map(|k| env_nonempty(k).map(|v| ((*k).to_string(), v)))
+    .collect()
+}
+
+pub fn hypr(args: &[&str]) -> String {
+    hypr_env();
+    Command::new("hyprctl")
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+pub fn hypr_json(args: &[&str]) -> serde_json::Value {
+    serde_json::from_str(&hypr(args)).unwrap_or(serde_json::Value::Null)
+}
+
+pub const OBS_CLASS: &str = "io.github.obs_rust.OBSStudioRust";
+
+pub fn hypr_dispatch(s: &str) -> String {
+    hypr(&["dispatch", s])
+}
+
+/* ---------------- OBS process / window helpers ---------------- */
+
+/// The OBS-Studio-Rust window as reported by `hyprctl -j clients`.
+pub fn obs_window() -> Option<serde_json::Value> {
+    hypr_json(&["-j", "clients"])
+        .as_array()?
+        .iter()
+        .find(|c| c.get("class").and_then(|v| v.as_str()) == Some(OBS_CLASS))
+        .cloned()
+}
+
+pub fn obs_window_address() -> Option<String> {
+    obs_window()?
+        .get("address")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
+/// Focus the OBS client window via Hyprland. Uses the Lua dispatcher
+/// (`hl.dsp.focus(...)`) used by this Omarchy/Hyprland and falls back to the
+/// classic `focuswindow address:<addr>` dispatcher on older Hyprland.
+pub fn focus_obs_window() -> Option<String> {
+    let addr = obs_window_address()?;
+    let reply = hypr_dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+    let low = reply.to_lowercase();
+    if low.contains("error") || low.contains("not found") || low.contains("invalid") {
+        hypr_dispatch(&format!("focuswindow address:{addr}"));
+    }
+    Some(addr)
+}
+
+/// True when the executable name is the OBS-Studio-Rust GUI or its AppImage
+/// wrapper (never one of the `obs-*` CLI tools themselves).
+fn is_obs_exe(exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    base == "obs-studio-rust-gui"
+        || base == "obs-studio-rust"
+        || (base.starts_with("OBS-Studio-Rust-") && base.ends_with(".AppImage"))
+}
+
+/// PIDs of running OBS-Studio-Rust processes (GUI binary and AppImage wrapper).
+pub fn obs_pids() -> Vec<u32> {
+    let me = std::process::id();
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        let exe_bytes = raw.split(|b| *b == 0).next().unwrap_or(&[]);
+        let exe = String::from_utf8_lossy(exe_bytes);
+        if !exe.is_empty() && is_obs_exe(&exe) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Window present or any OBS-Studio-Rust process alive.
+pub fn obs_running() -> bool {
+    obs_window().is_some() || !obs_pids().is_empty()
+}
+
+/// Ask Hyprland to close the OBS window (`ConfirmOnExit=false` → clean exit).
+pub fn request_obs_close() -> Option<String> {
+    let addr = obs_window_address()?;
+    hypr_dispatch(&format!(
+        "hl.dsp.window.close({{ window = \"address:{addr}\" }})"
+    ));
+    Some(addr)
+}
+
+/// Block until BOTH the Hyprland window and every OBS-Studio-Rust process are
+/// gone; returns `false` when `timeout` elapses first.
+pub fn wait_obs_gone(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if obs_window().is_none() && obs_pids().is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub fn launcher_path() -> String {
+    format!("{}/.local/bin/obs-rust", home())
+}
+
+static UNIT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Fresh systemd unit name so a relaunch never collides with a stale unit.
+pub fn unique_unit(prefix: &str) -> String {
+    let seq = UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{prefix}-{}-{secs}-{seq}", std::process::id())
+}
+
+/// Launch `~/.local/bin/obs-rust` detached in a fresh transient user unit
+/// (stale fixed unit names from older launchers are reset first).
+pub fn launch_obs() -> Result<String, String> {
+    hypr_env();
+    let launcher = launcher_path();
+    if !std::path::Path::new(&launcher).exists() {
+        return Err(format!("launcher not found: {launcher}"));
+    }
+    for stale in ["obs-rust-open", "obs-rust-app"] {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", stale])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let unit = unique_unit("obs-rust-open");
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--user", "--quiet", "--collect", &format!("--unit={unit}")]);
+    for (k, v) in session_env() {
+        cmd.arg(format!("--setenv={k}={v}"));
+    }
+    cmd.arg(&launcher);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    match cmd.status() {
+        Ok(st) if st.success() => Ok(unit),
+        Ok(st) => Err(format!("systemd-run failed for {unit}: {st}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new(&launcher)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|c| format!("direct-{}", c.id()))
+            .map_err(|e| format!("launch {launcher}: {e}")),
+        Err(e) => Err(format!("systemd-run: {e}")),
+    }
+}
+
+/* ---------------- portal staleness / thermals / ini ---------------- */
+
+/// Parse field 22 (`starttime`, clock ticks since boot) from a `/proc/<pid>/stat` line.
+pub fn parse_proc_stat_starttime(raw: &str) -> Option<u64> {
+    let close = raw.rfind(')')?;
+    let rest = raw.get(close + 1..)?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Field 22 start time for `pid`, or `None` when the process is gone.
+pub fn proc_start_time(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_starttime(&raw)
+}
+
+/// PIDs whose executable basename equals `name`.
+pub fn pids_by_exe(name: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
+            continue;
+        };
+        let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        if exe.file_name().and_then(|s| s.to_str()) == Some(name) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// PIDs whose `/proc/<pid>/comm` equals `name` exactly. Unlike [`pids_by_exe`]
+/// this distinguishes `pipewire-pulse`, whose `/proc/<pid>/exe` symlink points
+/// at the `pipewire` binary.
+pub fn pids_by_comm(name: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.trim_end_matches(['\n', '\r']) == name {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// True when the portal started before pipewire (portal holds a stale PipeWire handle).
+pub fn portal_stale_after_pipewire(portal_start: Option<u64>, pipewire_start: Option<u64>) -> bool {
+    match (portal_start, pipewire_start) {
+        (Some(p), Some(w)) => p < w,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalStatus {
+    pub portal_pid: Option<u32>,
+    pub portal_start: Option<u64>,
+    pub pipewire_pid: Option<u32>,
+    pub pipewire_start: Option<u64>,
+}
+
+impl PortalStatus {
+    pub fn stale(&self) -> bool {
+        portal_stale_after_pipewire(self.portal_start, self.pipewire_start)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "portal_stale_after_pipewire_restart": self.stale(),
+            "portal_pid": self.portal_pid,
+            "pipewire_pid": self.pipewire_pid,
+            "portal_start_time": self.portal_start,
+            "pipewire_start_time": self.pipewire_start,
+        })
+    }
+}
+
+fn newest_in(candidates: &[(u32, u64)]) -> Option<(u32, u64)> {
+    let mut best: Option<(u32, u64)> = None;
+    for &(pid, start) in candidates {
+        if best.is_none_or(|(_, b)| start >= b) {
+            best = Some((pid, start));
+        }
+    }
+    best
+}
+
+/// Prefer an exact `comm == "pipewire"` match; fall back to `pipewire-pulse`
+/// only when no exact pipewire process exists.
+fn pick_pipewire(exact: &[(u32, u64)], pulse: &[(u32, u64)]) -> Option<(u32, u64)> {
+    newest_in(exact).or_else(|| newest_in(pulse))
+}
+
+fn comm_start_times(name: &str) -> Vec<(u32, u64)> {
+    pids_by_comm(name)
+        .into_iter()
+        .filter_map(|pid| proc_start_time(pid).map(|start| (pid, start)))
+        .collect()
+}
+
+fn newest_pid_start_by_exe(name: &str) -> (Option<u32>, Option<u64>) {
+    let candidates: Vec<(u32, u64)> = pids_by_exe(name)
+        .into_iter()
+        .filter_map(|pid| proc_start_time(pid).map(|start| (pid, start)))
+        .collect();
+    match newest_in(&candidates) {
+        Some((pid, start)) => (Some(pid), Some(start)),
+        None => (None, None),
+    }
+}
+
+pub fn portal_status() -> PortalStatus {
+    let (portal_pid, portal_start) = newest_pid_start_by_exe("xdg-desktop-portal-hyprland");
+    let picked = pick_pipewire(
+        &comm_start_times("pipewire"),
+        &comm_start_times("pipewire-pulse"),
+    );
+    let (pipewire_pid, pipewire_start) = match picked {
+        Some((pid, start)) => (Some(pid), Some(start)),
+        None => (None, None),
+    };
+    PortalStatus {
+        portal_pid,
+        portal_start,
+        pipewire_pid,
+        pipewire_start,
+    }
+}
+
+/// Parse the `Tctl:` line from `sensors` output.
+pub fn parse_sensors_tctl(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let Some(rest) = line.split("Tctl:").nth(1) else {
+            continue;
+        };
+        let num: String = rest
+            .trim()
+            .trim_start_matches('+')
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(v) = num.parse::<f64>() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn read_temp_milli(path: &Path) -> Option<f64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = raw.trim().parse::<f64>().ok()?;
+    (v > 0.0).then_some(v / 1000.0)
+}
+
+/// CPU package temperature (Tctl) in °C: k10temp hwmon > thermal_zone0 > `sensors`.
+pub fn tctl_c() -> Option<f64> {
+    if let Ok(rd) = std::fs::read_dir("/sys/class/hwmon") {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            let is_k10temp = std::fs::read_to_string(dir.join("name"))
+                .map(|n| n.trim() == "k10temp")
+                .unwrap_or(false);
+            if is_k10temp {
+                if let Some(t) = read_temp_milli(&dir.join("temp1_input")) {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    if let Some(t) = read_temp_milli(Path::new("/sys/class/thermal/thermal_zone0/temp")) {
+        return Some(t);
+    }
+    let out = Command::new("sensors").output().ok()?;
+    parse_sensors_tctl(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Read `key` from an INI `[section]` (`section` without brackets, `key` without `=`).
+pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut cur = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            cur = rest.to_string();
+            continue;
+        }
+        if cur == section {
+            if let Some(v) = t.strip_prefix(key).and_then(|s| s.strip_prefix('=')) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn obs_font_scale() -> i64 {
+    let ini = std::fs::read_to_string(obs_config_dir().join("user.ini")).unwrap_or_default();
+    ini_get(&ini, "Appearance", "FontScale")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+}
+
+/* ---------------- recordings directory / clip listing ---------------- */
+
+/// Expand a leading `~` / `~/` against `$HOME`.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return PathBuf::from(home());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return PathBuf::from(home()).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// `videos_dir` from config.toml (default `~/Videos/OBS-Rust`).
+pub fn videos_dir() -> PathBuf {
+    match config_get("videos_dir") {
+        Some(v) => expand_tilde(&v),
+        None => PathBuf::from(home()).join("Videos/OBS-Rust"),
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::from(yoe as u32) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// UTC `YYYY-MM-DD HH:MM` for a Unix timestamp.
+pub fn format_epoch_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+/// List `.mkv`/`.mp4`/`.mov`/`.webm` files in `dir`, newest first.
+pub fn list_clips_in(dir: &Path) -> serde_json::Value {
+    let mut clips: Vec<(SystemTime, String, String, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "mkv" | "mp4" | "mov" | "webm") {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            let modified = md.modified().unwrap_or(UNIX_EPOCH);
+            clips.push((
+                modified,
+                entry.file_name().to_string_lossy().to_string(),
+                path.display().to_string(),
+                md.len(),
+            ));
+        }
+    }
+    clips.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let clips_json: Vec<serde_json::Value> = clips
+        .into_iter()
+        .map(|(modified, name, path, size)| {
+            let secs = modified
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            serde_json::json!({
+                "name": name,
+                "path": path,
+                "size": size,
+                "modified": format_epoch_utc(secs),
+            })
+        })
+        .collect();
+    serde_json::json!({"dir": dir.display().to_string(), "clips": clips_json})
+}
+
+pub fn list_clips() -> serde_json::Value {
+    list_clips_in(&videos_dir())
+}
+
+/* ---------------- sibling CLI tools ---------------- */
+
+/// Path to a sibling `obs-*` binary (next to this exe, else `~/.local/bin`).
+pub fn sibling_bin(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(home()).join(".local/bin").join(name)
+}
+
+/// Run a sibling tool; returns `(success, combined stdout+stderr)`.
+pub fn run_sibling(name: &str, args: &[&str]) -> Result<(bool, String), String> {
+    let bin = sibling_bin(name);
+    let out = Command::new(&bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !err.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    Ok((out.status.success(), text))
+}
+
+/* ---------------- shared obs-websocket helpers ---------------- */
+
+pub const CAPTURE_KIND: &str = "pipewire-screen-capture-source";
+
+pub fn obs_req(
+    ws: &mut Ws,
+    ty: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let raw = ws.req(ty, data)?;
+    serde_json::from_str(&raw).map_err(|e| format!("{ty}: invalid response JSON: {e}"))
+}
+
+pub fn obs_ok(v: &serde_json::Value) -> bool {
+    v.pointer("/requestStatus/result")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn obs_request_status(v: &serde_json::Value) -> serde_json::Value {
+    v.get("requestStatus")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+pub fn first_kind_input(ws: &mut Ws, kind: &str) -> Result<Option<String>, String> {
+    let r = obs_req(ws, "GetInputList", serde_json::json!({}))?;
+    if !obs_ok(&r) {
+        return Err(format!("GetInputList failed: {}", obs_request_status(&r)));
+    }
+    let found = r
+        .pointer("/responseData/inputs")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter().find(|i| {
+                let k = |key: &str| i.get(key).and_then(|v| v.as_str());
+                k("inputKind") == Some(kind) || k("unversionedInputKind") == Some(kind)
+            })
+        })
+        .and_then(|i| i.get("inputName"))
+        .and_then(|n| n.as_str())
+        .map(String::from);
+    Ok(found)
+}
+
+pub fn resolve_capture_input(
+    ws: &mut Ws,
+    arg: Option<&str>,
+) -> Result<(String, &'static str), String> {
+    if let Some(a) = arg.filter(|a| !a.trim().is_empty()) {
+        return Ok((a.trim().to_string(), "arg"));
+    }
+    if let Some(c) = config_get("capture_source") {
+        return Ok((c, "config"));
+    }
+    match first_kind_input(ws, CAPTURE_KIND)? {
+        Some(name) => Ok((name, "auto")),
+        None => Err(format!(
+            "no input name given, no `capture_source` in config.toml, and no {CAPTURE_KIND} input in OBS"
+        )),
+    }
+}
+
+pub fn current_program_scene(ws: &mut Ws) -> Result<String, String> {
+    let v = obs_req(ws, "GetCurrentProgramScene", serde_json::json!({}))?;
+    if !obs_ok(&v) {
+        return Err(format!(
+            "GetCurrentProgramScene failed: {}",
+            obs_request_status(&v)
+        ));
+    }
+    let rd = v
+        .get("responseData")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    rd.get("currentProgramSceneName")
+        .or_else(|| rd.get("sceneName"))
+        .and_then(|x| x.as_str())
+        .map(String::from)
+        .ok_or_else(|| "GetCurrentProgramScene returned no scene name".to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CaptureItem {
+    pub scene: String,
+    pub scene_item_id: i64,
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+}
+
+/// Find `input` as a scene item, preferring the current program scene.
+pub fn find_capture_item(
+    ws: &mut Ws,
+    input: &str,
+    current_scene: Option<&str>,
+) -> Result<Option<CaptureItem>, String> {
+    let mut scenes: Vec<String> = Vec::new();
+    if let Some(s) = current_scene.filter(|s| !s.is_empty()) {
+        scenes.push(s.to_string());
+    }
+    let list = obs_req(ws, "GetSceneList", serde_json::json!({}))?;
+    if let Some(a) = list
+        .pointer("/responseData/scenes")
+        .and_then(|v| v.as_array())
+    {
+        for s in a {
+            if let Some(name) = s.get("sceneName").and_then(|x| x.as_str()) {
+                if !scenes.iter().any(|x| x == name) {
+                    scenes.push(name.to_string());
+                }
+            }
+        }
+    }
+    for scene in scenes {
+        let items = obs_req(
+            ws,
+            "GetSceneItemList",
+            serde_json::json!({"sceneName": scene.as_str()}),
+        )?;
+        let arr = items
+            .pointer("/responseData/sceneItems")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for it in arr {
+            if it.get("sourceName").and_then(|v| v.as_str()) != Some(input) {
+                continue;
+            }
+            let t = it
+                .get("sceneItemTransform")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let n = |k: &str| t.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            return Ok(Some(CaptureItem {
+                scene: scene.clone(),
+                scene_item_id: it.get("sceneItemId").and_then(|v| v.as_i64()).unwrap_or(0),
+                width: n("width"),
+                height: n("height"),
+                x: n("positionX"),
+                y: n("positionY"),
+                scale: n("scaleX"),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub fn grab_preview_png(
+    ws: &mut Ws,
+    scene: Option<&str>,
+    image_width: u32,
+    quality: u32,
+) -> Result<Vec<u8>, String> {
+    let scene = match scene.filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => current_program_scene(ws)?,
+    };
+    let v = obs_req(
+        ws,
+        "GetSourceScreenshot",
+        serde_json::json!({
+            "sourceName": scene.as_str(),
+            "imageFormat": "png",
+            "imageWidth": image_width,
+            "imageCompressionQuality": quality,
+        }),
+    )?;
+    if !obs_ok(&v) {
+        return Err(format!(
+            "GetSourceScreenshot failed: {}",
+            obs_request_status(&v)
+        ));
+    }
+    let data = v
+        .pointer("/responseData/imageData")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "GetSourceScreenshot returned no imageData".to_string())?;
+    base64_decode(strip_data_url_prefix(data))
+}
+
+fn restart_portal_service() -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "restart", "xdg-desktop-portal-hyprland.service"])
+        .output()
+        .map_err(|e| format!("systemctl restart portal: {e}"))?;
+    if out.status.success() {
+        std::thread::sleep(Duration::from_millis(600));
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Restart a stale portal, fit the capture source to the canvas and open the
+/// input properties dialog when the capture source has no live stream (0x0).
+pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_json::Value, String> {
+    let before = portal_status();
+    let stale_before = before.stale();
+    let mut portal_restarted = false;
+    let mut portal_restart_error: Option<String> = None;
+    if stale_before && restart_portal {
+        match restart_portal_service() {
+            Ok(()) => portal_restarted = true,
+            Err(e) => portal_restart_error = Some(e),
+        }
+    }
+    let after = portal_status();
+
+    let video = obs_req(ws, "GetVideoSettings", serde_json::json!({}))?;
+    if !obs_ok(&video) {
+        return Err(format!(
+            "GetVideoSettings failed: {}",
+            obs_request_status(&video)
+        ));
+    }
+    let base_width = video
+        .pointer("/responseData/baseWidth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_height = video
+        .pointer("/responseData/baseHeight")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if base_width == 0 || base_height == 0 {
+        return Err(format!(
+            "GetVideoSettings returned invalid base canvas {base_width}x{base_height}"
+        ));
+    }
+
+    let (input, resolved_from) = resolve_capture_input(ws, None)?;
+    let current = current_program_scene(ws).unwrap_or_default();
+    let item = find_capture_item(ws, &input, Some(&current))?
+        .ok_or_else(|| format!("capture source {input:?} not found in any scene"))?;
+    let source_width = item.width;
+    let source_height = item.height;
+    let source_is_empty = source_width <= 0.0 || source_height <= 0.0;
+
+    let transform = serde_json::json!({
+        "positionX": 0.0,
+        "positionY": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "boundsType": "OBS_BOUNDS_SCALE_INNER",
+        "boundsAlignment": 0,
+        "boundsWidth": base_width as f64,
+        "boundsHeight": base_height as f64,
+    });
+    let set = obs_req(
+        ws,
+        "SetSceneItemTransform",
+        serde_json::json!({
+            "sceneName": item.scene.as_str(),
+            "sceneItemId": item.scene_item_id,
+            "sceneItemTransform": transform,
+        }),
+    )?;
+    let transform_ok = obs_ok(&set);
+
+    let mut opened_properties = false;
+    let mut props_error: Option<String> = None;
+    if source_is_empty {
+        match obs_req(
+            ws,
+            "OpenInputPropertiesDialog",
+            serde_json::json!({"inputName": input.as_str()}),
+        ) {
+            Ok(v) => {
+                if obs_ok(&v) {
+                    opened_properties = true;
+                } else {
+                    props_error = Some(obs_request_status(&v).to_string());
+                }
+            }
+            Err(e) => props_error = Some(e),
+        }
+    }
+    // After the picker dialog opens (0x0 capture), bring the OBS window forward
+    // so the owner sees it on top of whatever was focused.
+    let mut window_address: Option<String> = None;
+    let mut window_focused = false;
+    if opened_properties {
+        window_address = focus_obs_window();
+        window_focused = window_address.is_some();
+    }
+
+    let mut receipt = serde_json::json!({
+        "ok": transform_ok,
+        "portal_stale_before": stale_before,
+        "portal_stale_after": after.stale(),
+        "portal_restarted": portal_restarted,
+        "portal_pid_before": before.portal_pid,
+        "pipewire_pid": before.pipewire_pid,
+        "portal_pid_after": after.portal_pid,
+        "base_width": base_width,
+        "base_height": base_height,
+        "capture_source": input,
+        "resolved_from": resolved_from,
+        "scene": item.scene,
+        "scene_item_id": item.scene_item_id,
+        "source_width": source_width,
+        "source_height": source_height,
+        "bounds_type": "OBS_BOUNDS_SCALE_INNER",
+        "bounds_alignment": 0,
+        "bounds_width": base_width,
+        "bounds_height": base_height,
+        "transform_ok": transform_ok,
+        "opened_properties": opened_properties,
+        "window_focused": window_focused,
+        "window_address": window_address,
+    });
+    if let Some(e) = portal_restart_error {
+        receipt["portal_restart_error"] = serde_json::json!(e);
+    }
+    if let Some(e) = props_error {
+        receipt["props_error"] = serde_json::json!(e);
+    }
+    if !transform_ok {
+        receipt["request_status"] = obs_request_status(&set);
+    }
+    Ok(receipt)
+}
+
+pub fn repair_session(restart_portal: bool) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    repair_session_with(&mut ws, restart_portal)
+}
+
+pub fn record_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
+    let mode = match mode.trim() {
+        "" => "toggle",
+        m => m,
+    };
+    if mode == "pause" {
+        let r = obs_req(ws, "ToggleRecordPause", serde_json::json!({}))?;
+        let ok = obs_ok(&r);
+        return Ok(serde_json::json!({
+            "ok": ok,
+            "action": "pause",
+            "requestType": "ToggleRecordPause",
+            "requestStatus": obs_request_status(&r),
+        }));
+    }
+    let ty = match mode {
+        "start" => "StartRecord",
+        "stop" => "StopRecord",
+        "toggle" => {
+            let st = obs_req(ws, "GetRecordStatus", serde_json::json!({}))?;
+            let active = st
+                .pointer("/responseData/outputActive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if active {
+                "StopRecord"
+            } else {
+                "StartRecord"
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown record mode {other:?} (expected start|stop|toggle|pause)"
+            ));
+        }
+    };
+    let r = obs_req(ws, ty, serde_json::json!({}))?;
+    let ok = obs_ok(&r);
+    let output_path = r
+        .pointer("/responseData/outputPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut out = serde_json::json!({
+        "ok": ok,
+        "action": ty,
+        "requestType": ty,
+        "outputPath": output_path,
+        "requestStatus": obs_request_status(&r),
+    });
+    if ok && ty == "StartRecord" {
+        match reset_active_chapters() {
+            Ok(p) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
+            Err(e) => out["chapters_error"] = serde_json::json!(e),
+        }
+    }
+    if ok && ty == "StopRecord" {
+        match finalize_active_chapters(output_path) {
+            Ok(Some(p)) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
+            Ok(None) => {}
+            Err(e) => out["chapters_error"] = serde_json::json!(e),
+        }
+    }
+    Ok(out)
+}
+
+pub fn record_action(mode: &str) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    record_action_with(&mut ws, mode)
+}
+
+pub fn scene_action_with(ws: &mut Ws, scene: Option<&str>) -> Result<serde_json::Value, String> {
+    match scene.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            let r = obs_req(ws, "GetSceneList", serde_json::json!({}))?;
+            let ok = obs_ok(&r);
+            let current = r
+                .pointer("/responseData/currentProgramSceneName")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let scenes: Vec<String> = r
+                .pointer("/responseData/scenes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| {
+                            s.get("sceneName")
+                                .and_then(|n| n.as_str())
+                                .map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "ok": ok,
+                "current_scene": current,
+                "scenes": scenes,
+                "requestStatus": obs_request_status(&r),
+            }))
+        }
+        Some(name) => {
+            let r = obs_req(
+                ws,
+                "SetCurrentProgramScene",
+                serde_json::json!({"sceneName": name}),
+            )?;
+            let ok = obs_ok(&r);
+            Ok(serde_json::json!({
+                "ok": ok,
+                "scene": name,
+                "requestStatus": obs_request_status(&r),
+            }))
+        }
+    }
+}
+
+pub fn scene_action(scene: Option<&str>) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    scene_action_with(&mut ws, scene)
+}
+
+/* ---------------- recording chapter sidecar ---------------- */
+
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/obs-rust-omarchy/active-chapters.json`.
+pub fn chapters_sidecar_path() -> PathBuf {
+    state_dir().join("active-chapters.json")
+}
+
+/// `<parent>/<stem>.chapters.json` next to a recording.
+pub fn chapters_file_for(recording: &Path) -> PathBuf {
+    let stem = recording
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    let name = format!("{stem}.chapters.json");
+    match recording.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+fn write_chapters_file(path: &Path, entries: &[serde_json::Value]) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let body = serde_json::to_string_pretty(&serde_json::Value::Array(entries.to_vec()))
+        .map_err(|e| format!("encode chapters: {e}"))?;
+    std::fs::write(path, format!("{body}\n")).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn read_chapter_entries(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Reset `active-chapters.json` to an empty list (called on record start).
+pub fn reset_active_chapters() -> Result<PathBuf, String> {
+    let path = chapters_sidecar_path();
+    write_chapters_file(&path, &[])?;
+    Ok(path)
+}
+
+/// Append `{ts_ms, label}` to `active-chapters.json`.
+pub fn append_active_chapter(ts_ms: u64, label: &str) -> Result<PathBuf, String> {
+    let path = chapters_sidecar_path();
+    let mut entries = read_chapter_entries(&path);
+    entries.push(serde_json::json!({"ts_ms": ts_ms, "label": label}));
+    write_chapters_file(&path, &entries)?;
+    Ok(path)
+}
+
+/// Move the active chapter sidecar next to the finished recording as
+/// `<recording_stem>.chapters.json`; returns the destination when chapters exist.
+pub fn finalize_active_chapters(output_path: &str) -> Result<Option<PathBuf>, String> {
+    let active = chapters_sidecar_path();
+    if !active.is_file() {
+        return Ok(None);
+    }
+    let entries = read_chapter_entries(&active);
+    let out = output_path.trim();
+    if out.is_empty() || entries.is_empty() {
+        let _ = std::fs::remove_file(&active);
+        return Ok(None);
+    }
+    let dest = chapters_file_for(Path::new(out));
+    write_chapters_file(&dest, &entries)?;
+    let _ = std::fs::remove_file(&active);
+    Ok(Some(dest))
+}
+
+/// Read `<parent>/<stem>.chapters.json` as `(ts_ms, label)` pairs (None when absent).
+pub fn load_chapters_sidecar(recording: &Path) -> Option<Vec<(u64, String)>> {
+    let raw = std::fs::read_to_string(chapters_file_for(recording)).ok()?;
+    let arr = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let arr = arr.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|e| {
+                let ts = e
+                    .get("ts_ms")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))?;
+                let label = e
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some((ts, label))
+            })
+            .collect(),
+    )
+}
+
+pub fn chapter_action_with(ws: &mut Ws, label: &str) -> Result<serde_json::Value, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("chapter label must not be empty".into());
+    }
+    let r = obs_req(
+        ws,
+        "CreateRecordChapter",
+        serde_json::json!({"chapterName": label}),
+    )?;
+    let ok = obs_ok(&r);
+    let mut out = serde_json::json!({
+        "ok": ok,
+        "chapter": label,
+        "requestStatus": obs_request_status(&r),
+    });
+    if ok {
+        if let Ok(st) = obs_req(ws, "GetRecordStatus", serde_json::json!({})) {
+            let active = st
+                .pointer("/responseData/outputActive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if active {
+                let ts_ms = st
+                    .pointer("/responseData/outputDuration")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+                    .unwrap_or(0);
+                out["ts_ms"] = serde_json::json!(ts_ms);
+                match append_active_chapter(ts_ms, label) {
+                    Ok(p) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
+                    Err(e) => out["chapters_error"] = serde_json::json!(e),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn chapter_action(label: &str) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    chapter_action_with(&mut ws, label)
+}
+
+pub fn open_capture_properties(arg: Option<&str>) -> Result<serde_json::Value, String> {
+    let mut ws = Ws::connect()?;
+    let (name, resolved_from) = resolve_capture_input(&mut ws, arg)?;
+    let r = obs_req(
+        &mut ws,
+        "OpenInputPropertiesDialog",
+        serde_json::json!({"inputName": name.as_str()}),
+    )?;
+    let ok = obs_ok(&r);
+    Ok(serde_json::json!({
+        "ok": ok,
+        "input": name,
+        "resolved_from": resolved_from,
+        "requestStatus": obs_request_status(&r),
+    }))
+}
+
+/// Snapshot shape returned when obs-websocket is unreachable.
+pub fn state_snapshot_offline(portal_stale: bool, tctl_c: Option<f64>) -> serde_json::Value {
+    serde_json::json!({
+        "reachable": false,
+        "ws_address": obs_ws_addr(),
+        "portal_stale": portal_stale,
+        "tctl_c": tctl_c,
+        "font_scale": obs_font_scale(),
+        "record": {},
+        "stats": {},
+        "current_scene": "",
+        "scenes": [],
+        "capture": {
+            "name": config_get("capture_source").unwrap_or_default(),
+            "width": 0.0,
+            "height": 0.0,
+        },
+    })
+}
+
+/// Full `/api/state` snapshot using caller-supplied cached environment values.
+/// Returns `Err` on obs-websocket transport errors so keep-alive servers can
+/// reconnect instead of silently caching an empty snapshot.
+pub fn state_snapshot_with_env(
+    ws: &mut Ws,
+    portal_stale: bool,
+    tctl_c: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    let rec = obs_req(ws, "GetRecordStatus", serde_json::json!({}))?;
+    let record = rec
+        .get("responseData")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let stats_v = obs_req(ws, "GetStats", serde_json::json!({}))?;
+    let stats = stats_v
+        .get("responseData")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let scenes_v = obs_req(ws, "GetSceneList", serde_json::json!({}))?;
+    let mut scenes: Vec<String> = Vec::new();
+    let mut current_scene = String::new();
+    if let Some(rd) = scenes_v.get("responseData") {
+        current_scene = rd
+            .get("currentProgramSceneName")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        scenes = rd
+            .get("scenes")
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| {
+                        s.get("sceneName")
+                            .and_then(|n| n.as_str())
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let mut capture = serde_json::json!({
+        "name": config_get("capture_source").unwrap_or_default(),
+        "width": 0.0,
+        "height": 0.0,
+    });
+    match resolve_capture_input(ws, None) {
+        Ok((name, _)) => {
+            let mut cap = serde_json::json!({"name": name, "width": 0.0, "height": 0.0});
+            match find_capture_item(ws, &name, Some(&current_scene)) {
+                Ok(Some(item)) => {
+                    cap = serde_json::json!({
+                        "name": name,
+                        "width": item.width,
+                        "height": item.height,
+                        "scene": item.scene,
+                        "scene_item_id": item.scene_item_id,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) if is_transport_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+            capture = cap;
+        }
+        Err(e) if is_transport_error(&e) => return Err(e),
+        Err(_) => {}
+    }
+    Ok(serde_json::json!({
+        "reachable": true,
+        "ws_address": obs_ws_addr(),
+        "portal_stale": portal_stale,
+        "tctl_c": tctl_c,
+        "font_scale": obs_font_scale(),
+        "record": record,
+        "stats": stats,
+        "current_scene": current_scene,
+        "scenes": scenes,
+        "capture": capture,
+    }))
+}
+
+pub fn state_snapshot_with(ws: &mut Ws) -> Result<serde_json::Value, String> {
+    let portal = portal_status();
+    state_snapshot_with_env(ws, portal.stale(), tctl_c())
+}
+
+pub fn state_snapshot() -> serde_json::Value {
+    match Ws::connect().and_then(|mut ws| state_snapshot_with(&mut ws)) {
+        Ok(v) => v,
+        Err(_) => {
+            let portal = portal_status();
+            state_snapshot_offline(portal.stale(), tctl_c())
+        }
+    }
+}
+
+/// Heuristic: does an error string look like a broken obs-websocket connection?
+pub fn is_transport_error(e: &str) -> bool {
+    [
+        "ws read",
+        "ws closed",
+        "ws close frame",
+        "Broken pipe",
+        "Connection reset",
+        "os error",
+        "handshake",
+        "identify failed",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/* ---------------- window control actions (hyprctl in-process) ---------------- */
+
+fn mon_name(m: &serde_json::Value) -> &str {
+    m.get("name").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn mon_id(m: &serde_json::Value) -> i64 {
+    m.get("id").and_then(|v| v.as_i64()).unwrap_or(-1)
+}
+
+fn sorted_monitors(mut mons: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    mons.sort_by_key(|m| {
+        (
+            m.get("x").and_then(|x| x.as_i64()).unwrap_or(0),
+            m.get("y").and_then(|x| x.as_i64()).unwrap_or(0),
+            mon_id(m),
+        )
+    });
+    mons
+}
+
+pub fn window_open() -> Result<serde_json::Value, String> {
+    hypr_env();
+    if let Some(addr) = obs_window_address() {
+        let r = hypr_dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+        return Ok(serde_json::json!({
+            "ok": true,
+            "action": "open",
+            "focused": addr,
+            "detail": format!("obs-open: focused {addr}"),
+            "hypr": r.trim(),
+        }));
+    }
+    let unit = launch_obs()?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "open",
+        "launched": unit,
+        "detail": format!("obs-open: launched ({unit})"),
+    }))
+}
+
+pub fn window_close() -> Result<serde_json::Value, String> {
+    hypr_env();
+    match request_obs_close() {
+        Some(a) => Ok(serde_json::json!({
+            "ok": true,
+            "action": "close",
+            "detail": format!("obs-close: closed {a}"),
+        })),
+        None => Ok(serde_json::json!({
+            "ok": true,
+            "action": "close",
+            "detail": "obs-close: OBS not running",
+        })),
+    }
+}
+
+pub fn window_move() -> Result<serde_json::Value, String> {
+    hypr_env();
+    let obs = obs_window().ok_or_else(|| "OBS not running".to_string())?;
+    let addr = obs
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cur_mon = obs.get("monitor").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let left = config_get("left_monitor");
+    let right = config_get("right_monitor");
+    let dock_ws = config_get("dock_workspace");
+    let mons = hypr_json(&["-j", "monitors"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let ordered = match (left.as_deref(), right.as_deref()) {
+        (Some(l), Some(r)) => {
+            let (l, r) = (l.trim(), r.trim());
+            if !l.is_empty() && l != r && !r.is_empty() {
+                let lm = mons.iter().find(|m| mon_name(m) == l).cloned();
+                let rm = mons.iter().find(|m| mon_name(m) == r).cloned();
+                match (lm, rm) {
+                    (Some(lm), Some(rm)) => vec![lm, rm],
+                    _ => sorted_monitors(mons),
+                }
+            } else {
+                sorted_monitors(mons)
+            }
+        }
+        _ => sorted_monitors(mons),
+    };
+    if ordered.len() < 2 {
+        return Err(format!(
+            "need at least 2 monitors (found {})",
+            ordered.len()
+        ));
+    }
+    let idx = ordered
+        .iter()
+        .position(|m| mon_id(m) == cur_mon)
+        .unwrap_or(0);
+    let target = &ordered[(idx + 1) % ordered.len()];
+    let target_id = mon_id(target);
+    let target_name = mon_name(target).to_string();
+    let dock = left
+        .clone()
+        .unwrap_or_else(|| mon_name(&ordered[0]).to_string());
+    let ws = match (target_name == dock, dock_ws.as_deref()) {
+        (true, Some(dw)) => dw.to_string(),
+        _ => target
+            .pointer("/activeWorkspace/id")
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "1".to_string()),
+    };
+    let mut tw = target
+        .get("width")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1920.0);
+    let mut th = target
+        .get("height")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1080.0);
+    if target
+        .get("transform")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        % 2
+        != 0
+    {
+        std::mem::swap(&mut tw, &mut th);
+    }
+    let size = obs
+        .get("size")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let w = size.first().and_then(|v| v.as_f64()).unwrap_or(tw * 0.5);
+    let h = size.get(1).and_then(|v| v.as_f64()).unwrap_or(th * 0.5);
+    let tx = (target.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) + ((tw - w) / 2.0).max(0.0))
+        as i64;
+    let ty = (target.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) + ((th - h) / 2.0).max(0.0))
+        as i64;
+
+    hypr_dispatch(&format!(
+        "hl.dsp.window.move({{ workspace = \"{ws}\", follow = false, window = \"address:{addr}\" }})"
+    ));
+    std::thread::sleep(Duration::from_millis(250));
+    hypr_dispatch(&format!(
+        "hl.dsp.window.move({{ x = {tx}, y = {ty}, window = \"address:{addr}\" }})"
+    ));
+    hypr_dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "move",
+        "from_monitor": cur_mon,
+        "monitor_id": target_id,
+        "monitor": target_name,
+        "workspace": ws,
+        "x": tx,
+        "y": ty,
+        "detail": format!("moved to {target_name} (ws {ws}) at {tx},{ty}"),
+    }))
+}
+
+pub fn monitor_logical_size(monitor: &serde_json::Value) -> (u32, u32) {
+    let mut w = monitor
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1920) as u32;
+    let mut h = monitor
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1080) as u32;
+    if monitor
+        .get("transform")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        % 2
+        != 0
+    {
+        std::mem::swap(&mut w, &mut h);
+    }
+    (w.max(1), h.max(1))
+}
+
+pub fn centered_pos(mon_x: i64, mon_y: i64, mon_w: u32, mon_h: u32, w: u32, h: u32) -> (i64, i64) {
+    let x = mon_x + (i64::from(mon_w) - i64::from(w)).max(0) / 2;
+    let y = mon_y + (i64::from(mon_h) - i64::from(h)).max(0) / 2;
+    (x, y)
+}
+
+pub fn size_preset_dims(
+    preset: &str,
+    mon_w: u32,
+    mon_h: u32,
+    cur_w: u32,
+    cur_h: u32,
+) -> Result<(String, u32, u32), String> {
+    let mw = f64::from(mon_w);
+    let mh = f64::from(mon_h);
+    let min_w = 320.0_f64.min(mw);
+    let min_h = 200.0_f64.min(mh);
+    let clamp = |w: f64, h: f64| -> (u32, u32) {
+        let w = w.round().clamp(min_w, mw) as u32;
+        let h = h.round().clamp(min_h, mh) as u32;
+        (w, h)
+    };
+    match preset.trim().to_lowercase().as_str() {
+        "small" => {
+            let (w, h) = clamp(0.45 * mw, 0.42 * mh);
+            Ok(("small".into(), w, h))
+        }
+        "medium" => {
+            let (w, h) = clamp(0.65 * mw, 0.60 * mh);
+            Ok(("medium".into(), w, h))
+        }
+        "large" => {
+            let (w, h) = clamp(0.88 * mw, 0.82 * mh);
+            Ok(("large".into(), w, h))
+        }
+        "full" => {
+            let (fw, fh) = clamp(0.96 * mw, 0.90 * mh);
+            let at_full =
+                i64::from(cur_w) >= i64::from(fw) - 4 && i64::from(cur_h) >= i64::from(fh) - 4;
+            if at_full {
+                let (w, h) = clamp(0.65 * mw, 0.60 * mh);
+                Ok(("medium".into(), w, h))
+            } else {
+                Ok(("full".into(), fw, fh))
+            }
+        }
+        "+" | "plus" | "grow" => {
+            let (w, h) = clamp(f64::from(cur_w) * 1.12, f64::from(cur_h) * 1.12);
+            Ok(("+".into(), w, h))
+        }
+        "-" | "minus" | "shrink" => {
+            let (w, h) = clamp(f64::from(cur_w) * 0.88, f64::from(cur_h) * 0.88);
+            Ok(("-".into(), w, h))
+        }
+        other => Err(format!(
+            "unknown size preset {other:?} (expected small|medium|large|full|+|-); see --help"
+        )),
+    }
+}
+
+pub fn resize_obs_window(preset: &str, dry: bool) -> Result<serde_json::Value, String> {
+    hypr_env();
+    let obs = obs_window().ok_or_else(|| "OBS not running".to_string())?;
+    let addr = obs
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let wanted_mon = obs.get("monitor").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let mons = hypr_json(&["-j", "monitors"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let monitor = mons
+        .iter()
+        .find(|m| mon_id(m) == wanted_mon)
+        .ok_or_else(|| format!("monitor {wanted_mon} not found in hyprctl monitors"))?;
+    let (mw, mh) = monitor_logical_size(monitor);
+    let mname = mon_name(monitor).to_string();
+    let mx = monitor.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+    let my = monitor.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+    let csize = obs
+        .get("size")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cw = csize
+        .first()
+        .and_then(|v| v.as_u64())
+        .unwrap_or(u64::from(mw / 2)) as u32;
+    let ch = csize
+        .get(1)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(u64::from(mh / 2)) as u32;
+    let (label, w, h) = size_preset_dims(preset, mw, mh, cw, ch)?;
+    let (x, y) = centered_pos(mx, my, mw, mh, w, h);
+    if !dry {
+        hypr_dispatch(&format!(
+            "hl.dsp.window.resize({{ x = {w}, y = {h}, relative = false, window = \"address:{addr}\" }})"
+        ));
+        std::thread::sleep(Duration::from_millis(120));
+        hypr_dispatch(&format!(
+            "hl.dsp.window.move({{ x = {x}, y = {y}, window = \"address:{addr}\" }})"
+        ));
+    }
+    Ok(serde_json::json!({
+        "preset": label,
+        "width": w,
+        "height": h,
+        "x": x,
+        "y": y,
+        "monitor": mname,
+    }))
+}
+
+/* ---------------- OBS UI font scale (restart required) ---------------- */
+
+fn font_section_bounds(lines: &[String]) -> Option<(usize, usize)> {
+    let mut start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !t.starts_with('[') {
+            continue;
+        }
+        if let Some(s) = start {
+            return Some((s, i));
+        }
+        if t == "[Appearance]" {
+            start = Some(i);
+        }
+    }
+    start.map(|s| (s, lines.len()))
+}
+
+fn font_scale_in(text: &str) -> Option<i64> {
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let (start, end) = font_section_bounds(&lines)?;
+    lines[start + 1..end].iter().find_map(|l| {
+        l.trim()
+            .strip_prefix("FontScale=")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    })
+}
+
+fn font_scale_text(text: &str, v: i64) -> String {
+    let trailing_nl = text.is_empty() || text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    match font_section_bounds(&lines) {
+        Some((start, end)) => {
+            let at = (start + 1..end).find(|&i| lines[i].trim_start().starts_with("FontScale="));
+            match at {
+                Some(i) => {
+                    let indent: String =
+                        lines[i].chars().take_while(|c| c.is_whitespace()).collect();
+                    lines[i] = format!("{indent}FontScale={v}");
+                }
+                None => lines.insert(start + 1, format!("FontScale={v}")),
+            }
+        }
+        None => {
+            let needs_gap = lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false);
+            if needs_gap {
+                lines.push(String::new());
+            }
+            lines.push("[Appearance]".to_string());
+            lines.push(format!("FontScale={v}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+fn write_font_scale(ini: &str, v: i64) {
+    let path = Path::new(ini);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let out = font_scale_text(&text, v);
+    let tmp = format!("{ini}.tmp-{}", std::process::id());
+    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, ini).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::write(ini, out);
+}
+
+/// `obs-zoom` action in-process: `+|-|0|N` (restarts OBS when the value changes).
+pub fn zoom_obs_font(arg: &str) -> Result<String, String> {
+    hypr_env();
+    let ini = obs_config_dir().join("user.ini");
+    let cur = std::fs::read_to_string(&ini)
+        .ok()
+        .and_then(|t| font_scale_in(&t))
+        .unwrap_or(10);
+    let arg = arg.trim();
+    let new = match arg {
+        "+" | "up" | "bigger" | "" => (cur + 1).min(16),
+        "-" | "down" | "smaller" => (cur - 1).max(8),
+        "0" | "reset" => 10,
+        n => match n.parse::<i64>() {
+            Ok(v) => v.clamp(6, 20),
+            Err(_) => return Err(format!("invalid zoom arg {arg:?} (expected +|-|0|N)")),
+        },
+    };
+    if new == cur {
+        return Ok(format!("FontScale already {cur}"));
+    }
+    if obs_running() {
+        let _ = request_obs_close();
+        if !wait_obs_gone(Duration::from_secs(20)) {
+            return Err("OBS did not exit within 20s; user.ini left untouched".into());
+        }
+    }
+    write_font_scale(&ini.display().to_string(), new);
+    launch_obs().map_err(|e| format!("relaunch failed: {e}"))?;
+    let pct = new * 10;
+    let msg = format!("OBS font scale {cur} -> {new} ({pct}%)");
+    let _ = Command::new("notify-send")
+        .args(["-a", "OBS Studio Rust", &msg])
+        .status();
+    Ok(msg)
+}
+
+/// Truncate to at most `max` Unicode scalar values (never splits a UTF-8 char).
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
+}
+
+/* ---------------- shared studio helpers ---------------- */
+
+/// Persistent obs-websocket session: lazily connects, keeps the socket across
+/// calls, reconnects once when the transport breaks (EOF / read error / closed
+/// pipe) and retries the operation.
+#[derive(Default)]
+pub struct WsPool {
+    ws: Mutex<Option<Ws>>,
+}
+
+impl WsPool {
+    pub fn new() -> Self {
+        WsPool {
+            ws: Mutex::new(None),
+        }
+    }
+
+    /// Whether a socket is currently held (cheap state check, no I/O).
+    pub fn is_connected(&self) -> bool {
+        self.ws.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Run `op` on the pooled connection, reconnecting once on a transport error.
+    pub fn with_ws<T>(
+        &self,
+        mut op: impl FnMut(&mut Ws) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retried = false;
+        loop {
+            if guard.is_none() {
+                *guard = Some(Ws::connect()?);
+            }
+            let res = match guard.as_mut() {
+                Some(ws) => op(ws),
+                None => return Err("obs-websocket not connected".into()),
+            };
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    if is_transport_error(&e) && !retried {
+                        *guard = None;
+                        retried = true;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Truthy flag: `true`, `1`, `yes` or `on` (case-insensitive, trimmed).
+pub fn truthy_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
+/// Boolean-ish JSON value (bool, 0/1 number or truthy string).
+pub fn parse_demo_bool(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => truthy_value(s),
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+fn json_bool(v: &serde_json::Value, key: &str) -> bool {
+    parse_demo_bool(v.get(key))
+}
+
+fn json_string(v: &serde_json::Value, key: &str) -> Option<String> {
+    match v.get(key) {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Demo Safe Mode is on with `demo:true` in the payload or `dnd_on_record = true`.
+pub fn demo_dnd_enabled(v: &serde_json::Value) -> bool {
+    parse_demo_bool(v.get("demo")) || config_get("dnd_on_record").is_some_and(|x| truthy_value(&x))
+}
+
+/// Which mako do-not-disturb transition a record action implies.
+pub fn dnd_action(record_action: &str) -> Option<bool> {
+    match record_action {
+        "StartRecord" => Some(true),
+        "StopRecord" => Some(false),
+        _ => None,
+    }
+}
+
+/// Toggle mako's do-not-disturb mode best-effort; a missing makoctl is ignored.
+pub fn mako_dnd(add: bool) {
+    let flag = if add { "-a" } else { "-r" };
+    let _ = Command::new("makoctl")
+        .args(["mode", flag, "do-not-disturb"])
+        .status();
+}
+
+/// Record action + optional Demo Safe Mode DND: on success, toggles mako DND to
+/// match the transition (`StartRecord` -> on, `StopRecord` -> off) and records
+/// `demo_dnd` in the response.
+pub fn record_action_with_demo(
+    ws: &mut Ws,
+    mode: &str,
+    demo: bool,
+) -> Result<serde_json::Value, String> {
+    let mut val = record_action_with(ws, mode)?;
+    if demo {
+        let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+        let act = val
+            .get("action")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if ok {
+            if let Some(add) = dnd_action(&act) {
+                mako_dnd(add);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("demo_dnd".into(), serde_json::json!(add));
+                }
+            }
+        }
+    }
+    Ok(val)
+}
+
+const CLIP_OPS: [&str; 11] = [
+    "list", "probe", "remux", "web", "vertical", "blur", "sheet", "autocut", "trim", "bundle",
+    "captions",
+];
+
+/// Build `obs-clip` CLI args for `{op, path, ...}` payloads.
+pub fn clip_action_args(v: &serde_json::Value) -> Result<Vec<String>, String> {
+    let op = v
+        .get("op")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !CLIP_OPS.contains(&op.as_str()) {
+        return Err(format!("unknown clip op {op:?}"));
+    }
+    let path = json_string(v, "path").unwrap_or_default();
+    let path = path.trim().to_string();
+    if op != "list" && path.is_empty() {
+        return Err(format!("clip {op} requires `path`"));
+    }
+    let mut args: Vec<String> = vec![op.clone()];
+    if !path.is_empty() {
+        args.push(path);
+    }
+    match op.as_str() {
+        "blur" => {
+            let region = json_string(v, "region").unwrap_or_default();
+            let region = region.trim().to_string();
+            if region.is_empty() {
+                return Err("clip blur requires `region` (x:y:w:h)".into());
+            }
+            args.push(region);
+        }
+        "web" => {
+            if let Some(res) = json_string(v, "res")
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+            {
+                args.push("--res".into());
+                args.push(res);
+            }
+        }
+        "trim" => {
+            let start = json_string(v, "start").unwrap_or_default();
+            let end = json_string(v, "end").unwrap_or_default();
+            let start = start.trim();
+            let end = end.trim();
+            if start.is_empty() || end.is_empty() {
+                return Err("clip trim requires `start` and `end`".into());
+            }
+            args.push(start.to_string());
+            args.push(end.to_string());
+            if json_bool(v, "web") {
+                args.push("--web".into());
+            }
+        }
+        "autocut" => {
+            if json_bool(v, "web") {
+                args.push("--web".into());
+            }
+        }
+        "bundle" => {
+            if json_bool(v, "vertical") {
+                args.push("--vertical".into());
+            }
+        }
+        "captions" => {
+            if json_bool(v, "burn") {
+                args.push("--burn".into());
+            }
+            if let Some(model) = json_string(v, "model")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+            {
+                args.push("--model".into());
+                args.push(model);
+            }
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
+/// Spawn a command fully detached (stdio to /dev/null) and reap it in the
+/// background so callers return immediately without leaving zombies.
+fn spawn_detached(cmd: &mut Command) -> Result<u32, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Open the recording clips folder (`videos_dir`) in the desktop file manager
+/// with a detached `xdg-open`.
+pub fn open_videos_folder() -> Result<serde_json::Value, String> {
+    let dir = videos_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(&dir);
+    spawn_detached(&mut cmd).map_err(|e| format!("xdg-open {}: {e}", dir.display()))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "open_folder",
+        "path": dir.display().to_string(),
+        "detail": format!("opened {}", dir.display()),
+    }))
+}
+
+/// Spawn the `obs-studio-hud` desktop app detached (stdio to /dev/null).
+pub fn spawn_hud() -> Result<serde_json::Value, String> {
+    let bin = sibling_bin("obs-studio-hud");
+    if !bin.is_file() {
+        return Err(format!("obs-studio-hud not found at {}", bin.display()));
+    }
+    let mut cmd = Command::new(&bin);
+    let pid = spawn_detached(&mut cmd).map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "hud",
+        "pid": pid,
+        "bin": bin.display().to_string(),
+    }))
+}
+
+/* ---------------- whisper.cpp discovery (captions + HUD readiness) ---------------- */
+
+const WHISPER_NAMES: [&str; 3] = ["whisper-cli", "whisper-cpp", "main"];
+
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn which_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|d| d.join(name))
+        .find(|cand| is_executable_file(cand))
+}
+
+pub fn path_dirs_from(env_path: Option<&str>) -> Vec<PathBuf> {
+    env_path
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve an explicit binary setting: a path (with `/` or `~`) must be an
+/// executable file; a bare name is looked up on PATH.
+pub fn resolve_bin_value(raw: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains('/') {
+        let p = expand_tilde(raw);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+        return None;
+    }
+    which_in(path_dirs, raw)
+}
+
+/// Binary discovery order: `OBS_WHISPER_BIN` env, config `whisper_bin`, then
+/// `whisper-cli` / `whisper-cpp` / `main` on PATH.
+pub fn discover_whisper_bin(
+    env_bin: Option<&str>,
+    cfg_bin: Option<&str>,
+    path_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(p) = env_bin.and_then(|v| resolve_bin_value(v, path_dirs)) {
+        return Some(p);
+    }
+    if let Some(p) = cfg_bin.and_then(|v| resolve_bin_value(v, path_dirs)) {
+        return Some(p);
+    }
+    WHISPER_NAMES.iter().find_map(|n| which_in(path_dirs, n))
+}
+
+/// First non-empty model setting: `--model` flag, `OBS_WHISPER_MODEL` env,
+/// config `whisper_model`.
+pub fn declared_model(cli: Option<&str>, env: Option<&str>, cfg: Option<&str>) -> Option<String> {
+    [cli, env, cfg]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Pure captions readiness: whisper binary discoverable AND the configured
+/// model file exists on disk.
+pub fn whisper_ready_from(
+    env_bin: Option<&str>,
+    cfg_bin: Option<&str>,
+    env_model: Option<&str>,
+    cfg_model: Option<&str>,
+    path_dirs: &[PathBuf],
+) -> bool {
+    if discover_whisper_bin(env_bin, cfg_bin, path_dirs).is_none() {
+        return false;
+    }
+    declared_model(None, env_model, cfg_model)
+        .map(|m| expand_tilde(&m).is_file())
+        .unwrap_or(false)
+}
+
+/// True when captions can run right now: whisper.cpp binary found and the
+/// `whisper_model` file present.
+pub fn whisper_ready() -> bool {
+    let path_dirs = path_dirs_from(env_nonempty("PATH").as_deref());
+    whisper_ready_from(
+        env_nonempty("OBS_WHISPER_BIN").as_deref(),
+        config_get("whisper_bin").as_deref(),
+        env_nonempty("OBS_WHISPER_MODEL").as_deref(),
+        config_get("whisper_model").as_deref(),
+        &path_dirs,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_vectors() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(
+            hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn base64_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn state_dir_honours_xdg_state_home() {
+        assert_eq!(
+            state_dir_from(None, "/home/u"),
+            PathBuf::from("/home/u/.local/state/obs-rust-omarchy")
+        );
+        assert_eq!(
+            state_dir_from(Some(""), "/home/u"),
+            PathBuf::from("/home/u/.local/state/obs-rust-omarchy")
+        );
+        assert_eq!(
+            state_dir_from(Some("/tmp/state"), "/home/u"),
+            PathBuf::from("/tmp/state/obs-rust-omarchy")
+        );
+    }
+
+    #[test]
+    fn state_dir_matches_env_plumbing() {
+        assert_eq!(
+            state_dir(),
+            state_dir_from(env_nonempty("XDG_STATE_HOME").as_deref(), &home())
+        );
+        assert!(state_dir().ends_with("obs-rust-omarchy"));
+        assert!(state_dir().is_absolute());
+    }
+
+    #[test]
+    fn runtime_dir_never_hardcodes_a_uid() {
+        assert_eq!(
+            runtime_dir_from(Some("/tmp/rt"), Some(1000)),
+            Some("/tmp/rt".to_string())
+        );
+        assert_eq!(
+            runtime_dir_from(None, Some(1234)),
+            Some("/run/user/1234".to_string())
+        );
+        assert_eq!(runtime_dir_from(None, None), None);
+        assert_eq!(
+            runtime_dir_from(Some(""), Some(7)),
+            Some("/run/user/7".to_string())
+        );
+    }
+
+    #[test]
+    fn toml_kv_parser() {
+        let cfg = "\
+# comment line
+capture_source = \"Screen Capture DP-1\"   # trailing comment
+left_monitor = 'HDMI-A-1'
+dock_workspace = 32
+empty =
+weird = \"a # not a comment\"
+[section]
+appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
+";
+        let m = parse_toml_kv(cfg);
+        assert_eq!(
+            m.get("capture_source").map(String::as_str),
+            Some("Screen Capture DP-1")
+        );
+        assert_eq!(m.get("left_monitor").map(String::as_str), Some("HDMI-A-1"));
+        assert_eq!(m.get("dock_workspace").map(String::as_str), Some("32"));
+        assert_eq!(m.get("empty").map(String::as_str), Some(""));
+        assert_eq!(
+            m.get("weird").map(String::as_str),
+            Some("a # not a comment")
+        );
+        assert_eq!(
+            m.get("appimage").map(String::as_str),
+            Some("/opt/OBS-Studio-Rust-2.AppImage")
+        );
+        assert!(!m.contains_key("section"));
+        assert!(parse_toml_kv("").is_empty());
+        assert!(parse_toml_kv("garbage without equals").is_empty());
+    }
+
+    #[test]
+    fn toml_kv_escapes() {
+        let m = parse_toml_kv("k = \"a\\tb\\nc\"\n");
+        assert_eq!(m.get("k").map(String::as_str), Some("a\tb\nc"));
+    }
+
+    #[test]
+    fn ws_addr_resolution() {
+        assert_eq!(obs_ws_addr_from(None, None, None), "127.0.0.1:4455");
+        assert_eq!(obs_ws_addr_from(None, None, Some(4460)), "127.0.0.1:4460");
+        assert_eq!(
+            obs_ws_addr_from(Some("10.0.0.2"), None, Some(4460)),
+            "10.0.0.2:4460"
+        );
+        assert_eq!(
+            obs_ws_addr_from(Some("10.0.0.2"), Some("5000"), Some(4460)),
+            "10.0.0.2:5000"
+        );
+        assert_eq!(
+            obs_ws_addr_from(None, Some("notaport"), Some(4460)),
+            "127.0.0.1:4460"
+        );
+        assert_eq!(
+            obs_ws_addr_from(Some(""), Some(""), Some(4460)),
+            "127.0.0.1:4460"
+        );
+        assert_eq!(
+            obs_ws_addr_from(Some(""), Some("70000"), Some(4460)),
+            "127.0.0.1:4460"
+        );
+    }
+
+    #[test]
+    fn truncate_is_char_safe() {
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello", 3), "hel");
+        assert_eq!(truncate_chars("hello", 0), "");
+        // 4-byte emoji and 2-byte accents must never be split mid-codepoint.
+        let s = "é".repeat(300);
+        let t = truncate_chars(&s, 220);
+        assert_eq!(t.chars().count(), 220);
+        assert_eq!(t.len(), 440);
+        let e = "🎬".repeat(100);
+        let te = truncate_chars(&e, 3);
+        assert_eq!(te, "🎬🎬🎬");
+    }
+
+    #[test]
+    fn wayland_and_x11_display_picking() {
+        let names = vec![
+            "wayland-1".to_string(),
+            "wayland-1.lock".to_string(),
+            "wayland-0".to_string(),
+            "bus".to_string(),
+        ];
+        assert_eq!(pick_wayland_display(names), Some("wayland-0".to_string()));
+        assert_eq!(
+            pick_wayland_display(vec!["wayland-2".to_string(), "wayland-10".to_string()]),
+            Some("wayland-2".to_string())
+        );
+        assert_eq!(pick_wayland_display(vec!["bus".to_string()]), None);
+
+        assert_eq!(
+            pick_x11_display(vec!["X0".to_string(), "X0_".to_string()]),
+            Some(":0".to_string())
+        );
+        assert_eq!(
+            pick_x11_display(vec!["X1".to_string(), "X0".to_string()]),
+            Some(":1".to_string())
+        );
+        assert_eq!(pick_x11_display(Vec::<String>::new()), None);
+    }
+
+    #[test]
+    fn obs_process_matching() {
+        assert!(is_obs_exe(
+            "/tmp/.mount_OBS-StGbIdCo/usr/bin/obs-studio-rust-gui"
+        ));
+        assert!(is_obs_exe("obs-studio-rust-gui"));
+        assert!(is_obs_exe(
+            "/home/u/Applications/OBS-Studio-Rust-1.1.3-beta.20261230.AppImage"
+        ));
+        assert!(!is_obs_exe("/home/u/.local/bin/obs-rust"));
+        assert!(!is_obs_exe("/home/u/.local/bin/obs-ws"));
+        assert!(!is_obs_exe("/home/u/.local/bin/obs-zoom"));
+        assert!(!is_obs_exe(""));
+    }
+
+    #[test]
+    fn unique_units_differ() {
+        let a = unique_unit("obs-rust-app");
+        let b = unique_unit("obs-rust-app");
+        assert_ne!(a, b);
+        assert!(a.starts_with("obs-rust-app-"));
+    }
+
+    #[test]
+    fn home_is_absolute() {
+        assert!(home().starts_with('/'));
+    }
+
+    #[test]
+    fn base64_decode_vectors() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        // Whitespace (line-wrapped base64) and missing padding are accepted.
+        assert_eq!(base64_decode("Zm9v\nYmFy\r\n").unwrap(), b"foobar");
+        assert_eq!(base64_decode("Zm8").unwrap(), b"fo");
+        // Round-trip every byte value via the encoder.
+        let all: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(base64_decode(&base64(&all)).unwrap(), all);
+        // Errors: bad char, data after padding, truncated single char.
+        assert!(base64_decode("Zm9v!").is_err());
+        assert!(base64_decode("Zg==Zg==").is_err());
+        assert!(base64_decode("Z").is_err());
+    }
+
+    #[test]
+    fn data_url_prefix_is_stripped() {
+        assert_eq!(strip_data_url_prefix("data:image/png;base64,Zm9v"), "Zm9v");
+        assert_eq!(strip_data_url_prefix("  Zm9v  "), "Zm9v");
+        assert_eq!(
+            base64_decode(strip_data_url_prefix("data:image/png;base64,Zm9vYmFy")).unwrap(),
+            b"foobar"
+        );
+    }
+
+    #[test]
+    fn proc_stat_starttime_parsing() {
+        // comm may contain spaces and parentheses; field 22 is index 19 after ')'.
+        let line = "1234 (xdg-desktop por) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 12345 0 0 0";
+        assert_eq!(parse_proc_stat_starttime(line), Some(12345));
+        let weird = "9 (a (b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 0 999 0";
+        assert_eq!(parse_proc_stat_starttime(weird), Some(999));
+        assert_eq!(parse_proc_stat_starttime("no parens here"), None);
+        assert_eq!(parse_proc_stat_starttime("1 (short) S 1"), None);
+    }
+
+    #[test]
+    fn pipewire_picks_exact_comm_then_falls_back_to_pulse() {
+        // Exact pipewire wins even when pipewire-pulse started later.
+        let exact = [(100u32, 500u64)];
+        let pulse = [(200u32, 900u64)];
+        assert_eq!(pick_pipewire(&exact, &pulse), Some((100, 500)));
+        // Multiple exact pipewire processes: newest start time wins.
+        let exact_multi = [(101, 400), (102, 800), (103, 600)];
+        assert_eq!(pick_pipewire(&exact_multi, &pulse), Some((102, 800)));
+        // No exact pipewire -> fall back to pipewire-pulse.
+        assert_eq!(pick_pipewire(&[], &pulse), Some((200, 900)));
+        // Neither -> None.
+        assert_eq!(pick_pipewire(&[], &[]), None);
+        // Ties keep deterministic last-in candidate (same as previous helper).
+        assert_eq!(pick_pipewire(&[(1, 5), (2, 5)], &[]), Some((2, 5)));
+    }
+
+    #[test]
+    fn chapter_sidecar_paths_are_derived_from_recording() {
+        let p = chapters_file_for(Path::new("/tmp/clips/2026-12-31 06-11-26.mkv"));
+        assert_eq!(
+            p,
+            PathBuf::from("/tmp/clips/2026-12-31 06-11-26.chapters.json")
+        );
+        assert_eq!(
+            chapters_file_for(Path::new("clip.mp4")),
+            PathBuf::from("clip.chapters.json")
+        );
+        assert!(chapters_sidecar_path().ends_with("active-chapters.json"));
+    }
+
+    #[test]
+    fn portal_staleness_rules() {
+        // portal newer than pipewire -> healthy.
+        assert!(!portal_stale_after_pipewire(
+            Some(9_301_528),
+            Some(8_721_235)
+        ));
+        // portal older than pipewire -> stale.
+        assert!(portal_stale_after_pipewire(Some(100), Some(200)));
+        assert!(!portal_stale_after_pipewire(Some(200), Some(200)));
+        assert!(!portal_stale_after_pipewire(None, Some(200)));
+        assert!(!portal_stale_after_pipewire(Some(100), None));
+        assert!(!portal_stale_after_pipewire(None, None));
+        let p = PortalStatus {
+            portal_pid: Some(10),
+            portal_start: Some(5),
+            pipewire_pid: Some(11),
+            pipewire_start: Some(6),
+        };
+        assert!(p.stale());
+        let j = p.to_json();
+        assert_eq!(j["portal_stale_after_pipewire_restart"], true);
+        assert_eq!(j["portal_pid"], 10);
+        assert_eq!(j["pipewire_pid"], 11);
+    }
+
+    #[test]
+    fn sensors_tctl_parsing() {
+        let text = "k10temp-pci-00c3\nAdapter: PCI adapter\nTctl:         +44.9°C\nTccd1:        +40.0°C\n";
+        assert_eq!(parse_sensors_tctl(text), Some(44.9));
+        assert_eq!(parse_sensors_tctl("Tctl: +87.0°C"), Some(87.0));
+        assert_eq!(parse_sensors_tctl("no sensors here"), None);
+        assert_eq!(parse_sensors_tctl("Tctl: +nan°C"), None);
+    }
+
+    #[test]
+    fn ini_get_is_section_scoped() {
+        let ini = "[General]\nName=x\n[Appearance]\nFontScale=12\nDensity=1\n";
+        assert_eq!(
+            ini_get(ini, "Appearance", "FontScale").as_deref(),
+            Some("12")
+        );
+        assert_eq!(ini_get(ini, "General", "FontScale"), None);
+        assert_eq!(ini_get(ini, "Missing", "FontScale"), None);
+    }
+
+    #[test]
+    fn epoch_formatting_utc() {
+        assert_eq!(format_epoch_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_epoch_utc(1_700_000_000), "2023-11-14 22:13");
+        assert_eq!(format_epoch_utc(86_399), "1970-01-01 23:59");
+        assert_eq!(format_epoch_utc(86_400), "1970-01-02 00:00");
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        assert_eq!(expand_tilde("~"), PathBuf::from(home()));
+        let p = expand_tilde("~/Videos/OBS-Rust");
+        assert_eq!(p, PathBuf::from(home()).join("Videos/OBS-Rust"));
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+        assert_eq!(expand_tilde("rel/path"), PathBuf::from("rel/path"));
+    }
+
+    #[test]
+    fn list_clips_filters_and_sorts() {
+        let dir = std::env::temp_dir().join(format!("obs-clip-list-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("b.txt"), b"x").unwrap();
+        std::fs::write(dir.join("c.MP4"), b"xx").unwrap();
+        std::fs::write(dir.join("d.webm"), b"xxx").unwrap();
+        let v = list_clips_in(&dir);
+        assert_eq!(v["dir"], dir.display().to_string());
+        let clips = v["clips"].as_array().unwrap();
+        let mut names: Vec<&str> = clips.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["a.mkv", "c.MP4", "d.webm"]);
+        for c in clips {
+            assert!(c["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(c["name"].as_str().unwrap()));
+            assert!(c["size"].as_u64().is_some());
+            assert!(c["modified"].as_str().unwrap().len() == 16);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_preset_math() {
+        // 2560x1440 logical monitor.
+        assert_eq!(
+            size_preset_dims("small", 2560, 1440, 1000, 800).unwrap(),
+            ("small".to_string(), 1152, 605)
+        );
+        assert_eq!(
+            size_preset_dims("medium", 2560, 1440, 1000, 800).unwrap(),
+            ("medium".to_string(), 1664, 864)
+        );
+        assert_eq!(
+            size_preset_dims("large", 2560, 1440, 1000, 800).unwrap(),
+            ("large".to_string(), 2253, 1181)
+        );
+        assert_eq!(
+            size_preset_dims("full", 2560, 1440, 1000, 800).unwrap(),
+            ("full".to_string(), 2458, 1296)
+        );
+        // full toggles back to medium when already at full size.
+        assert_eq!(
+            size_preset_dims("full", 2560, 1440, 2458, 1296).unwrap(),
+            ("medium".to_string(), 1664, 864)
+        );
+        // +/- scale current size by 12 % and clamp to the monitor.
+        assert_eq!(
+            size_preset_dims("+", 2560, 1440, 1000, 800).unwrap(),
+            ("+".to_string(), 1120, 896)
+        );
+        assert_eq!(
+            size_preset_dims("-", 2560, 1440, 1000, 800).unwrap(),
+            ("-".to_string(), 880, 704)
+        );
+        assert_eq!(
+            size_preset_dims("+", 1000, 800, 950, 760).unwrap(),
+            ("+".to_string(), 1000, 800)
+        );
+        assert_eq!(
+            size_preset_dims("-", 2560, 1440, 100, 100).unwrap(),
+            ("-".to_string(), 320, 200)
+        );
+        assert!(size_preset_dims("bogus", 2560, 1440, 1, 1).is_err());
+        // Transform-aware logical monitor size.
+        let probe = serde_json::json!({"width": 2560, "height": 1440, "transform": 1});
+        assert_eq!(monitor_logical_size(&probe), (1440, 2560));
+        let normal = serde_json::json!({"width": 2560, "height": 1440, "transform": 0});
+        assert_eq!(monitor_logical_size(&normal), (2560, 1440));
+        let flipped = serde_json::json!({"width": 2560, "height": 1440, "transform": 3});
+        assert_eq!(monitor_logical_size(&flipped), (1440, 2560));
+        // Centered on a monitor with a non-zero origin.
+        assert_eq!(centered_pos(1440, 0, 2560, 1440, 1664, 864), (1888, 288));
+        assert_eq!(centered_pos(0, 0, 1000, 800, 1200, 900), (0, 0));
+    }
+
+    #[test]
+    fn ws_pool_starts_disconnected() {
+        let pool = WsPool::new();
+        assert!(!pool.is_connected());
+        let pool = WsPool::default();
+        assert!(!pool.is_connected());
+    }
+
+    #[test]
+    fn truthy_and_demo_flags() {
+        assert!(truthy_value("true"));
+        assert!(truthy_value(" 1 "));
+        assert!(truthy_value("YES"));
+        assert!(truthy_value("On"));
+        assert!(!truthy_value("false"));
+        assert!(!truthy_value("0"));
+        assert!(!truthy_value(""));
+
+        assert!(parse_demo_bool(Some(&serde_json::json!(true))));
+        assert!(!parse_demo_bool(Some(&serde_json::json!(false))));
+        assert!(parse_demo_bool(Some(&serde_json::json!("true"))));
+        assert!(parse_demo_bool(Some(&serde_json::json!("1"))));
+        assert!(!parse_demo_bool(Some(&serde_json::json!("no"))));
+        assert!(parse_demo_bool(Some(&serde_json::json!(1))));
+        assert!(!parse_demo_bool(Some(&serde_json::json!(0))));
+        assert!(!parse_demo_bool(None));
+
+        assert_eq!(dnd_action("StartRecord"), Some(true));
+        assert_eq!(dnd_action("StopRecord"), Some(false));
+        assert_eq!(dnd_action("ToggleRecordPause"), None);
+        assert_eq!(dnd_action(""), None);
+
+        // demo:true short-circuits to enabled regardless of config.
+        assert!(demo_dnd_enabled(&serde_json::json!({"demo": true})));
+        assert!(demo_dnd_enabled(&serde_json::json!({"demo": "yes"})));
+        assert!(demo_dnd_enabled(&serde_json::json!({"demo": 1})));
+    }
+
+    #[test]
+    fn clip_action_args_cover_all_ops() {
+        let v = |body: serde_json::Value| clip_action_args(&body);
+        assert_eq!(v(serde_json::json!({"op": "list"})).unwrap(), vec!["list"]);
+        assert_eq!(
+            v(serde_json::json!({"op": "bundle", "path": "clip.mkv"})).unwrap(),
+            vec!["bundle", "clip.mkv"]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "bundle", "path": "clip.mkv", "vertical": true})).unwrap(),
+            vec!["bundle", "clip.mkv", "--vertical"]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "captions", "path": "clip.mkv", "burn": true})).unwrap(),
+            vec!["captions", "clip.mkv", "--burn"]
+        );
+        assert_eq!(
+            v(serde_json::json!({
+                "op": "captions",
+                "path": "clip.mkv",
+                "burn": "true",
+                "model": "/models/ggml.bin"
+            }))
+            .unwrap(),
+            vec![
+                "captions",
+                "clip.mkv",
+                "--burn",
+                "--model",
+                "/models/ggml.bin"
+            ]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "autocut", "path": "clip.mkv", "web": true})).unwrap(),
+            vec!["autocut", "clip.mkv", "--web"]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "web", "path": "clip.mkv", "res": "1920x1080"})).unwrap(),
+            vec!["web", "clip.mkv", "--res", "1920x1080"]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "web", "path": "clip.mkv", "res": 1080})).unwrap(),
+            vec!["web", "clip.mkv", "--res", "1080"]
+        );
+        assert_eq!(
+            v(serde_json::json!({
+                "op": "trim",
+                "path": "clip.mkv",
+                "start": "00:00",
+                "end": "00:30",
+                "web": true
+            }))
+            .unwrap(),
+            vec!["trim", "clip.mkv", "00:00", "00:30", "--web"]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "blur", "path": "clip.mkv", "region": "1:2:3:4"})).unwrap(),
+            vec!["blur", "clip.mkv", "1:2:3:4"]
+        );
+        assert!(v(serde_json::json!({"op": "bundle"})).is_err());
+        assert!(v(serde_json::json!({"op": "captions"})).is_err());
+        assert!(v(serde_json::json!({"op": "nope"})).is_err());
+        assert!(v(serde_json::json!({"op": "blur", "path": "a.mkv"})).is_err());
+        assert!(v(serde_json::json!({"op": "trim", "path": "a.mkv"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_ready_needs_binary_and_model() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "obs-rust-lib-whisper-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let model = root.join("ggml-base.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let model_s = model.display().to_string();
+        let dirs = vec![bin_dir.clone()];
+
+        // Model present but no whisper binary -> not ready.
+        assert!(!whisper_ready_from(None, None, Some(&model_s), None, &dirs));
+
+        // Binary present but no model -> not ready.
+        let bin = bin_dir.join("whisper-cli");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!whisper_ready_from(None, None, None, None, &dirs));
+
+        // Model path that does not exist -> not ready.
+        assert!(!whisper_ready_from(
+            None,
+            None,
+            Some("/nonexistent/ggml.bin"),
+            None,
+            &dirs
+        ));
+
+        // Binary via config + model via env -> ready.
+        assert!(whisper_ready_from(
+            None,
+            Some(&bin.display().to_string()),
+            Some(&model_s),
+            None,
+            &dirs
+        ));
+
+        // Model via config fallback -> ready.
+        assert!(whisper_ready_from(
+            Some("whisper-cli"),
+            None,
+            None,
+            Some(&model_s),
+            &dirs
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

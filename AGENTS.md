@@ -1,0 +1,69 @@
+# AGENTS.md — obs-rust-omarchy
+
+> **Hardware note**: the reference machine / Radeon 8060S / VAAPI HEVC setup described here is the
+> reference. On other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via
+> `obs-nvenc`, VAAPI H.264/AV1 for AMD/Intel, or x264 as a fallback) — the theme, plugins,
+> keybinds and docs are hardware-neutral.
+
+Fork-customisation layer for **OBS-Studio-Rust** (`obs-rust/obs-studio` 1.1.3-beta.20261230,
+based on OBS 33.0.0-beta.6) on the reference machine (Omarchy 4.6 / Hyprland, Ryzen AI MAX+ 395, Radeon
+8060S gfx1151). Goal: make the Rust OBS feel like a first-class **Omarchy app** (Cyan HUD
+theme, capped slice, VAAPI on the iGPU, keybinds, obs-websocket automation) and eventually
+lead the fork upstream.
+
+## Ground rules for agents working here
+
+- **Hardware safety first.** No heavy build on this machine without `safe-build`
+  (CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
+  the guard. OBS runs on the iGPU (OpenGL EGL + VAAPI HEVC); never select CPU x264.
+- **Never restart OBS while the owner is clicking in it.** Use `obs-close` (graceful) then
+  `obs-open`. `ConfirmOnExit=false` makes that clean.
+- **Config is edited only while OBS is closed** (it rewrites `user.ini` on exit).
+  Config dir is `~/.config/obs-studio-rust` (NOT `obs-studio`).
+- **Everything is reversible** and each change lives in this repo: copy files, don't fork
+  configs ad hoc. A change is done when it is verified live (screenshot / websocket probe
+  / ffprobe) and recorded in `notes/pitfalls.md` + the `obs-recording` skill.
+- Secrets: `obs-websocket` password lives in
+  `~/.config/obs-studio-rust/plugin_config/obs-websocket/config.json` — never print it.
+- **Public-repo hygiene:** never commit usernames (`/home/<user>`), hardcoded UIDs (`/run/user/$UID`), private project/profile names, or secrets. Machine-specific overrides live in local `~/.config/obs-rust-omarchy/config.toml` (copy from `config.example.toml`) and state in `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`.
+- **Zero-server invariant:** zero hosted backend, zero HTTP server, zero listening TCP ports (`ss -tlnp` shows no `obs-studio` sockets). Users clone the public code and build locally.
+- **100% Rust CLI (`cli/`, 10 binaries):** crate `obs-rust-cli` (`serde_json`-only) provides `obs-ws` (`info|list|settings|props|doctor|repair|preview|scene|chapter|pause|mcp|req`), `obs-size`, `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions`), `obs-rec` (`--demo` DND + chapter sidecar), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`, `obs-rust` (launcher + `setup [--dry-run]`), `obs-leaderboard`. Every PR touching `cli/` must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+- **Native Tauri v2 HUD (`studio-app/` → `obs-studio-hud`):** optional standalone crate (zero Node/npm, zero HTTP server, direct async `spawn_blocking` Rust IPC, Wayland `WEBKIT_DISABLE_DMABUF_RENDERER=1` guard). Keep Tauri/GTK dependencies strictly out of `cli/Cargo.toml`.
+- **Lean Rust MCP (`obs-ws mcp`):** 2 compact tools by default (`obs_ctl` + `obs_help`, persistent localhost WS, compact JSON; `--full` optional).
+- **Builder ↔ Reviewer agent flow:** split work by directory (`cli/**`, `studio-app/**` for the Rust builder; `docs/`, `studio/index.html`, `themes/`, `omarchy-plugin/`, `hermes-plugin/`, `.github/` for reviewer/docs), stage with exact `git add <paths>`, and hand off one structured receipt (`SHA`, checks run, live probe output).
+- **AI onboarding entry point:** run `obs-rust setup --dry-run` + `obs-ws doctor` first (JSON diagnostics, zero secrets), then follow `docs/AI-CUSTOMIZATION.md`, `docs/AGENT-WORKFLOWS.md`, or `docs/STUDIO-WORKFLOW.md`.
+
+## Layout
+
+- `cli/` → `~/.local/bin/`: 10 Rust binaries (`obs-rust`, `obs-ws`, `obs-rec`, `obs-open`,
+  `obs-close`, `obs-move`, `obs-size`, `obs-zoom`, `obs-clip`, `obs-leaderboard`).
+- `studio-app/` + `studio/index.html` → `~/.local/bin/obs-studio-hud` (native zero-port Tauri v2 HUD).
+- `themes/CyanHUD.ovt` → `~/.config/obs-studio-rust/themes/` (OBS theme variant; extend
+  `com.obsproject.Yami` via `@OBSThemeMeta` / `@OBSThemeVars` + appended QSS).
+- `profiles/HUD Game/` → `~/.config/obs-studio-rust/basic/profiles/HUD Game/`
+  (`basic.ini` + `recordEncoder.json`; VAAPI HEVC 40 Mbps CBR MKV 1440p60).
+- `systemd/` → `~/.config/systemd/user/`: `obs.slice` (`CPUQuota=150%`, `MemoryHigh=4G`,
+  `MemoryMax=6G`) and `xdg-desktop-portal-hyprland.partof-pipewire.conf` (`PartOf=pipewire.service`
+  prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
+- `desktop/obs-studio-hud.desktop` → `~/.local/share/applications/obs-studio-hud.desktop`.
+- `hypr/obs.lua` → `~/.config/hypr/` (float rule; required from `hyprland.lua`).
+- `omarchy-plugin/mcpvot.obs-rust/` & `hermes-plugin/` (v0.3.0) & `skills/obs-rust-omarchy/`.
+- `notes/pitfalls.md` — every trap learned (read it before touching anything).
+
+## Commands
+
+| Task | Command |
+|---|---|
+| idempotent local setup | `obs-rust setup` (`--dry-run` to preview) |
+| launch native Studio HUD | `obs-studio-hud` (0 listening ports) |
+| launch / focus OBS | `obs-open` (SUPER+ALT+K) |
+| close OBS | `obs-close` (SUPER+ALT+SHIFT+O) |
+| record toggle / Demo DND | `obs-rec` (SUPER+ALT+O) / `obs-rec --demo` |
+| diagnostics & portal repair | `obs-ws doctor` / `obs-ws repair` |
+| lean 2-tool Rust MCP server | `obs-ws mcp` (`--full` for 8 tools) |
+| instant window size / move | `obs-size small\|medium\|large\|full\|+\|-` / `obs-move` |
+| bigger/smaller UI text | `obs-zoom +` / `-` / `0` (SUPER+ALT+= / - / 0) |
+| showcase post-production | `obs-clip bundle\|autocut\|trim\|web\|vertical\|blur\|captions\|sheet` |
+
+See `docs/ARCHITECTURE.md` (system map + capture/encode flowgraph) and `docs/ROADMAP.md`
+(how this becomes an Omarchy plugin / upstream contribution).

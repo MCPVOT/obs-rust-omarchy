@@ -1,0 +1,28 @@
+# obs-rust-omarchy local user configuration
+# Copy to ~/.config/obs-rust-omarchy/config.toml (never commit personal paths!)
+# Every key is optional — omitted keys are auto-detected at runtime.
+
+# Local obs-websocket connection (default: read server_port from OBS config.json, fallback 127.0.0.1:4455)
+# ws_host = "127.0.0.1"
+# ws_port = 4455
+
+# Default OBS PipeWire capture input name (default: auto-detect first pipewire-screen-capture-source)
+# capture_source = "Screen Capture"
+
+# Hyprland monitor cycling overrides for `obs-move` (default: cycle across all connected monitors)
+# left_monitor = "HDMI-A-1"
+# right_monitor = "DP-1"
+# dock_workspace = "32"
+
+# Explicit OBS-Studio-Rust AppImage path (default: newest ~/Applications/OBS-Studio-Rust-*.AppImage)
+# appimage = "~/Applications/OBS-Studio-Rust.AppImage"
+
+# Recording output directory for studio helpers (default: ~/Videos/OBS-Rust)
+# videos_dir = "~/Videos/OBS-Rust"
+
+# Optional CPU temperature ceiling (°C) checked by agent workflows before heavy encodes/builds
+# thermal_guard_c = 85
+
+[demo]
+# Pause desktop notifications (makoctl DND) while recording product/CRM demos
+# dnd_on_record = false

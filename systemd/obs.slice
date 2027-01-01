@@ -1,0 +1,9 @@
+[Unit]
+Description=OBS-Studio-Rust recording slice (capped so the running game keeps CPU/GPU priority)
+
+[Slice]
+CPUQuota=150%
+CPUWeight=50
+MemoryHigh=4G
+MemoryMax=6G
+IOWeight=50

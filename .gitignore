@@ -1,0 +1,6 @@
+
+cli/target/
+studio-app/target/
+studio-app/gen/
+__pycache__/
+*.pyc

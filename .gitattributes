@@ -1,0 +1,9 @@
+# Linguist overrides so GitHub's language bar reflects the Rust CLI implementation
+# rather than documentation, themes, and templates.
+docs/** linguist-documentation
+notes/** linguist-documentation
+skills/** linguist-documentation
+profiles/** linguist-documentation
+themes/** linguist-documentation
+*.md linguist-documentation
+*.toml linguist-documentation

@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#04080c">
+<title>OBS-Studio-Rust // Studio HUD</title>
+<style>
+:root{
+  --bg:#04080c;
+  --panel:rgba(7,16,22,.84);
+  --panel2:rgba(5,11,16,.92);
+  --line:rgba(56,232,242,.16);
+  --line2:rgba(56,232,242,.36);
+  --ink:#e6f3f8;
+  --dim:#90b3c1;
+  --faint:#5f808d;
+  --cyan:#38e8f2;
+  --cyan-dim:#1b8c99;
+  --blue:#5fb3ff;
+  --green:#a7f25a;
+  --amber:#f6c453;
+  --red:#ff6157;
+  --mono:ui-monospace,"JetBrainsMono NF","JetBrains Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:12px;line-height:1.45;min-height:100vh}
+body{
+  background:
+    radial-gradient(900px 460px at 16% -10%, rgba(56,232,242,.08), transparent 65%),
+    radial-gradient(760px 420px at 90% 108%, rgba(95,179,255,.07), transparent 60%),
+    var(--bg);
+}
+#app{padding:14px 16px 24px;max-width:1680px;margin:0 auto}
+header{
+  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  padding:10px 14px;margin-bottom:12px;
+  background:var(--panel);border:1px solid var(--line);border-radius:14px;
+}
+.brand{display:flex;flex-direction:column;gap:1px}
+.brand .t{font-size:18px;font-weight:700;letter-spacing:.12em;color:var(--ink)}
+.brand .t b{color:var(--cyan)}
+.brand .s{font-size:10px;letter-spacing:.2em;color:var(--faint);text-transform:uppercase}
+.hud-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 10px;border-radius:999px;border:1px solid var(--line);
+  background:var(--panel2);font-size:11px;font-variant-numeric:tabular-nums;color:var(--ink);
+}
+.chip .k{font-size:9.5px;letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
+.chip.subtle{background:transparent;border-style:dashed;border-color:var(--line);opacity:.85}
+.led{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.led.ok{background:var(--green);box-shadow:0 0 8px rgba(167,242,90,.6)}
+.led.warn{background:var(--amber);box-shadow:0 0 8px rgba(246,196,83,.6)}
+.led.rec{background:var(--red);box-shadow:0 0 10px rgba(255,97,87,.8)}
+.uictl{display:inline-flex;align-items:center;gap:4px}
+button{
+  font-family:var(--mono);font-size:11px;color:var(--ink);
+  background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+  padding:6px 10px;cursor:pointer;transition:border-color .15s,background .15s,color .15s;
+}
+button:hover{border-color:var(--line2);background:rgba(56,232,242,.08)}
+button:focus-visible{outline:1px solid var(--cyan);outline-offset:1px}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.working{opacity:.75;cursor:progress;border-color:var(--cyan);animation:hudpulse 1.1s ease-in-out infinite}
+@keyframes hudpulse{0%,100%{opacity:.55}50%{opacity:.95}}
+button.primary{border-color:rgba(56,232,242,.5);background:rgba(56,232,242,.13);color:var(--cyan);font-weight:600}
+button.rec{border-color:rgba(255,97,87,.6);background:rgba(255,97,87,.18);color:var(--red);font-weight:700}
+button.rec.live{background:var(--red);color:#04080c;border-color:var(--red)}
+button.ok{border-color:rgba(167,242,90,.45);color:var(--green)}
+button.warn{border-color:rgba(246,196,83,.5);background:rgba(246,196,83,.12);color:var(--amber);font-weight:600}
+button.danger{border-color:rgba(255,97,87,.45);color:var(--red)}
+button.active{border-color:var(--cyan);color:var(--cyan);background:rgba(56,232,242,.14)}
+
+main.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
+section.panel{
+  position:relative;background:var(--panel);border:1px solid var(--line);
+  border-radius:14px;padding:13px 15px 14px;overflow:hidden;
+}
+section.panel::before,section.panel::after{
+  content:"";position:absolute;width:12px;height:12px;pointer-events:none;
+}
+section.panel::before{top:6px;left:6px;border-top:1px solid var(--line2);border-left:1px solid var(--line2);border-top-left-radius:4px}
+section.panel::after{bottom:6px;right:6px;border-bottom:1px solid var(--line2);border-right:1px solid var(--line2);border-bottom-right-radius:4px}
+.c8{grid-column:span 8}.c4{grid-column:span 4}.c12{grid-column:span 12}
+section.panel h2{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin:0 0 10px;font-size:10.5px;font-weight:600;letter-spacing:.2em;
+  text-transform:uppercase;color:var(--dim);
+}
+section.panel h2 .hint{font-size:10px;letter-spacing:.08em;color:var(--faint);text-transform:none;font-weight:400}
+
+.preview-wrap{
+  position:relative;width:100%;background:#020508;border:1px solid var(--line);
+  border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;
+  transition:height .2s ease;
+}
+.preview-wrap.sz-s{height:240px}
+.preview-wrap.sz-m{height:380px}
+.preview-wrap.sz-l{height:540px}
+.preview-wrap.sz-w{height:70vh}
+.preview-wrap img{width:100%;height:100%;object-fit:contain;display:block}
+.preview-overlay{
+  position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:10px;padding:18px;text-align:center;background:rgba(4,8,12,.86);
+}
+.preview-overlay.hidden{display:none}
+.preview-overlay .title{font-size:13px;font-weight:700;color:var(--amber);letter-spacing:.08em;text-transform:uppercase}
+.preview-overlay .desc{max-width:520px;color:var(--dim);font-size:11.5px}
+.preview-overlay .steps{color:var(--ink);font-size:11px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row.mt{margin-top:10px}
+.grow{flex:1 1 auto}
+input[type=text]{
+  font-family:var(--mono);font-size:11.5px;color:var(--ink);
+  background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+  padding:6px 10px;min-width:160px;flex:1 1 180px;
+}
+input[type=text]:focus{outline:none;border-color:var(--cyan)}
+
+.kvgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-top:8px}
+.kv{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
+.kv .k{font-size:9.5px;letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
+.kv .v{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--ink);margin-top:2px}
+.kv .v.cyan{color:var(--cyan)}.kv .v.green{color:var(--green)}.kv .v.amber{color:var(--amber)}.kv .v.red{color:var(--red)}
+
+.subhead{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:12px 0 6px}
+.subhead:first-of-type{margin-top:2px}
+.btngrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.btngrid.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.btngrid.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+
+.tabs{display:flex;gap:6px}
+.tabpane.hidden{display:none}
+.cliplist{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto;margin-top:8px}
+.cliprow{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 10px;
+}
+.cliprow .meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cliprow .name{font-size:11.5px;color:var(--ink);word-break:break-all}
+.cliprow .sub{font-size:10px;color:var(--faint)}
+pre.code{
+  margin:6px 0 0;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:8px;color:var(--dim);font-size:11px;overflow:auto;white-space:pre-wrap;
+}
+#toast{
+  position:fixed;bottom:16px;left:50%;transform:translateX(-50%);
+  background:var(--panel2);border:1px solid var(--line2);color:var(--ink);
+  padding:8px 14px;border-radius:10px;font-size:11.5px;opacity:0;pointer-events:none;
+  transition:opacity .18s;z-index:99;max-width:90vw;
+}
+#toast.show{opacity:1}
+#toast.bad{border-color:var(--red);color:var(--red)}
+@media (max-width:1120px){
+  main.grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .c8,.c4,.c12{grid-column:span 6}
+}
+@media (max-width:720px){
+  main.grid{grid-template-columns:1fr}
+  .c8,.c4,.c12{grid-column:span 1}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <div class="t">OBS<b>·</b>RUST <span style="color:var(--faint);font-weight:400">// STUDIO HUD</span></div>
+      <div class="s">Omarchy · OBS-Studio-Rust · Hermes MCP</div>
+    </div>
+    <div class="hud-right">
+      <span class="chip"><span id="recLed" class="led"></span><span class="k">STATE</span><span id="recState">—</span></span>
+      <span class="chip"><span class="k">FPS</span><span id="hdrFps">—</span></span>
+      <span class="chip"><span class="k">TCTL</span><span id="hdrTctl">—</span></span>
+      <div class="uictl" aria-label="Studio page zoom">
+        <button id="uiMinus" title="Zoom out (-)">−</button>
+        <button id="uiScale" title="Reset 100% (0)">100%</button>
+        <button id="uiPlus" title="Zoom in (+)">+</button>
+      </div>
+      <button class="danger" onclick="act('close')" title="Close OBS cleanly">× CLOSE OBS</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="panel c8" id="previewCard">
+      <h2>
+        <span>Live Preview &amp; Director</span>
+        <span class="row">
+          <span class="hint" id="captureMeta">checking capture…</span>
+          <button class="szbtn" data-sz="s" onclick="setPreviewSize('s')">S</button>
+          <button class="szbtn active" data-sz="m" onclick="setPreviewSize('m')">M</button>
+          <button class="szbtn" data-sz="l" onclick="setPreviewSize('l')">L</button>
+          <button class="szbtn" data-sz="w" onclick="setPreviewSize('w')">WIDE</button>
+        </span>
+      </h2>
+
+      <div class="preview-wrap sz-m" id="previewWrap">
+        <img id="previewImg" alt="Live OBS preview">
+        <div class="preview-overlay" id="previewOverlay">
+          <div class="title" id="overlayTitle">NO LIVE DISPLAY STREAM (0×0)</div>
+          <div class="desc" id="overlayDesc">OBS is running, but the Wayland PipeWire capture source has no active stream yet.</div>
+          <div class="steps">Click <b>REPAIR + PICK DISPLAY</b> below → in OBS click <b>Open Selector</b> → <b>Outputs</b> tab → click your display → press <b>Share</b> → <b>OK</b>.</div>
+          <div class="row">
+            <button class="warn" onclick="act('repair')">REPAIR PORTAL + PICK DISPLAY</button>
+            <button class="primary" onclick="act('props')">OPEN OBS PICKER</button>
+            <button onclick="act('open')">FOCUS OBS</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="row mt">
+        <button id="btnRec" class="rec" onclick="toggleRecord()" title="Start/stop recording (key R)">● RECORD</button>
+        <button id="btnPause" onclick="act('pause')" title="Pause/resume recording (key P)">⏸ PAUSE</button>
+        <label class="chip" style="cursor:pointer" title="Demo Safe Mode: pause notifications (makoctl DND) while recording">
+          <input id="demoDnd" type="checkbox" style="margin:0;accent-color:var(--cyan)">
+          <span class="k">DEMO DND</span>
+        </label>
+        <input id="chapInput" type="text" placeholder="Chapter marker (e.g. CRM pipeline demo)">
+        <button class="primary" onclick="addChapter()">+ CHAPTER</button>
+        <button onclick="act('chapter',{label:'RETAKE'})">MARK RETAKE</button>
+        <button onclick="act('repair')" title="Reconnect stale portal, fit capture to canvas, open picker if 0x0">FIX PREVIEW</button>
+      </div>
+    </section>
+
+    <section class="panel c4">
+      <h2><span>Window · Scenes · Telemetry</span><span class="hint" id="wsAddr">localhost</span></h2>
+
+      <div class="subhead">OBS Window (instant — no restart)</div>
+      <div class="btngrid g3">
+        <button class="primary" onclick="act('open')">OPEN / FOCUS</button>
+        <button onclick="act('move')">MOVE SCREEN</button>
+        <button class="danger" onclick="act('close')">CLOSE OBS</button>
+      </div>
+      <div class="btngrid" style="margin-top:6px">
+        <button onclick="act('size',{preset:'small'})" title="Instant resize: small (key 1)">SIZE S</button>
+        <button onclick="act('size',{preset:'medium'})" title="Instant resize: medium (key 2)">SIZE M</button>
+        <button onclick="act('size',{preset:'large'})" title="Instant resize: large (key 3)">SIZE L</button>
+        <button onclick="act('size',{preset:'full'})" title="Instant resize: full (key 4)">FULL</button>
+      </div>
+
+      <div class="subhead">OBS UI Text Scale (restarts OBS)</div>
+      <div class="btngrid g3">
+        <button onclick="act('zoom',{arg:'-'})">A− SMALLER</button>
+        <button onclick="act('zoom',{arg:'0'})" id="obsFontBtn">100%</button>
+        <button onclick="act('zoom',{arg:'+'})">A+ LARGER</button>
+      </div>
+
+      <div class="subhead">Scenes</div>
+      <div id="sceneRow" class="row"><span class="hint">loading…</span></div>
+
+      <div class="subhead">Live Telemetry</div>
+      <div class="kvgrid">
+        <div class="kv"><div class="k">Duration</div><div class="v cyan" id="kvDur">00:00</div></div>
+        <div class="kv"><div class="k">Size</div><div class="v" id="kvBytes">0 MB</div></div>
+        <div class="kv"><div class="k">Render</div><div class="v green" id="kvRender">—</div></div>
+        <div class="kv"><div class="k">Skipped</div><div class="v" id="kvSkip">—</div></div>
+      </div>
+    </section>
+
+    <section class="panel c12">
+      <h2>
+        <span>Post-Production &amp; AI Agent Control</span>
+        <span class="tabs">
+          <button class="tabbtn active" data-tab="clips" onclick="setTab('clips')">CLIPS &amp; GPU EXPORT</button>
+          <button class="tabbtn" data-tab="agent" onclick="setTab('agent')">HERMES / MCP AGENTS</button>
+        </span>
+      </h2>
+
+      <div class="tabpane" id="tab-clips">
+        <div class="row">
+          <span class="hint" id="clipsDir">~/Videos/OBS-Rust</span>
+          <span class="chip subtle" id="whisperPill" title="Local whisper.cpp caption readiness (whisper binary + model from config.toml / env)">
+            <span id="whisperLed" class="led"></span><span class="k">WHISPER</span><span id="whisperState">—</span>
+          </span>
+          <span class="grow"></span>
+          <button onclick="act('open_folder')" title="Open the recordings folder in your file manager">OPEN FOLDER</button>
+          <button onclick="refreshClips()">REFRESH CLIPS</button>
+        </div>
+        <div class="cliplist" id="clipList"><div class="hint">Loading clips…</div></div>
+      </div>
+
+      <div class="tabpane hidden" id="tab-agent">
+        <div class="row">
+          <span class="hint">Model-agnostic: works with DeepSeek V4.1 Flash 1214 (fast &amp; low-cost), Gemini, Claude, or local LLMs via Rust MCP or the Hermes plugin.</span>
+          <button class="primary" onclick="copyText('mcpCfg')">COPY MCP CONFIG</button>
+          <button onclick="copyText('agentPrompt')">COPY DEMO PROMPT</button>
+        </div>
+        <pre class="code" id="mcpCfg">{
+  "mcpServers": {
+    "obs-rust": {
+      "command": "obs-ws",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+        <pre class="code" id="agentPrompt">Call obs_help, then obs_ctl {op:"doctor"}. If preview is 0x0 or portal is stale, run obs_ctl {op:"repair"} and guide me through the display picker. Switch to my Demo scene (obs_ctl {op:"scene", arg:"Demo"}), start recording, drop chapter markers as I narrate, stop on cue, then run obs_ctl {op:"clip", args:{op:"bundle", path:"<file>"}} for a 1080p VAAPI H.264 MP4 + contact sheet + rebased chapters.md, and obs_ctl clip captions to generate local whisper.cpp subtitles.</pre>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast"></div>
+
+<script>
+const SCALES=[0.8,0.9,1,1.1,1.2,1.3];
+let uiScale=parseFloat(localStorage.getItem('obsStudio.uiScale')||'1')||1;
+let toastTimer=null;
+let stateTimer=null;
+let previewBusy=false;
+
+function toast(msg,bad=false){
+  const el=document.getElementById('toast');
+  el.textContent=msg;
+  el.className=bad?'show bad':'show';
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>el.className='',2600);
+}
+function applyScale(v){
+  uiScale=Math.max(0.8,Math.min(1.3,Math.round(v*10)/10));
+  document.getElementById('app').style.zoom=uiScale;
+  document.getElementById('uiScale').textContent=Math.round(uiScale*100)+'%';
+  localStorage.setItem('obsStudio.uiScale',String(uiScale));
+}
+document.getElementById('uiMinus').onclick=()=>applyScale(uiScale-0.1);
+document.getElementById('uiPlus').onclick=()=>applyScale(uiScale+0.1);
+document.getElementById('uiScale').onclick=()=>applyScale(1);
+
+function setPreviewSize(sz){
+  const w=document.getElementById('previewWrap');
+  w.className='preview-wrap sz-'+sz;
+  document.querySelectorAll('.szbtn').forEach(b=>b.classList.toggle('active',b.dataset.sz===sz));
+  localStorage.setItem('obsStudio.previewSz',sz);
+}
+function setTab(name){
+  document.querySelectorAll('.tabbtn').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.tabpane').forEach(p=>p.classList.toggle('hidden',p.id!=='tab-'+name));
+  if(name==='clips') refreshClips();
+}
+function fmtDur(ms){
+  const s=Math.max(0,Math.floor((ms||0)/1000));
+  const m=Math.floor(s/60), r=s%60;
+  return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+}
+function fmtBytes(b){
+  if(!b) return '0 MB';
+  if(b>1e9) return (b/1e9).toFixed(2)+' GB';
+  return (b/1e6).toFixed(1)+' MB';
+}
+const TAURI_INVOKE = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke)
+  ? window.__TAURI__.core.invoke
+  : null;
+
+function requireIpc(){
+  if(!TAURI_INVOKE) throw new Error('Run inside native obs-studio-hud (Tauri v2 zero-port IPC)');
+  return TAURI_INVOKE;
+}
+async function apiState(){ return await requireIpc()('get_state'); }
+async function apiClips(){ return await requireIpc()('get_clips'); }
+async function apiAction(payload){ return await requireIpc()('run_action',{payload}); }
+async function act(action,extra={}){
+  try{
+    const j=await apiAction({action,...extra});
+    if(j.ok===false){
+      toast(j.error||j.detail||('Action failed: '+action),true);
+    }else{
+      toast(j.detail||(action+' ok'));
+      setTimeout(refreshState,350);
+      if(action==='clip'||action==='record') setTimeout(refreshClips,1200);
+    }
+    return j;
+  }catch(e){
+    toast('Request error: '+(e.message||e),true);
+    return null;
+  }
+}
+function toggleRecord(){
+  const dnd=document.getElementById('demoDnd')?.checked||false;
+  act('record',{mode:'toggle',demo:dnd});
+}
+let clipBusy=false;
+async function runClip(btn,payload,label){
+  if(clipBusy) return;
+  clipBusy=true;
+  const old=btn.textContent;
+  const all=()=>document.querySelectorAll('#clipList .clipact');
+  all().forEach(b=>b.disabled=true);
+  btn.classList.add('working');
+  btn.textContent=label+' …';
+  toast(label+' running (GPU)…');
+  try{
+    const j=await apiAction({action:'clip',...payload});
+    if(j&&j.ok===false) toast(j.error||j.detail||('Clip failed: '+label),true);
+    else toast((j&&j.detail)||(label.toLowerCase()+' ok'));
+  }catch(e){
+    toast('Request error: '+(e.message||e),true);
+  }finally{
+    clipBusy=false;
+    btn.classList.remove('working');
+    btn.textContent=old;
+    all().forEach(b=>b.disabled=false);
+    setTimeout(refreshState,350);
+    setTimeout(refreshClips,600);
+  }
+}
+function promptTrim(path,btn){
+  const start=window.prompt('Trim start (SS, MM:SS, or HH:MM:SS):','00:00');
+  if(!start) return;
+  const end=window.prompt('Trim end (SS, MM:SS, or HH:MM:SS):','00:30');
+  if(!end) return;
+  runClip(btn,{op:'trim',path,start:start.trim(),end:end.trim()},'TRIM');
+}
+function addChapter(){
+  const inp=document.getElementById('chapInput');
+  const label=(inp.value||'').trim()||'Chapter';
+  inp.value='';
+  act('chapter',{label});
+}
+async function copyText(id){
+  try{
+    await navigator.clipboard.writeText(document.getElementById(id).textContent);
+    toast('Copied to clipboard');
+  }catch(_){toast('Copy failed',true);}
+}
+async function refreshPreview(hasStream){
+  if(document.hidden||previewBusy) return;
+  if(!hasStream) return;
+  previewBusy=true;
+  try{
+    const img=document.getElementById('previewImg');
+    const dataUrl=await requireIpc()('get_preview_data_url');
+    if(dataUrl) img.src=dataUrl;
+  }catch(_){}finally{previewBusy=false;}
+}
+async function refreshState(){
+  if(document.hidden) return;
+  try{
+    const d=await apiState();
+    const rec=d.record||{};
+    const st=d.stats||{};
+    const active=!!rec.outputActive;
+    const paused=!!rec.outputPaused;
+    const led=document.getElementById('recLed');
+    led.className='led '+(active?(paused?'warn':'rec'):(d.reachable?'ok':''));
+    document.getElementById('recState').textContent=active?(paused?'PAUSED':'REC'):(d.reachable?'IDLE':'OFFLINE');
+    const btnRec=document.getElementById('btnRec');
+    btnRec.textContent=active?'■ STOP':'● RECORD';
+    btnRec.className=active?'rec live':'rec';
+    document.getElementById('hdrFps').textContent=st.activeFps!=null?Number(st.activeFps).toFixed(1):'—';
+    document.getElementById('hdrTctl').textContent=d.tctl_c!=null?d.tctl_c.toFixed(1)+'°C':'—';
+    document.getElementById('kvDur').textContent=fmtDur(rec.outputDuration);
+    document.getElementById('kvBytes').textContent=fmtBytes(rec.outputBytes);
+    document.getElementById('kvRender').textContent=st.averageFrameRenderTime!=null?Number(st.averageFrameRenderTime).toFixed(2)+' ms':'—';
+    document.getElementById('kvSkip').textContent=st.skippedFrames!=null?String(st.skippedFrames):'—';
+    document.getElementById('wsAddr').textContent=d.ws_address||'127.0.0.1:4455';
+    document.getElementById('obsFontBtn').textContent=((d.font_scale||10)*10)+'%';
+
+    const wLed=document.getElementById('whisperLed');
+    const wState=document.getElementById('whisperState');
+    if(wLed&&wState){
+      const ready=d.whisper_ready===true;
+      const known=d.whisper_ready!==undefined&&d.whisper_ready!==null;
+      wLed.className='led '+(ready?'ok':'');
+      wState.textContent=!known?'—':(ready?'READY':'MISSING');
+    }
+
+    const cap=d.capture||{};
+    const w=Math.round(cap.width||0), h=Math.round(cap.height||0);
+    const hasStream=d.reachable && w>0 && h>0;
+    const meta=document.getElementById('captureMeta');
+    meta.textContent=!d.reachable?'OBS offline':(hasStream?`${cap.name||'Display'} · ${w}×${h}`:`${cap.name||'Display'} · 0×0 (black)`);
+
+    const ov=document.getElementById('previewOverlay');
+    if(hasStream){
+      ov.classList.add('hidden');
+      refreshPreview(true);
+    }else{
+      ov.classList.remove('hidden');
+      document.getElementById('overlayTitle').textContent=
+        !d.reachable?'OBS-STUDIO-RUST IS NOT RUNNING':
+        d.portal_stale?'PORTAL STALE AFTER PIPEWIRE RESTART':
+        'NO LIVE DISPLAY STREAM (0×0)';
+      document.getElementById('overlayDesc').textContent=
+        !d.reachable?'Click FOCUS OBS to launch OBS-Studio-Rust in obs.slice.':
+        d.portal_stale?'xdg-desktop-portal-hyprland has a stale PipeWire handle so picks time out after 5 s. Click REPAIR PORTAL + PICK DISPLAY to reconnect it instantly.':
+        'OBS has no active Wayland ScreenCast stream yet. Click REPAIR PORTAL + PICK DISPLAY to fit the canvas and open the monitor chooser.';
+    }
+
+    const row=document.getElementById('sceneRow');
+    const scenes=d.scenes||[];
+    if(scenes.length){
+      row.innerHTML='';
+      scenes.forEach(s=>{
+        const b=document.createElement('button');
+        b.textContent=s;
+        if(s===d.current_scene) b.className='active';
+        b.onclick=()=>act('scene',{name:s});
+        row.appendChild(b);
+      });
+    }else{
+      row.innerHTML='<span class="hint">no scenes</span>';
+    }
+  }catch(_){
+    document.getElementById('recState').textContent='OFFLINE';
+  }
+}
+async function refreshClips(){
+  if(clipBusy) return;
+  try{
+    const d=await apiClips();
+    document.getElementById('clipsDir').textContent=d.dir||'~/Videos/OBS-Rust';
+    const list=document.getElementById('clipList');
+    const clips=d.clips||[];
+    if(!clips.length){
+      list.innerHTML='<div class="hint">No recordings yet. Hit RECORD to create your first clip.</div>';
+      return;
+    }
+    list.innerHTML='';
+    clips.forEach(c=>{
+      const r=document.createElement('div');
+      r.className='cliprow';
+      r.innerHTML=`<div class="meta"><div class="name"></div><div class="sub"></div></div><div class="row"></div>`;
+      r.querySelector('.name').textContent=c.name;
+      r.querySelector('.sub').textContent=`${fmtBytes(c.size)} · ${c.modified||''}`;
+      const btns=r.querySelector('.row');
+      [
+        ['AUTO-CUT','autocut',{web:true},'Drop RETAKE takes and export 1080p MP4'],
+        ['BUNDLE','bundle',{},'One-command showcase bundle: clean web MP4 + contact sheet + chapters.md'],
+        ['CAPTIONS','captions',{},'Local whisper.cpp subtitles (.srt)'],
+        ['REMUX MP4','remux',{},'Lossless MKV to MP4 remux'],
+        ['WEB 1080P','web',{},'VAAPI H.264 1080p MP4 export'],
+        ['9:16 VERTICAL','vertical',{},'9:16 center-crop vertical export'],
+        ['SHEET QA','sheet',{},'Contact sheet for visual QA'],
+      ].forEach(([lbl,op,extra,tip])=>{
+        const b=document.createElement('button');
+        b.textContent=lbl;
+        b.className='clipact'+(op==='autocut'||op==='bundle'?' primary':'');
+        b.title=tip;
+        b.onclick=()=>runClip(b,{op,path:c.path,...extra},lbl);
+        btns.appendChild(b);
+      });
+      const tb=document.createElement('button');
+      tb.textContent='TRIM';
+      tb.className='clipact';
+      tb.title='Lossless trim between two timestamps';
+      tb.onclick=()=>promptTrim(c.path,tb);
+      btns.appendChild(tb);
+      list.appendChild(r);
+    });
+  }catch(_){}
+}
+
+function isTypingTarget(el){
+  if(!el) return false;
+  const tag=(el.tagName||'').toUpperCase();
+  return tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||el.isContentEditable===true;
+}
+
+applyScale(uiScale);
+setPreviewSize(localStorage.getItem('obsStudio.previewSz')||'m');
+refreshState();
+refreshClips();
+stateTimer=setInterval(refreshState,2000);
+document.addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey||e.repeat) return;
+  if(isTypingTarget(document.activeElement)) return;
+  const k=(e.key||'').toLowerCase();
+  if(k==='+'||e.key==='='||e.key===']') applyScale(uiScale+0.1);
+  else if(e.key==='-'||e.key==='[') applyScale(uiScale-0.1);
+  else if(e.key==='0') applyScale(1);
+  else if(k==='r'){e.preventDefault(); toggleRecord();}
+  else if(k==='p'){e.preventDefault(); act('pause');}
+  else if(e.key==='1'){e.preventDefault(); act('size',{preset:'small'});}
+  else if(e.key==='2'){e.preventDefault(); act('size',{preset:'medium'});}
+  else if(e.key==='3'){e.preventDefault(); act('size',{preset:'large'});}
+  else if(e.key==='4'){e.preventDefault(); act('size',{preset:'full'});}
+});
+</script>
+</body>
+</html>
