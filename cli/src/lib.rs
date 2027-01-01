@@ -1521,6 +1521,55 @@ pub fn videos_dir() -> PathBuf {
     }
 }
 
+/// Recording output directory declared by a `basic.ini` body: `[Output]
+/// Mode=Advanced` uses `[AdvOut] RecFilePath` (falling back to `[SimpleOutput]
+/// FilePath`); any other mode uses `[SimpleOutput] FilePath`.
+pub fn record_output_dir_from_ini(basic: &str) -> Option<String> {
+    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let advanced = ini_get(basic, "Output", "Mode")
+        .map(|m| m.trim().eq_ignore_ascii_case("Advanced"))
+        .unwrap_or(false);
+    if advanced {
+        if let Some(p) = non_empty(ini_get(basic, "AdvOut", "RecFilePath")) {
+            return Some(p);
+        }
+    }
+    non_empty(ini_get(basic, "SimpleOutput", "FilePath"))
+}
+
+/// Recording output directory from the active OBS profile's `basic.ini`.
+pub fn record_output_dir() -> Option<String> {
+    let dir = profile_dir()?;
+    let basic = std::fs::read_to_string(dir.join("basic.ini")).ok()?;
+    record_output_dir_from_ini(&basic)
+}
+
+/// Pure comparison behind [`record_dir_ok`]: rejects missing, relative,
+/// `~`-relative and `$HOME`-literal values (OBS does not expand `$HOME`),
+/// then requires `canonicalize(record) == canonicalize(videos)`.
+pub fn record_dir_ok_in(record: Option<&str>, videos: &Path) -> bool {
+    let Some(raw) = record.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if raw.contains("$HOME") || raw.starts_with('$') || raw.starts_with('~') {
+        return false;
+    }
+    let rec = Path::new(raw);
+    if !rec.is_absolute() {
+        return false;
+    }
+    match (std::fs::canonicalize(rec), std::fs::canonicalize(videos)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether the active profile's record output directory resolves to the same
+/// canonical directory as [`videos_dir`].
+pub fn record_dir_ok() -> bool {
+    record_dir_ok_in(record_output_dir().as_deref(), &videos_dir())
+}
+
 /* ---------------- path confinement (HUD IPC hardening) ---------------- */
 
 /// Canonicalize `root` and `path`, then require `path` to resolve to a regular
@@ -2345,6 +2394,30 @@ pub fn remaining_auto_stop_s(deadline: Option<Instant>, now: Instant) -> Option<
     Some(secs)
 }
 
+/// Pause is confirmed only once OBS reports the output active AND paused.
+pub fn pause_verdict(active: bool, paused: bool) -> bool {
+    active && paused
+}
+
+/// Poll a status source up to `max_tries` times (`step` apart) until
+/// [`pause_verdict`] holds. Errors count as "not yet confirmed" and retry.
+pub fn pause_confirmed<F>(mut status: F, max_tries: usize, step: Duration) -> bool
+where
+    F: FnMut() -> Result<(bool, bool), String>,
+{
+    for i in 0..max_tries {
+        if let Ok((active, paused)) = status() {
+            if pause_verdict(active, paused) {
+                return true;
+            }
+        }
+        if i + 1 < max_tries {
+            std::thread::sleep(step);
+        }
+    }
+    false
+}
+
 pub fn record_action_with_force(
     ws: &mut Ws,
     mode: &str,
@@ -2357,8 +2430,37 @@ pub fn record_action_with_force(
     if mode == "pause" {
         let r = obs_req(ws, "ToggleRecordPause", serde_json::json!({}))?;
         let ok = obs_ok(&r);
+        if !ok {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "action": "pause",
+                "requestType": "ToggleRecordPause",
+                "requestStatus": obs_request_status(&r),
+            }));
+        }
+        let confirmed = pause_confirmed(
+            || {
+                let st = obs_req(ws, "GetRecordStatus", serde_json::json!({}))?;
+                let active = st
+                    .pointer("/responseData/outputActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let paused = st
+                    .pointer("/responseData/outputPaused")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok((active, paused))
+            },
+            8,
+            Duration::from_millis(100),
+        );
+        if !confirmed {
+            return Err(
+                "OBS did not enter pause (pause may be unsupported by this output/profile)".into(),
+            );
+        }
         return Ok(serde_json::json!({
-            "ok": ok,
+            "ok": true,
             "action": "pause",
             "requestType": "ToggleRecordPause",
             "requestStatus": obs_request_status(&r),
@@ -3503,12 +3605,125 @@ pub fn dnd_action(record_action: &str) -> Option<bool> {
     }
 }
 
-/// Toggle mako's do-not-disturb mode best-effort; a missing makoctl is ignored.
+/* ---------------- do-not-disturb backends (Omarchy first) ---------------- */
+
+fn parse_bool_word(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `omarchy-shell notifications isDnd` stdout (`on`/`off`, plus
+/// `true`/`false` and `1`/`0` for compatibility).
+pub fn parse_omarchy_dnd_output(out: &str) -> Option<bool> {
+    parse_bool_word(out)
+}
+
+/// Parse `makoctl mode` stdout: DND is on when the mode list contains
+/// `do-not-disturb`.
+pub fn parse_mako_mode_output(out: &str) -> bool {
+    out.to_ascii_lowercase().contains("do-not-disturb")
+}
+
+/// Parse `dunstctl is-paused` stdout (`true`/`false`, plus common word forms).
+pub fn parse_dunst_paused_output(out: &str) -> Option<bool> {
+    parse_bool_word(out)
+}
+
+/// Active DND backend: Omarchy's Quickshell shell first (Omarchy 4.6 dropped
+/// makoctl), then `makoctl`, then `dunstctl`, else `none`.
+pub fn dnd_backend() -> &'static str {
+    let path_dirs = path_dirs_from(env_nonempty("PATH").as_deref());
+    if which_in(&path_dirs, "omarchy-shell").is_some() {
+        "omarchy-shell"
+    } else if which_in(&path_dirs, "makoctl").is_some() {
+        "makoctl"
+    } else if which_in(&path_dirs, "dunstctl").is_some() {
+        "dunstctl"
+    } else {
+        "none"
+    }
+}
+
+pub fn dnd_supported() -> bool {
+    dnd_backend() != "none"
+}
+
+fn dnd_command_output(prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    let out = Command::new(prog).args(args).output().ok()?;
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+    ))
+}
+
+/// Whether do-not-disturb is currently on, or `None` when unsupported or the
+/// backend output is unreadable.
+pub fn dnd_is_on() -> Option<bool> {
+    match dnd_backend() {
+        "omarchy-shell" => {
+            let (ok, out) = dnd_command_output("omarchy-shell", &["notifications", "isDnd"])?;
+            if !ok {
+                return None;
+            }
+            parse_omarchy_dnd_output(&out)
+        }
+        "makoctl" => {
+            let (ok, out) = dnd_command_output("makoctl", &["mode"])?;
+            if !ok {
+                return None;
+            }
+            Some(parse_mako_mode_output(&out))
+        }
+        "dunstctl" => {
+            let (ok, out) = dnd_command_output("dunstctl", &["is-paused"])?;
+            if !ok {
+                return None;
+            }
+            parse_dunst_paused_output(&out)
+        }
+        _ => None,
+    }
+}
+
+fn dnd_run_checked(prog: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("{prog} {}: {}", args.join(" "), stderr.trim()))
+    }
+}
+
+/// Turn do-not-disturb on/off through the active backend.
+pub fn dnd_set(on: bool) -> Result<(), String> {
+    match dnd_backend() {
+        "omarchy-shell" => dnd_run_checked(
+            "omarchy-shell",
+            &["notifications", "setDnd", if on { "on" } else { "off" }],
+        ),
+        "makoctl" => dnd_run_checked(
+            "makoctl",
+            &["mode", if on { "-a" } else { "-r" }, "do-not-disturb"],
+        ),
+        "dunstctl" => dnd_run_checked(
+            "dunstctl",
+            &["set-paused", if on { "true" } else { "false" }],
+        ),
+        _ => Err("no notification DND backend found (omarchy-shell, makoctl or dunstctl)".into()),
+    }
+}
+
+/// Toggle do-not-disturb best-effort through [`dnd_set`]; a missing backend or
+/// failing command is ignored (never panics).
 pub fn mako_dnd(add: bool) {
-    let flag = if add { "-a" } else { "-r" };
-    let _ = Command::new("makoctl")
-        .args(["mode", flag, "do-not-disturb"])
-        .status();
+    let _ = dnd_set(add);
 }
 
 /// Cross-surface DND-armed marker:
@@ -3744,14 +3959,66 @@ pub fn spawn_detached(cmd: &mut Command) -> Result<u32, String> {
     Ok(pid)
 }
 
+/// Ordered `xdg-open` candidate paths: `xdg-open` in each `PATH` directory,
+/// then the standard absolute locations (Omarchy/Arch ship it in `/usr/sbin`),
+/// deduplicated.
+pub fn xdg_open_candidates(path_dirs: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: String| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    for dir in path_dirs {
+        push(dir.join("xdg-open").display().to_string());
+    }
+    for fixed in ["/usr/bin/xdg-open", "/usr/sbin/xdg-open", "/bin/xdg-open"] {
+        push(fixed.to_string());
+    }
+    out
+}
+
+/// First candidate accepted by `exists` (pure test seam).
+pub fn pick_first_existing(
+    candidates: &[String],
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    candidates.iter().find(|c| exists(Path::new(c))).cloned()
+}
+
+/// Resolve the desktop opener: `xdg-open` on `PATH`, standard absolute
+/// locations, then `gio` (returned as `"gio"`, invoked as `gio open <path>`).
+pub fn xdg_open_bin() -> Option<String> {
+    let path_dirs = path_dirs_from(env_nonempty("PATH").as_deref());
+    let candidates = xdg_open_candidates(&path_dirs);
+    if let Some(hit) = pick_first_existing(&candidates, is_executable_file) {
+        return Some(hit);
+    }
+    if which_in(&path_dirs, "gio").is_some() {
+        return Some("gio".into());
+    }
+    None
+}
+
+/// Build the detached opener command: `gio open <path>`, or `<bin> <path>` for
+/// an `xdg-open` candidate.
+pub fn xdg_open_command(bin: &str, path: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    if Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("gio") {
+        cmd.arg("open");
+    }
+    cmd.arg(path);
+    cmd
+}
+
 /// Open the recording clips folder (`videos_dir`) in the desktop file manager
-/// with a detached `xdg-open`.
+/// with a detached discovered opener (`xdg-open` candidates, then `gio`).
 pub fn open_videos_folder() -> Result<serde_json::Value, String> {
     let dir = videos_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let mut cmd = Command::new("xdg-open");
-    cmd.arg(&dir);
-    spawn_detached(&mut cmd).map_err(|e| format!("xdg-open {}: {e}", dir.display()))?;
+    let bin = xdg_open_bin().ok_or_else(|| "xdg-open/gio not found".to_string())?;
+    let mut cmd = xdg_open_command(&bin, &dir);
+    spawn_detached(&mut cmd).map_err(|e| format!("{bin} {}: {e}", dir.display()))?;
     Ok(serde_json::json!({
         "ok": true,
         "action": "open_folder",
@@ -5446,5 +5713,169 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             remaining_auto_stop_s(Some(deadline), deadline + Duration::from_secs(120)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn dnd_parsers_handle_omarchy_mako_and_dunst_outputs() {
+        assert_eq!(parse_omarchy_dnd_output("on\n"), Some(true));
+        assert_eq!(parse_omarchy_dnd_output(" off "), Some(false));
+        assert_eq!(parse_omarchy_dnd_output("true"), Some(true));
+        assert_eq!(parse_omarchy_dnd_output("1\n"), Some(true));
+        assert_eq!(parse_omarchy_dnd_output("false"), Some(false));
+        assert_eq!(parse_omarchy_dnd_output("maybe"), None);
+
+        assert!(parse_mako_mode_output("do-not-disturb\n"));
+        assert!(parse_mako_mode_output("default\ndo-not-disturb\n"));
+        assert!(!parse_mako_mode_output("default\n"));
+
+        assert_eq!(parse_dunst_paused_output("true\n"), Some(true));
+        assert_eq!(parse_dunst_paused_output("false"), Some(false));
+        assert_eq!(parse_dunst_paused_output(""), None);
+
+        assert!(matches!(
+            dnd_backend(),
+            "omarchy-shell" | "makoctl" | "dunstctl" | "none"
+        ));
+        assert_eq!(dnd_supported(), dnd_backend() != "none");
+    }
+
+    #[test]
+    fn record_output_dir_parses_advanced_and_simple_modes() {
+        let advanced = "[Output]\nMode=Advanced\n[SimpleOutput]\nFilePath=/simple\n[AdvOut]\nRecFilePath=/advanced\n";
+        assert_eq!(
+            record_output_dir_from_ini(advanced).as_deref(),
+            Some("/advanced")
+        );
+        let lower = "[Output]\nMode=advanced\n[SimpleOutput]\nFilePath=/simple\n[AdvOut]\nRecFilePath=/advanced\n";
+        assert_eq!(
+            record_output_dir_from_ini(lower).as_deref(),
+            Some("/advanced")
+        );
+        let fallback =
+            "[Output]\nMode=Advanced\n[SimpleOutput]\nFilePath=/simple\n[AdvOut]\nRecFilePath=\n";
+        assert_eq!(
+            record_output_dir_from_ini(fallback).as_deref(),
+            Some("/simple")
+        );
+        let simple = "[Output]\nMode=Simple\n[SimpleOutput]\nFilePath=/simple\n[AdvOut]\nRecFilePath=/advanced\n";
+        assert_eq!(
+            record_output_dir_from_ini(simple).as_deref(),
+            Some("/simple")
+        );
+        let no_mode = "[SimpleOutput]\nFilePath=/simple\n";
+        assert_eq!(
+            record_output_dir_from_ini(no_mode).as_deref(),
+            Some("/simple")
+        );
+        assert_eq!(record_output_dir_from_ini(""), None);
+    }
+
+    #[test]
+    fn record_dir_ok_requires_matching_canonical_videos_dir() {
+        let root = std::env::temp_dir().join(format!("obs-record-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let videos = root.join("videos");
+        let other = root.join("other");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let vstr = videos.display().to_string();
+
+        assert!(record_dir_ok_in(Some(&vstr), &videos));
+        assert!(record_dir_ok_in(Some(&format!("{vstr}/.")), &videos));
+        assert!(!record_dir_ok_in(
+            Some(&other.display().to_string()),
+            &videos
+        ));
+        assert!(!record_dir_ok_in(Some("$HOME/Videos/OBS-Rust"), &videos));
+        assert!(!record_dir_ok_in(Some("videos"), &videos));
+        assert!(!record_dir_ok_in(
+            Some(&root.join("missing").display().to_string()),
+            &videos
+        ));
+        assert!(!record_dir_ok_in(None, &videos));
+        assert!(!record_dir_ok_in(Some("  "), &videos));
+        #[cfg(unix)]
+        {
+            let link = root.join("videos-link");
+            std::os::unix::fs::symlink(&videos, &link).unwrap();
+            assert!(record_dir_ok_in(Some(&link.display().to_string()), &videos));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xdg_open_candidate_list_prefers_path_then_standard_dirs_and_gio() {
+        let dirs = vec![PathBuf::from("/opt/bin"), PathBuf::from("/usr/sbin")];
+        let cands = xdg_open_candidates(&dirs);
+        assert_eq!(
+            cands,
+            vec![
+                "/opt/bin/xdg-open",
+                "/usr/sbin/xdg-open",
+                "/usr/bin/xdg-open",
+                "/bin/xdg-open"
+            ]
+        );
+        assert_eq!(
+            xdg_open_candidates(&[]),
+            vec!["/usr/bin/xdg-open", "/usr/sbin/xdg-open", "/bin/xdg-open"]
+        );
+        assert_eq!(
+            pick_first_existing(&cands, |p| p == Path::new("/usr/sbin/xdg-open")),
+            Some("/usr/sbin/xdg-open".to_string())
+        );
+        assert_eq!(pick_first_existing(&cands, |_| false), None);
+
+        let gio_args: Vec<String> = xdg_open_command("gio", Path::new("/v/clip.mp4"))
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(gio_args, vec!["open", "/v/clip.mp4"]);
+        let xdo_args: Vec<String> =
+            xdg_open_command("/usr/sbin/xdg-open", Path::new("/v/clip.mp4"))
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect();
+        assert_eq!(xdo_args, vec!["/v/clip.mp4"]);
+
+        if let Some(bin) = xdg_open_bin() {
+            assert!(bin == "gio" || bin.ends_with("xdg-open"), "{bin}");
+        }
+    }
+
+    #[test]
+    fn pause_verdict_and_polling_require_active_and_paused() {
+        assert!(pause_verdict(true, true));
+        assert!(!pause_verdict(true, false));
+        assert!(!pause_verdict(false, true));
+        assert!(!pause_verdict(false, false));
+
+        let mut calls = 0;
+        let mut seq = [
+            Err("status failed".to_string()),
+            Ok((true, false)),
+            Ok((true, true)),
+        ]
+        .into_iter();
+        assert!(pause_confirmed(
+            || {
+                calls += 1;
+                seq.next().unwrap()
+            },
+            5,
+            Duration::ZERO
+        ));
+        assert_eq!(calls, 3);
+
+        let mut tries = 0;
+        assert!(!pause_confirmed(
+            || {
+                tries += 1;
+                Ok((true, false))
+            },
+            8,
+            Duration::ZERO
+        ));
+        assert_eq!(tries, 8);
     }
 }

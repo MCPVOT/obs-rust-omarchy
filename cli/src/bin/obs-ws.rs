@@ -8,10 +8,11 @@
 use obs_rust_cli::{
     apply_profile, audio_inputs, base64, chapter_action_with, clip_action_args, config_get,
     config_path, current_scene_name, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, disk_low,
-    env_nonempty, expand_tilde, find_scene_source, grab_preview_png, hypr_env, hypr_json, ini_get,
-    is_transport_error, launcher_path, mako_dnd, obs_config_dir, obs_ok as ok, obs_pids,
-    obs_req as req, obs_running, obs_window, obs_window_address, obs_ws_addr, obs_ws_config_path,
-    obs_ws_public_config, portal_status, record_action_with_demo_force, record_action_with_force,
+    dnd_backend, dnd_is_on, dnd_supported, env_nonempty, expand_tilde, find_scene_source,
+    grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error, launcher_path, mako_dnd,
+    obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running, obs_window,
+    obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
+    record_action_with_demo_force, record_action_with_force, record_dir_ok, record_output_dir,
     repair_offline_message, repair_portal, repair_session, repair_session_with_portal,
     resize_obs_window, resolve_capture_input, run_sibling, scene_action_with, scene_sources,
     set_source_enabled, spawn_hud, state_dir, state_snapshot_status_offline,
@@ -797,6 +798,16 @@ fn doctor_json(ws: Option<&mut Ws>, connect_error: Option<String>, input: Option
     let free_gb = disk_free_gb();
     doc.insert("disk_free_gb".into(), json!(free_gb));
     doc.insert("disk_low".into(), json!(disk_low(free_gb)));
+    doc.insert(
+        "dnd".into(),
+        json!({
+            "supported": dnd_supported(),
+            "active": dnd_is_on().unwrap_or(false),
+            "backend": dnd_backend(),
+        }),
+    );
+    doc.insert("record_dir".into(), json!(record_output_dir()));
+    doc.insert("record_dir_ok".into(), json!(record_dir_ok()));
 
     Value::Object(doc)
 }

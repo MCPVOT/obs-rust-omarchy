@@ -25,17 +25,18 @@ use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
     apply_profile, attach_status_telemetry, audio_inputs, base64, base64_encode,
     chapter_action_with, clip_action_args, confine_to_videos_dir, current_scene_name,
-    demo_dnd_apply, demo_dnd_enabled, disk_free_gb, find_scene_source, grab_preview_png,
-    is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties, open_videos_folder,
-    parse_max_minutes, portal_status, profile_encoder_telemetry, record_action_with_force,
-    remaining_auto_stop_s, repair_offline_message, repair_portal, repair_session_with_portal,
-    resize_obs_window, run_sibling, scene_action_with, scene_sources, set_source_enabled,
-    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
-    truthy_value, whisper_ready, window_close, window_move, window_open, zoom_obs_font, WsPool,
+    demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported, find_scene_source,
+    grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
+    open_videos_folder, parse_max_minutes, portal_status, profile_encoder_telemetry,
+    record_action_with_force, record_dir_ok_in, record_output_dir, remaining_auto_stop_s,
+    repair_offline_message, repair_portal, repair_session_with_portal, resize_obs_window,
+    run_sibling, scene_action_with, scene_sources, set_source_enabled, spawn_detached,
+    state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value,
+    videos_dir, whisper_ready, window_close, window_move, window_open, xdg_open_bin,
+    xdg_open_command, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::State;
@@ -61,6 +62,10 @@ struct EnvTelemetry {
     profile: String,
     encoder: String,
     whisper_ready: bool,
+    dnd_supported: bool,
+    dnd_active: bool,
+    record_dir: Option<String>,
+    record_dir_ok: bool,
 }
 
 struct EnvCache {
@@ -99,11 +104,13 @@ fn cache_fresh(age: Duration) -> bool {
 }
 
 /// Read all env telemetry from disk/proc (no obs-websocket calls): thermal,
-/// portal staleness, disk space, active OBS profile/encoder and whisper
-/// readiness (cached so 2 s polling never re-walks PATH/config).
+/// portal staleness, disk space, active OBS profile/encoder, whisper
+/// readiness, DND support/state and record output dir telemetry (cached so
+/// 2 s polling never re-walks PATH/config).
 fn read_env_telemetry() -> EnvTelemetry {
     let portal = portal_status();
     let (profile, encoder) = profile_encoder_telemetry();
+    let record_dir = record_output_dir();
     EnvTelemetry {
         tctl_c: tctl_c(),
         portal_stale: portal.stale(),
@@ -111,6 +118,10 @@ fn read_env_telemetry() -> EnvTelemetry {
         profile,
         encoder,
         whisper_ready: whisper_ready(),
+        dnd_supported: dnd_supported(),
+        dnd_active: dnd_is_on().unwrap_or(false),
+        record_dir_ok: record_dir_ok_in(record_dir.as_deref(), &videos_dir()),
+        record_dir,
     }
 }
 
@@ -290,6 +301,23 @@ fn with_hud_state_extras(
     snapshot
 }
 
+/// Attach DND + record output dir telemetry to a `get_state` snapshot.
+fn with_hud_dnd_and_record(
+    mut snapshot: Value,
+    dnd_supported: bool,
+    dnd_active: bool,
+    record_dir: Option<String>,
+    record_dir_ok: bool,
+) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("dnd_supported".into(), json!(dnd_supported));
+        obj.insert("dnd_active".into(), json!(dnd_active));
+        obj.insert("record_dir".into(), json!(record_dir));
+        obj.insert("record_dir_ok".into(), json!(record_dir_ok));
+    }
+    snapshot
+}
+
 /// Watcher thread body: 1 s ticks while this exact deadline stays armed and
 /// recording stays active. On expiry it stops recording, syncs `obs-rec.state`
 /// (via the shared record action) and `demo-dnd.active`, then clears the
@@ -395,7 +423,14 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
             set_auto_stop_deadline(&state, None);
         }
         let remaining = remaining_auto_stop_s(auto_stop_deadline(&state), Instant::now());
-        Ok(with_hud_state_extras(out, sources, remaining))
+        let out = with_hud_state_extras(out, sources, remaining);
+        Ok(with_hud_dnd_and_record(
+            out,
+            tel.dnd_supported,
+            tel.dnd_active,
+            tel.record_dir,
+            tel.record_dir_ok,
+        ))
     })
     .await
     .map_err(|e| format!("get_state task failed: {e}"))?
@@ -513,15 +548,21 @@ fn open_path_detail(v: &Value) -> String {
     }
 }
 
-/// Spawn `opener` detached on a canonical confined file and report it.
+/// Spawn an opener detached on a canonical confined file and report it.
+/// `opener == "xdg-open"` resolves through [`xdg_open_bin`] (PATH, standard
+/// dirs, then `gio open`); any other value is an explicit test program.
 fn open_canonical(canon: &Path, opener: &str) -> Result<Value, String> {
     let name = basename_of(&canon.to_string_lossy());
     if name.is_empty() {
         return Err(format!("not a file: {}", canon.display()));
     }
-    let mut cmd = Command::new(opener);
-    cmd.arg(canon);
-    spawn_detached(&mut cmd).map_err(|e| format!("{opener} {}: {e}", canon.display()))?;
+    let bin = if opener == "xdg-open" {
+        xdg_open_bin().ok_or_else(|| "xdg-open/gio not found".to_string())?
+    } else {
+        opener.to_string()
+    };
+    let mut cmd = xdg_open_command(&bin, canon);
+    spawn_detached(&mut cmd).map_err(|e| format!("{bin} {}: {e}", canon.display()))?;
     Ok(json!({
         "ok": true,
         "action": "open_path",
@@ -532,7 +573,7 @@ fn open_canonical(canon: &Path, opener: &str) -> Result<Value, String> {
 }
 
 /// `open_path` action: confine `path` to the videos dir, then hand the
-/// canonical path to a detached `xdg-open`.
+/// canonical path to the discovered desktop opener (`xdg-open`/`gio`).
 fn open_path_action(path: &str) -> Result<Value, String> {
     let canon = confine_to_videos_dir(path, &OPEN_PATH_EXTS)?;
     open_canonical(&canon, "xdg-open")
@@ -540,6 +581,7 @@ fn open_path_action(path: &str) -> Result<Value, String> {
 
 /// Test seam: the same guard with an injectable videos-dir root and opener
 /// command so the action can be unit-tested without touching the desktop.
+/// Passing `"xdg-open"` exercises the real discovery path.
 #[cfg(test)]
 fn open_path_in(root: &Path, path: &str, opener: &str) -> Result<Value, String> {
     let canon = confine_to_videos_dir_in(root, path, &OPEN_PATH_EXTS)?;
@@ -1395,6 +1437,10 @@ mod tests {
                     profile: "HUD_Game".into(),
                     encoder: "hevc_ffmpeg_vaapi_tex".into(),
                     whisper_ready: true,
+                    dnd_supported: true,
+                    dnd_active: false,
+                    record_dir: Some("/home/user/Videos/OBS-Rust".into()),
+                    record_dir_ok: true,
                 },
             });
         }
@@ -1402,6 +1448,30 @@ mod tests {
         assert!(tel.whisper_ready);
         assert_eq!(tel.profile, "HUD_Game");
         assert_eq!(tel.disk_free_gb, Some(123.4));
+        assert!(tel.dnd_supported);
+        assert!(!tel.dnd_active);
+        assert!(tel.record_dir_ok);
+    }
+
+    #[test]
+    fn state_extras_carry_dnd_and_record_dir_telemetry() {
+        let snap = with_hud_dnd_and_record(
+            with_hud_state_extras(state_snapshot_offline(false, None), Vec::new(), None),
+            true,
+            true,
+            Some("/home/user/Videos/OBS-Rust".into()),
+            true,
+        );
+        assert_eq!(snap["dnd_supported"], true);
+        assert_eq!(snap["dnd_active"], true);
+        assert_eq!(snap["record_dir"], "/home/user/Videos/OBS-Rust");
+        assert_eq!(snap["record_dir_ok"], true);
+
+        let none = with_hud_dnd_and_record(json!({}), false, false, None, false);
+        assert_eq!(none["dnd_supported"], false);
+        assert_eq!(none["dnd_active"], false);
+        assert_eq!(none["record_dir"], Value::Null);
+        assert_eq!(none["record_dir_ok"], false);
     }
 
     #[test]
