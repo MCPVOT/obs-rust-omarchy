@@ -2296,6 +2296,55 @@ pub fn write_rec_state(value: &str) {
     write_rec_state_in(&state_dir(), value);
 }
 
+/* ---------------- recording auto-stop guard ---------------- */
+
+/// Hard cap for `max_minutes` / `--max-minutes` (8 hours).
+pub const AUTO_STOP_MAX_MINUTES: u64 = 480;
+
+/// Parse an optional auto-stop duration in minutes from a JSON payload.
+/// Absent, `null`, `""` or `0` mean disabled (`None`); accepts non-negative
+/// integers or numeric strings; rejects negatives, fractions, booleans and
+/// values above [`AUTO_STOP_MAX_MINUTES`] with a readable error.
+pub fn parse_max_minutes(v: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    let raw = match v {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| "max_minutes must be a non-negative integer".to_string())?,
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            t.parse::<u64>()
+                .map_err(|_| "max_minutes must be a non-negative integer".to_string())?
+        }
+        Some(_) => return Err("max_minutes must be a non-negative integer".into()),
+    };
+    if raw == 0 {
+        return Ok(None);
+    }
+    if raw > AUTO_STOP_MAX_MINUTES {
+        return Err(format!(
+            "max_minutes {raw} exceeds the maximum of {AUTO_STOP_MAX_MINUTES} minutes (8 h)"
+        ));
+    }
+    Ok(Some(raw))
+}
+
+/// Remaining whole seconds until `deadline` as of `now` (`None` when no
+/// deadline is armed). Rounds up so a freshly armed 30-minute timer reads
+/// 1800, and clamps to `Some(0)` at/after expiry.
+pub fn remaining_auto_stop_s(deadline: Option<Instant>, now: Instant) -> Option<u64> {
+    let deadline = deadline?;
+    if now >= deadline {
+        return Some(0);
+    }
+    let rem = deadline.duration_since(now);
+    let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+    Some(secs)
+}
+
 pub fn record_action_with_force(
     ws: &mut Ws,
     mode: &str,
@@ -2435,6 +2484,130 @@ pub fn scene_action_with(ws: &mut Ws, scene: Option<&str>) -> Result<serde_json:
 pub fn scene_action(scene: Option<&str>) -> Result<serde_json::Value, String> {
     let mut ws = Ws::connect()?;
     scene_action_with(&mut ws, scene)
+}
+
+/* ---------------- scene item sources (per-scene visibility) ---------------- */
+
+/// Parse a `GetSceneItemList` response into `[{id, name, enabled}]`
+/// (`sceneItemId`, `sourceName`, `sceneItemEnabled`). Validates obs_ok: a
+/// failed request is an error, never an empty list, and malformed items are
+/// rejected instead of fabricated.
+pub fn scene_sources_from_response(
+    r: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    if !obs_ok(r) {
+        return Err(format!(
+            "GetSceneItemList failed: {}",
+            obs_request_status(r)
+        ));
+    }
+    let items = r
+        .pointer("/responseData/sceneItems")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GetSceneItemList response missing sceneItems".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let id = it
+            .get("sceneItemId")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "scene item missing sceneItemId".to_string())?;
+        let name = it
+            .get("sourceName")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("scene item {id} missing sourceName"))?;
+        let enabled = it
+            .get("sceneItemEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "enabled": enabled,
+        }));
+    }
+    Ok(out)
+}
+
+/// List the items of `scene_name` via `GetSceneItemList`.
+pub fn scene_sources(ws: &mut Ws, scene_name: &str) -> Result<Vec<serde_json::Value>, String> {
+    let scene_name = scene_name.trim();
+    if scene_name.is_empty() {
+        return Err("scene_name must not be empty".into());
+    }
+    let r = obs_req(
+        ws,
+        "GetSceneItemList",
+        serde_json::json!({"sceneName": scene_name}),
+    )?;
+    scene_sources_from_response(&r)
+}
+
+/// Show or hide a scene item in `scene_name` via `SetSceneItemEnabled`.
+pub fn set_source_enabled(
+    ws: &mut Ws,
+    scene_name: &str,
+    item_id: i64,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let scene_name = scene_name.trim();
+    if scene_name.is_empty() {
+        return Err("scene_name must not be empty".into());
+    }
+    if item_id < 0 {
+        return Err(format!("invalid scene item id {item_id}"));
+    }
+    let r = obs_req(
+        ws,
+        "SetSceneItemEnabled",
+        serde_json::json!({
+            "sceneName": scene_name,
+            "sceneItemId": item_id,
+            "sceneItemEnabled": enabled,
+        }),
+    )?;
+    let ok = obs_ok(&r);
+    Ok(serde_json::json!({
+        "ok": ok,
+        "action": "SetSceneItemEnabled",
+        "scene": scene_name,
+        "item_id": item_id,
+        "enabled": enabled,
+        "requestStatus": obs_request_status(&r),
+    }))
+}
+
+/// Current program scene name from `GetSceneList`.
+pub fn current_scene_name(ws: &mut Ws) -> Result<String, String> {
+    let r = obs_req(ws, "GetSceneList", serde_json::json!({}))?;
+    if !obs_ok(&r) {
+        return Err(format!("GetSceneList failed: {}", obs_request_status(&r)));
+    }
+    let name = r
+        .pointer("/responseData/currentProgramSceneName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err("no current program scene".into());
+    }
+    Ok(name)
+}
+
+/// Find a scene item in a [`scene_sources`] list by id -> `(name, enabled)`.
+pub fn find_scene_source(items: &[serde_json::Value], item_id: i64) -> Option<(String, bool)> {
+    for it in items {
+        if it.get("id").and_then(|v| v.as_i64()) == Some(item_id) {
+            let name = it
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let enabled = it.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            return Some((name, enabled));
+        }
+    }
+    None
 }
 
 /* ---------------- recording chapter sidecar ---------------- */
@@ -3718,6 +3891,7 @@ pub fn whisper_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn sha256_vectors() {
@@ -5152,5 +5326,125 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn scene_sources_parsing_maps_items_and_rejects_failures() {
+        let resp = json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {
+                "sceneItems": [
+                    {"sceneItemId": 3, "sourceName": "Display", "sceneItemEnabled": true},
+                    {"sceneItemId": 7, "sourceName": "Webcam", "sceneItemEnabled": false}
+                ]
+            }
+        });
+        let items = scene_sources_from_response(&resp).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                json!({"id": 3, "name": "Display", "enabled": true}),
+                json!({"id": 7, "name": "Webcam", "enabled": false}),
+            ]
+        );
+
+        // Empty scene yields an empty list (not an error).
+        let empty = json!({"requestStatus": {"result": true}, "responseData": {"sceneItems": []}});
+        assert_eq!(
+            scene_sources_from_response(&empty).unwrap(),
+            Vec::<serde_json::Value>::new()
+        );
+
+        // Failed requestStatus is an error (never silently empty).
+        let failed =
+            json!({"requestStatus": {"result": false, "code": 600, "comment": "no scene"}});
+        let err = scene_sources_from_response(&failed).unwrap_err();
+        assert!(err.contains("GetSceneItemList failed"), "{err}");
+
+        // Missing responseData / malformed items are rejected, not fabricated.
+        assert!(scene_sources_from_response(&json!({"requestStatus": {"result": true}})).is_err());
+        let bad_id = json!({
+            "requestStatus": {"result": true},
+            "responseData": {"sceneItems": [{"sourceName": "X"}]}
+        });
+        assert!(scene_sources_from_response(&bad_id)
+            .unwrap_err()
+            .contains("sceneItemId"));
+        let bad_name = json!({
+            "requestStatus": {"result": true},
+            "responseData": {"sceneItems": [{"sceneItemId": 1}]}
+        });
+        assert!(scene_sources_from_response(&bad_name)
+            .unwrap_err()
+            .contains("sourceName"));
+
+        // find_scene_source resolves id -> (name, enabled).
+        let list = items;
+        assert_eq!(
+            find_scene_source(&list, 7),
+            Some(("Webcam".to_string(), false))
+        );
+        assert_eq!(
+            find_scene_source(&list, 3),
+            Some(("Display".to_string(), true))
+        );
+        assert_eq!(find_scene_source(&list, 99), None);
+    }
+
+    #[test]
+    fn parse_max_minutes_bounds() {
+        assert_eq!(parse_max_minutes(None).unwrap(), None);
+        assert_eq!(parse_max_minutes(Some(&json!(null))).unwrap(), None);
+        assert_eq!(parse_max_minutes(Some(&json!(0))).unwrap(), None);
+        assert_eq!(parse_max_minutes(Some(&json!("0"))).unwrap(), None);
+        assert_eq!(parse_max_minutes(Some(&json!(""))).unwrap(), None);
+        assert_eq!(parse_max_minutes(Some(&json!(15))).unwrap(), Some(15));
+        assert_eq!(parse_max_minutes(Some(&json!(30))).unwrap(), Some(30));
+        assert_eq!(parse_max_minutes(Some(&json!("450"))).unwrap(), Some(450));
+        assert_eq!(parse_max_minutes(Some(&json!(480))).unwrap(), Some(480));
+        assert_eq!(AUTO_STOP_MAX_MINUTES, 480);
+
+        for bad in [
+            json!(481),
+            json!("481"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("abc"),
+            json!({}),
+        ] {
+            assert!(
+                parse_max_minutes(Some(&bad)).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+        let err = parse_max_minutes(Some(&json!(481))).unwrap_err();
+        assert!(err.contains("exceeds the maximum"), "{err}");
+        assert!(err.contains("480"), "{err}");
+    }
+
+    #[test]
+    fn remaining_auto_stop_s_countdown_and_expiry() {
+        let t0 = Instant::now();
+        assert_eq!(remaining_auto_stop_s(None, t0), None);
+        let deadline = t0 + Duration::from_secs(90);
+        assert_eq!(remaining_auto_stop_s(Some(deadline), t0), Some(90));
+        assert_eq!(
+            remaining_auto_stop_s(Some(deadline), t0 + Duration::from_millis(500)),
+            Some(90)
+        );
+        assert_eq!(
+            remaining_auto_stop_s(Some(deadline), t0 + Duration::from_secs(89)),
+            Some(1)
+        );
+        assert_eq!(
+            remaining_auto_stop_s(Some(deadline), t0 + Duration::from_millis(89_001)),
+            Some(1)
+        );
+        assert_eq!(remaining_auto_stop_s(Some(deadline), deadline), Some(0));
+        assert_eq!(
+            remaining_auto_stop_s(Some(deadline), deadline + Duration::from_secs(120)),
+            Some(0)
+        );
     }
 }

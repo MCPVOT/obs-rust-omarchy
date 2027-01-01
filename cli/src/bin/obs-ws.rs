@@ -7,15 +7,16 @@
 //! request fails (`requestStatus.result == false`, transport error, bad JSON).
 use obs_rust_cli::{
     apply_profile, audio_inputs, base64, chapter_action_with, clip_action_args, config_get,
-    config_path, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty,
-    expand_tilde, grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error,
-    launcher_path, mako_dnd, obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running,
-    obs_window, obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config,
-    portal_status, record_action_with_demo_force, record_action_with_force, repair_offline_message,
-    repair_portal, repair_session, repair_session_with_portal, resize_obs_window,
-    resolve_capture_input, run_sibling, scene_action_with, spawn_hud, state_dir,
-    state_snapshot_status_offline, state_snapshot_status_with, toggle_input_mute, truncate_chars,
-    truthy_value, window_close, window_move, window_open, zoom_obs_font, Ws,
+    config_path, current_scene_name, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, disk_low,
+    env_nonempty, expand_tilde, find_scene_source, grab_preview_png, hypr_env, hypr_json, ini_get,
+    is_transport_error, launcher_path, mako_dnd, obs_config_dir, obs_ok as ok, obs_pids,
+    obs_req as req, obs_running, obs_window, obs_window_address, obs_ws_addr, obs_ws_config_path,
+    obs_ws_public_config, portal_status, record_action_with_demo_force, record_action_with_force,
+    repair_offline_message, repair_portal, repair_session, repair_session_with_portal,
+    resize_obs_window, resolve_capture_input, run_sibling, scene_action_with, scene_sources,
+    set_source_enabled, spawn_hud, state_dir, state_snapshot_status_offline,
+    state_snapshot_status_with, toggle_input_mute, truncate_chars, truthy_value, window_close,
+    window_move, window_open, zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -265,6 +266,78 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                 }
             }
         },
+        "sources" => {
+            let scene = match args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some(s) => s.to_string(),
+                None => current_scene_name(ws)?,
+            };
+            let items = scene_sources(ws, &scene)?;
+            println!("{}", pretty(&json!(items)));
+            Ok(0)
+        }
+        "source-toggle" => {
+            let mut id: Option<i64> = None;
+            let mut on = false;
+            let mut off = false;
+            for a in args.iter().skip(2) {
+                match a.as_str() {
+                    "--on" => on = true,
+                    "--off" => off = true,
+                    other if other.starts_with("--") => {
+                        eprintln!("obs-ws: unknown source-toggle flag {other}");
+                        return Ok(2);
+                    }
+                    other => {
+                        if id.is_some() {
+                            eprintln!("obs-ws: source-toggle takes at most one item id");
+                            return Ok(2);
+                        }
+                        match other.parse::<i64>() {
+                            Ok(v) if v >= 0 => id = Some(v),
+                            _ => {
+                                eprintln!(
+                                    "obs-ws: source-toggle item id must be a non-negative integer"
+                                );
+                                return Ok(2);
+                            }
+                        }
+                    }
+                }
+            }
+            if on && off {
+                eprintln!("obs-ws: source-toggle --on and --off are mutually exclusive");
+                return Ok(2);
+            }
+            let Some(item_id) = id else {
+                eprintln!("usage: obs-ws source-toggle <item_id> [--on|--off]");
+                return Ok(2);
+            };
+            let scene = current_scene_name(ws)?;
+            let items = scene_sources(ws, &scene)?;
+            let Some((name, current)) = find_scene_source(&items, item_id) else {
+                return Err(format!("scene item {item_id} not found in scene {scene}"));
+            };
+            let enabled = if on {
+                true
+            } else if off {
+                false
+            } else {
+                !current
+            };
+            let mut r = set_source_enabled(ws, &scene, item_id, enabled)?;
+            let detail = format!("{} {name}", if enabled { "Shown" } else { "Hidden" });
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("name".into(), json!(name));
+                obj.insert("detail".into(), json!(detail));
+            }
+            println!("{}", pretty(&r));
+            if ok(&r) {
+                Ok(0)
+            } else {
+                failed("SetSceneItemEnabled", &r);
+                Ok(1)
+            }
+        }
         "mute" => {
             let mut input: Option<String> = None;
             let mut on = false;
@@ -1041,7 +1114,9 @@ ops:
                              args {demo:true} toggles mako DND + demo-dnd.active marker;
                              args {force:true} bypasses the <10 GiB low-disk guard)
   pause                      toggle record pause
-  scene [name]               switch scene (omit arg to list scenes)
+  scene [name]               switch scene (omit arg to list scenes); args {list_sources:true}
+                             lists sources of current/scene arg as [{id,name,enabled}];
+                             args {toggle_item_id:N, enabled?:bool} shows/hides a scene item
   chapter <label>            insert a recording chapter marker
   preview [out.png]          save 960px PNG of program scene (default state dir obs-preview.png)
   window <action> [value]    open|close|move|hud; size small|medium|large|full|+|-; zoom +|-|0|N
@@ -1058,6 +1133,8 @@ examples:
   {op:\"audio\", arg:\"Mic/Aux\", args:{muted:true}}
   {op:\"record\", arg:\"start\"}
   {op:\"scene\", arg:\"Demo\"}
+  {op:\"scene\", args:{list_sources:true}}
+  {op:\"scene\", args:{toggle_item_id:4, enabled:false}}
   {op:\"chapter\", arg:\"intro\"}
   {op:\"window\", args:{action:\"size\", value:\"medium\"}}
   {op:\"window\", arg:\"hud\"}
@@ -1405,6 +1482,92 @@ fn mcp_preview(session: &mut McpSession, path: Option<&str>) -> Result<String, S
     .to_string())
 }
 
+/// `obs_ctl scene` modes: list/switch scenes (default), list sources of a
+/// scene, or show/hide a source item in the current scene.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SceneCtl {
+    Switch {
+        scene: Option<String>,
+    },
+    ListSources {
+        scene: Option<String>,
+    },
+    ToggleSource {
+        item_id: i64,
+        enabled: Option<bool>,
+        name: Option<String>,
+    },
+}
+
+fn parse_scene_ctl(sub: &Value, arg: Option<&str>) -> Result<SceneCtl, String> {
+    let scene_arg = arg_str(sub, "name")
+        .or_else(|| arg_str(sub, "scene"))
+        .or_else(|| arg.map(str::to_string))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if arg_bool(sub, "list_sources") {
+        return Ok(SceneCtl::ListSources { scene: scene_arg });
+    }
+    if let Some(v) = sub.get("toggle_item_id") {
+        let item_id = match v {
+            Value::Number(n) => n.as_i64().filter(|i| *i >= 0),
+            Value::String(s) => s.trim().parse::<i64>().ok().filter(|i| *i >= 0),
+            _ => None,
+        }
+        .ok_or_else(|| "scene toggle_item_id must be a non-negative integer".to_string())?;
+        let enabled = parse_mute_arg(sub, "enabled")?;
+        let name = arg_str(sub, "name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Ok(SceneCtl::ToggleSource {
+            item_id,
+            enabled,
+            name,
+        });
+    }
+    Ok(SceneCtl::Switch { scene: scene_arg })
+}
+
+fn mcp_scene(session: &mut McpSession, sub: &Value, arg: Option<&str>) -> Result<String, String> {
+    match parse_scene_ctl(sub, arg)? {
+        SceneCtl::Switch { scene } => session
+            .with_ws(|ws| scene_action_with(ws, scene.as_deref()))
+            .map(|v| v.to_string()),
+        SceneCtl::ListSources { scene } => session
+            .with_ws(|ws| {
+                let scene = match scene.as_deref() {
+                    Some(s) => s.to_string(),
+                    None => current_scene_name(ws)?,
+                };
+                let items = scene_sources(ws, &scene)?;
+                Ok(json!({"ok": true, "scene": scene, "sources": items}))
+            })
+            .map(|v| v.to_string()),
+        SceneCtl::ToggleSource {
+            item_id,
+            enabled,
+            name,
+        } => session
+            .with_ws(|ws| {
+                let scene = current_scene_name(ws)?;
+                let items = scene_sources(ws, &scene)?;
+                let (listed_name, current) = find_scene_source(&items, item_id)
+                    .ok_or_else(|| format!("scene item {item_id} not found in scene {scene}"))?;
+                let target = enabled.unwrap_or(!current);
+                let name = name.clone().unwrap_or(listed_name);
+                let mut val = set_source_enabled(ws, &scene, item_id, target)?;
+                let detail = format!("{} {name}", if target { "Shown" } else { "Hidden" });
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("scene".into(), json!(scene));
+                    obj.insert("name".into(), json!(name));
+                    obj.insert("detail".into(), json!(detail));
+                }
+                Ok(val)
+            })
+            .map(|v| v.to_string()),
+    }
+}
+
 fn mcp_window(action: &str, value: Option<&str>) -> Result<String, String> {
     let action = action.trim().to_lowercase();
     match action.as_str() {
@@ -1462,14 +1625,7 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
         CtlOp::Pause => session
             .with_ws(|ws| record_action_with_demo_force(ws, "pause", false, false))
             .map(|v| v.to_string()),
-        CtlOp::Scene => {
-            let scene = arg_str(&sub, "name")
-                .or_else(|| arg_str(&sub, "scene"))
-                .or(arg);
-            session
-                .with_ws(|ws| scene_action_with(ws, scene.as_deref()))
-                .map(|v| v.to_string())
-        }
+        CtlOp::Scene => mcp_scene(session, &sub, arg.as_deref()),
         CtlOp::Chapter => {
             let label = arg_str(&sub, "label")
                 .or(arg)
@@ -1663,7 +1819,7 @@ fn mcp_main(full: bool) -> i32 {
 }
 
 const USAGE: &str = "usage: obs-ws [info|list|settings [input]|props [input]|toggle-record|\n\
-       start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|\n\
+       start-record|stop-record|chapter <label>|pause|scene [name]|sources [scene]|source-toggle <item_id> [--on|--off]|mute [input] [--on|--off]|\n\
        req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]";
 
 fn main() {
@@ -1899,6 +2055,99 @@ mod tests {
         let t = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(t.contains("obs_ctl"));
         assert!(r.get("isError").is_none());
+    }
+
+    #[test]
+    fn mcp_scene_ctl_parses_sources_and_toggles() {
+        assert_eq!(
+            parse_scene_ctl(&json!({}), None).unwrap(),
+            SceneCtl::Switch { scene: None }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({}), Some("Demo")).unwrap(),
+            SceneCtl::Switch {
+                scene: Some("Demo".into())
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"name": "Game"}), None).unwrap(),
+            SceneCtl::Switch {
+                scene: Some("Game".into())
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"list_sources": true}), None).unwrap(),
+            SceneCtl::ListSources { scene: None }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"list_sources": "true", "scene": "Demo"}), None).unwrap(),
+            SceneCtl::ListSources {
+                scene: Some("Demo".into())
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"list_sources": true}), Some("Main")).unwrap(),
+            SceneCtl::ListSources {
+                scene: Some("Main".into())
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"toggle_item_id": 4}), None).unwrap(),
+            SceneCtl::ToggleSource {
+                item_id: 4,
+                enabled: None,
+                name: None
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(
+                &json!({"toggle_item_id": "7", "enabled": false, "name": " Webcam "}),
+                None
+            )
+            .unwrap(),
+            SceneCtl::ToggleSource {
+                item_id: 7,
+                enabled: Some(false),
+                name: Some("Webcam".into())
+            }
+        );
+        assert_eq!(
+            parse_scene_ctl(&json!({"toggle_item_id": 1, "enabled": "on"}), None).unwrap(),
+            SceneCtl::ToggleSource {
+                item_id: 1,
+                enabled: Some(true),
+                name: None
+            }
+        );
+
+        for bad in [
+            json!({"toggle_item_id": -1}),
+            json!({"toggle_item_id": "x"}),
+            json!({"toggle_item_id": 1.5}),
+        ] {
+            assert!(parse_scene_ctl(&bad, None).is_err(), "{bad} should fail");
+        }
+        assert!(
+            parse_scene_ctl(&json!({"toggle_item_id": 2, "enabled": {"bad": 1}}), None).is_err()
+        );
+
+        // Validation errors surface through obs_ctl before any websocket connect.
+        let mut session = McpSession::new();
+        let err = mcp_ctl(
+            &mut session,
+            &json!({"op": "scene", "args": {"toggle_item_id": -1}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("non-negative"), "{err}");
+        let err = mcp_ctl(
+            &mut session,
+            &json!({"op": "scene", "args": {"toggle_item_id": 2, "enabled": {"bad": 1}}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("boolean"), "{err}");
+
+        assert!(OBS_HELP.contains("list_sources"));
+        assert!(OBS_HELP.contains("toggle_item_id"));
     }
 
     #[test]

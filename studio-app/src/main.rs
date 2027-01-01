@@ -24,13 +24,14 @@
 use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
     apply_profile, attach_status_telemetry, audio_inputs, base64, base64_encode,
-    chapter_action_with, clip_action_args, confine_to_videos_dir, demo_dnd_apply, demo_dnd_enabled,
-    disk_free_gb, grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req,
-    open_capture_properties, open_videos_folder, portal_status, profile_encoder_telemetry,
-    record_action_with_force, repair_offline_message, repair_portal, repair_session_with_portal,
-    resize_obs_window, run_sibling, scene_action_with, spawn_detached, state_snapshot_offline,
-    state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value, whisper_ready, window_close,
-    window_move, window_open, zoom_obs_font, WsPool,
+    chapter_action_with, clip_action_args, confine_to_videos_dir, current_scene_name,
+    demo_dnd_apply, demo_dnd_enabled, disk_free_gb, find_scene_source, grab_preview_png,
+    is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties, open_videos_folder,
+    parse_max_minutes, portal_status, profile_encoder_telemetry, record_action_with_force,
+    remaining_auto_stop_s, repair_offline_message, repair_portal, repair_session_with_portal,
+    resize_obs_window, run_sibling, scene_action_with, scene_sources, set_source_enabled,
+    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
+    truthy_value, whisper_ready, window_close, window_move, window_open, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -69,11 +70,14 @@ struct EnvCache {
 
 /// Managed app state: one shared persistent obs-websocket pool + 5 s env cache.
 /// Demo DND arming lives in the cross-surface `demo-dnd.active` marker file.
+/// `auto_stop_deadline` is the optional recording max-duration deadline armed
+/// by a `record` action with `max_minutes` (cleared on stop / expiry).
 /// `Arc`-backed so commands can clone it into `spawn_blocking` closures.
 #[derive(Default, Clone)]
 struct AppState {
     ws: Arc<WsPool>,
     env: Arc<Mutex<Option<EnvCache>>>,
+    auto_stop_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 fn needs_dmabuf_workaround(wayland_display: Option<&str>, dmabuf_renderer: Option<&str>) -> bool {
@@ -196,6 +200,147 @@ fn parse_mute_flag(v: &Value) -> Result<Option<bool>, String> {
     }
 }
 
+/// Parsed `source_toggle` payload: which scene item, optional explicit state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceToggle {
+    item_id: i64,
+    name: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn parse_source_toggle(v: &Value) -> Result<SourceToggle, String> {
+    let item_id = match v.get("item_id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|i| *i >= 0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|i| *i >= 0),
+        _ => None,
+    }
+    .ok_or_else(|| "source_toggle requires a non-negative integer `item_id`".to_string())?;
+    let enabled = match v.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => Some(truthy_value(s)),
+        Some(Value::Number(n)) => Some(n.as_i64() == Some(1)),
+        Some(_) => return Err("source_toggle `enabled` must be a boolean".into()),
+    };
+    let name = value_str(v, "name").map(str::to_string);
+    Ok(SourceToggle {
+        item_id,
+        name,
+        enabled,
+    })
+}
+
+/// Human detail for a `source_toggle` result: `Shown <name>` / `Hidden <name>`.
+fn source_toggle_detail(v: &Value) -> String {
+    if let Some(d) = explicit_detail(v) {
+        return d;
+    }
+    let name = value_str(v, "name").unwrap_or("source");
+    match v.get("enabled").and_then(|x| x.as_bool()) {
+        Some(true) => format!("Shown {name}"),
+        Some(false) => format!("Hidden {name}"),
+        None => format!("Toggled {name}"),
+    }
+}
+
+/* ---------------- auto-stop max-duration guard (HUD side) ---------------- */
+
+fn set_auto_stop_deadline(state: &AppState, deadline: Option<Instant>) {
+    let mut guard = state
+        .auto_stop_deadline
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = deadline;
+}
+
+fn auto_stop_deadline(state: &AppState) -> Option<Instant> {
+    *state
+        .auto_stop_deadline
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_auto_stop_if(state: &AppState, deadline: Instant) {
+    let mut guard = state
+        .auto_stop_deadline
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(deadline) {
+        *guard = None;
+    }
+}
+
+/// Arm the auto-stop deadline `minutes` from `now` and return it.
+fn arm_auto_stop_at(state: &AppState, minutes: u64, now: Instant) -> Instant {
+    let deadline = now + Duration::from_secs(minutes.saturating_mul(60));
+    set_auto_stop_deadline(state, Some(deadline));
+    deadline
+}
+
+/// Attach the HUD-only `get_state` fields (`sources`, `auto_stop_remaining_s`).
+fn with_hud_state_extras(
+    mut snapshot: Value,
+    sources: Vec<Value>,
+    remaining: Option<u64>,
+) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("sources".into(), json!(sources));
+        obj.insert("auto_stop_remaining_s".into(), json!(remaining));
+    }
+    snapshot
+}
+
+/// Watcher thread body: 1 s ticks while this exact deadline stays armed and
+/// recording stays active. On expiry it stops recording, syncs `obs-rec.state`
+/// (via the shared record action) and `demo-dnd.active`, then clears the
+/// deadline. A cleared/re-armed deadline (manual stop or `get_state` seeing
+/// `outputActive == false`) makes the watcher exit quietly.
+fn auto_stop_watch(state: AppState, deadline: Instant, tick: Duration) {
+    loop {
+        std::thread::sleep(tick);
+        if auto_stop_deadline(&state) != Some(deadline) {
+            return;
+        }
+        if Instant::now() < deadline {
+            let active = state.ws.with_ws(|ws| {
+                let st = obs_req(ws, "GetRecordStatus", json!({}))?;
+                Ok(st
+                    .pointer("/responseData/outputActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false))
+            });
+            if matches!(active, Ok(false)) {
+                clear_auto_stop_if(&state, deadline);
+                return;
+            }
+            continue;
+        }
+        let stopped = state
+            .ws
+            .with_ws(|ws| record_action_with_force(ws, "stop", false));
+        match stopped {
+            Ok(val) if val.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) => {
+                if let Some(add) = demo_dnd_apply(false, "StopRecord") {
+                    mako_dnd(add);
+                }
+            }
+            _ => {}
+        }
+        clear_auto_stop_if(&state, deadline);
+        return;
+    }
+}
+
+/// Arm the auto-stop deadline and spawn the watcher thread (replaces any
+/// previous deadline; the old watcher exits on its next tick).
+fn arm_auto_stop(state: &AppState, minutes: u64) {
+    let deadline = arm_auto_stop_at(state, minutes, Instant::now());
+    let st = state.clone();
+    let _ = std::thread::Builder::new()
+        .name("auto-stop".into())
+        .spawn(move || auto_stop_watch(st, deadline, Duration::from_secs(1)));
+}
+
 /* ---------------- IPC commands (all async, blocking work off the UI thread) ---------------- */
 
 #[tauri::command]
@@ -203,32 +348,57 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let tel = env_cache(&state);
-        let (snapshot, audio) = match state.ws.with_ws(|ws| {
+        let (snapshot, audio, sources) = match state.ws.with_ws(|ws| {
             let snap = state_snapshot_with_env(ws, tel.portal_stale, tel.tctl_c)?;
             let audio = match audio_inputs(ws) {
                 Ok(a) => a,
                 Err(e) if is_transport_error(&e) => return Err(e),
                 Err(_) => Vec::new(),
             };
-            Ok((snap, audio))
+            let scene = snap
+                .get("current_scene")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sources = if scene.is_empty() {
+                Vec::new()
+            } else {
+                match scene_sources(ws, &scene) {
+                    Ok(list) => list,
+                    Err(e) if is_transport_error(&e) => return Err(e),
+                    Err(_) => Vec::new(),
+                }
+            };
+            Ok((snap, audio, sources))
         }) {
             Ok(v) => v,
             Err(_) => (
                 state_snapshot_offline(tel.portal_stale, tel.tctl_c),
                 Vec::new(),
+                Vec::new(),
             ),
         };
-        attach_status_telemetry(
+        let out = attach_status_telemetry(
             snapshot,
             audio,
             tel.disk_free_gb,
             &tel.profile,
             &tel.encoder,
             tel.whisper_ready,
-        )
+        );
+        let active = out
+            .pointer("/record/outputActive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !active {
+            set_auto_stop_deadline(&state, None);
+        }
+        let remaining = remaining_auto_stop_s(auto_stop_deadline(&state), Instant::now());
+        Ok(with_hud_state_extras(out, sources, remaining))
     })
     .await
-    .map_err(|e| format!("get_state task failed: {e}"))
+    .map_err(|e| format!("get_state task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -603,6 +773,7 @@ fn action_detail(action: &str, payload: &Value, v: &Value) -> String {
         "props" => props_detail(v),
         "zoom" => zoom_detail("", v),
         "clip" => clip_detail(&s("op"), v),
+        "source_toggle" => source_toggle_detail(v),
         "open_path" => open_path_detail(v),
         "apply_profile" => apply_profile_detail(v),
         "open" | "close" | "move" | "open_folder" => simple_detail(action, v),
@@ -712,6 +883,10 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
             let mode = s("mode").unwrap_or_else(|| "toggle".into());
             let demo = demo_dnd_enabled(v);
             let force = parse_bool_flag(v, "force");
+            let max_minutes = match parse_max_minutes(v.get("max_minutes")) {
+                Ok(m) => m,
+                Err(e) => return ActionOutcome::BadRequest(e),
+            };
             match state
                 .ws
                 .with_ws(|ws| record_action_with_force(ws, &mode, force))
@@ -730,6 +905,16 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                         mako_dnd(add);
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("demo_dnd".into(), json!(add));
+                        }
+                    }
+                    if act == "StopRecord" {
+                        set_auto_stop_deadline(state, None);
+                    } else if act == "StartRecord" {
+                        if let Some(minutes) = max_minutes {
+                            arm_auto_stop(state, minutes);
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("auto_stop_minutes".into(), json!(minutes));
+                            }
                         }
                     }
                     let detail = record_detail(&mode, &val);
@@ -762,6 +947,43 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                 )
             }
             None => ActionOutcome::BadRequest("scene requires a non-empty `name`".into()),
+        },
+        "source_toggle" => match parse_source_toggle(v) {
+            Ok(t) => match state.ws.with_ws(|ws| {
+                let scene = current_scene_name(ws)?;
+                let items = scene_sources(ws, &scene)?;
+                let (listed_name, current) =
+                    find_scene_source(&items, t.item_id).ok_or_else(|| {
+                        format!("scene item {} not found in scene {scene}", t.item_id)
+                    })?;
+                let target = t.enabled.unwrap_or(!current);
+                let name = t
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or(listed_name);
+                let mut val = set_source_enabled(ws, &scene, t.item_id, target)?;
+                let detail = format!("{} {name}", if target { "Shown" } else { "Hidden" });
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("scene".into(), json!(scene));
+                    obj.insert("name".into(), json!(name));
+                    obj.insert("enabled".into(), json!(target));
+                    obj.insert("detail".into(), json!(detail));
+                }
+                Ok(val)
+            }) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                    if ok {
+                        let detail = source_toggle_detail(&val);
+                        ActionOutcome::ok_data(detail, val)
+                    } else {
+                        failed_from_value(&val)
+                    }
+                }
+                Err(e) => ActionOutcome::Failed(e),
+            },
+            Err(e) => ActionOutcome::BadRequest(e),
         },
         "chapter" => match s("label").filter(|l| !l.trim().is_empty()) {
             Some(label) => {
@@ -1752,5 +1974,209 @@ mod tests {
             ),
             "Dry run: nvenc would update 0 file(s)"
         );
+    }
+
+    #[test]
+    fn state_includes_sources_and_auto_stop_remaining() {
+        let offline = with_hud_state_extras(
+            attach_status_telemetry(
+                state_snapshot_offline(false, None),
+                Vec::new(),
+                None,
+                "",
+                "none",
+                false,
+            ),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(offline["sources"], json!([]));
+        assert_eq!(offline["auto_stop_remaining_s"], Value::Null);
+
+        let sources = vec![
+            json!({"id": 3, "name": "Display", "enabled": true}),
+            json!({"id": 7, "name": "Webcam", "enabled": false}),
+        ];
+        let active = with_hud_state_extras(
+            attach_status_telemetry(
+                state_snapshot_offline(true, Some(60.0)),
+                Vec::new(),
+                Some(50.0),
+                "HUD_Game",
+                "hevc_ffmpeg_vaapi_tex",
+                true,
+            ),
+            sources.clone(),
+            Some(1800),
+        );
+        assert_eq!(active["sources"], json!(sources));
+        assert_eq!(active["sources"][1]["id"], 7);
+        assert_eq!(active["sources"][1]["enabled"], false);
+        assert_eq!(active["auto_stop_remaining_s"], 1800);
+        assert_eq!(active["reachable"], false);
+        assert!(active["record"].is_object());
+    }
+
+    #[test]
+    fn source_toggle_payload_validation_and_human_detail() {
+        assert_eq!(
+            parse_source_toggle(&json!({"item_id": 3})).unwrap(),
+            SourceToggle {
+                item_id: 3,
+                name: None,
+                enabled: None
+            }
+        );
+        assert_eq!(
+            parse_source_toggle(&json!({"item_id": "7", "name": " Webcam ", "enabled": "off"}))
+                .unwrap(),
+            SourceToggle {
+                item_id: 7,
+                name: Some("Webcam".into()),
+                enabled: Some(false)
+            }
+        );
+        assert_eq!(
+            parse_source_toggle(&json!({"item_id": 1, "enabled": true}))
+                .unwrap()
+                .enabled,
+            Some(true)
+        );
+        assert_eq!(
+            parse_source_toggle(&json!({"item_id": 1, "enabled": 0}))
+                .unwrap()
+                .enabled,
+            Some(false)
+        );
+
+        let state = AppState::default();
+        let bad = |payload: Value, needle: &str| match dispatch_action(&state, &payload) {
+            ActionOutcome::BadRequest(e) => {
+                assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+            }
+            _ => panic!("expected bad request for {payload}"),
+        };
+        bad(json!({"action": "source_toggle"}), "item_id");
+        bad(
+            json!({"action": "source_toggle", "item_id": "nope"}),
+            "item_id",
+        );
+        bad(json!({"action": "source_toggle", "item_id": -1}), "item_id");
+        bad(
+            json!({"action": "source_toggle", "item_id": 3.5}),
+            "item_id",
+        );
+        bad(
+            json!({"action": "source_toggle", "item_id": 3, "enabled": {"bad": 1}}),
+            "must be a boolean",
+        );
+
+        // Human detail + structured data for shown/hidden toggles.
+        assert_eq!(
+            source_toggle_detail(&json!({"name": "Webcam", "enabled": true})),
+            "Shown Webcam"
+        );
+        assert_eq!(
+            source_toggle_detail(&json!({"name": "Webcam", "enabled": false})),
+            "Hidden Webcam"
+        );
+        assert_eq!(
+            source_toggle_detail(&json!({"name": "Webcam", "enabled": true, "detail": "Custom"})),
+            "Custom"
+        );
+        assert_eq!(
+            action_detail(
+                "source_toggle",
+                &json!({"action": "source_toggle", "item_id": 7}),
+                &json!({"ok": true, "name": "Webcam", "enabled": false})
+            ),
+            "Hidden Webcam"
+        );
+        let out = outcome_from_value(
+            "source_toggle",
+            &json!({"action": "source_toggle", "item_id": 7, "name": "Webcam", "enabled": true}),
+            Ok(json!({
+                "ok": true,
+                "action": "SetSceneItemEnabled",
+                "name": "Webcam",
+                "enabled": true,
+                "detail": "Shown Webcam"
+            })),
+        );
+        let resp = action_response(out);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["detail"], "Shown Webcam");
+        assert_eq!(resp["data"]["action"], "SetSceneItemEnabled");
+        assert_eq!(resp["data"]["enabled"], true);
+    }
+
+    #[test]
+    fn record_action_validates_max_minutes_before_touching_obs() {
+        let state = AppState::default();
+        for (payload, needle) in [
+            (
+                json!({"action": "record", "mode": "start", "max_minutes": 481}),
+                "exceeds",
+            ),
+            (
+                json!({"action": "record", "mode": "start", "max_minutes": -5}),
+                "non-negative",
+            ),
+            (
+                json!({"action": "record", "mode": "start", "max_minutes": "abc"}),
+                "non-negative",
+            ),
+            (
+                json!({"action": "record", "mode": "start", "max_minutes": {"bad": 1}}),
+                "non-negative",
+            ),
+        ] {
+            match dispatch_action(&state, &payload) {
+                ActionOutcome::BadRequest(e) => {
+                    assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+                }
+                _ => panic!("expected bad request for {payload}"),
+            }
+        }
+    }
+
+    #[test]
+    fn auto_stop_deadline_arms_counts_down_and_clears() {
+        let state = AppState::default();
+        let t0 = Instant::now();
+        assert_eq!(auto_stop_deadline(&state), None);
+
+        let deadline = arm_auto_stop_at(&state, 30, t0);
+        assert_eq!(deadline, t0 + Duration::from_secs(1800));
+        assert_eq!(auto_stop_deadline(&state), Some(deadline));
+        assert_eq!(
+            remaining_auto_stop_s(auto_stop_deadline(&state), t0),
+            Some(1800)
+        );
+        assert_eq!(
+            remaining_auto_stop_s(auto_stop_deadline(&state), t0 + Duration::from_secs(1799)),
+            Some(1)
+        );
+        assert_eq!(
+            remaining_auto_stop_s(
+                auto_stop_deadline(&state),
+                deadline + Duration::from_secs(1)
+            ),
+            Some(0)
+        );
+
+        // A stale deadline (re-armed) does not clear the newer one.
+        let newer = arm_auto_stop_at(&state, 60, t0);
+        assert_ne!(newer, deadline);
+        clear_auto_stop_if(&state, deadline);
+        assert_eq!(auto_stop_deadline(&state), Some(newer));
+        clear_auto_stop_if(&state, newer);
+        assert_eq!(auto_stop_deadline(&state), None);
+
+        // Manual clear (manual stop / get_state outputActive=false path).
+        arm_auto_stop_at(&state, 15, t0);
+        set_auto_stop_deadline(&state, None);
+        assert_eq!(auto_stop_deadline(&state), None);
+        assert_eq!(remaining_auto_stop_s(auto_stop_deadline(&state), t0), None);
     }
 }
