@@ -15,8 +15,8 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
 - `studio-app/` is a standalone **Tauri v2** native desktop app (`obs-studio-hud`) that embeds
   `studio/index.html` from disk (`frontendDist: "../studio"`, `withGlobalTauri: true`) and
   calls the CLI in-process through `window.__TAURI__.core.invoke` (`get_state`,
-  `get_preview_data_url`, `get_image_data_url`, `get_clips`, `run_action`). It never opens a
-  listening port.
+  `get_preview_data_url`, `get_image_data_url`, `get_chapters_md`, `get_clips`,
+  `run_action`). It never opens a listening port.
 - `obs-ws mcp` is a stdio MCP server with a persistent obs-websocket session — no sockets of
   its own beyond the outbound loopback websocket connection to OBS.
 - Verify: `ss -tlnp` shows no listener owned by `obs-studio-hud`, `obs-ws`, or any helper.
@@ -100,17 +100,21 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
 - **Native Studio HUD**: `studio-app/` (separate crate `obs-studio-hud`) embeds
   `studio/index.html` and exposes Tauri commands `get_state`, `get_preview_data_url`,
   `get_image_data_url` (`{path}` → `data:image/…;base64,…` for png/jpg/jpeg/webp files inside
-  `videos_dir`, ≤ 12 MiB), `get_clips`, and `run_action` (`record` incl. `mode`/`demo`,
+  `videos_dir`, ≤ 12 MiB), `get_chapters_md` (`{path}` → UTF-8 text of a `.md` file inside
+  `videos_dir`, ≤ 256 KiB, rendered with `textContent` in the inline monospace `<pre>`
+  chapters panel), `get_clips`, and `run_action` (`record` incl. `mode`/`demo`,
   `pause`, `scene`, `chapter`, `mute` incl. `input`/`muted`, `repair`, `props`, `open`,
   `close`, `move`, `size`, `zoom` — blocked while recording because it restarts OBS — `clip`,
   `open_path` (confined to `videos_dir`), `apply_profile` (`preset`, `dry_run`), and
   `open_folder`). Clip `run_action` receipts carry `data` with `output`, `sheet_png`,
   `web_mp4`, `chapters_md`, `vertical_mp4` and `srt` so the HUD can offer VIEW SHEET /
-  OPEN OUTPUT. `get_state` includes `disk_free_gb`/`disk_low`, `audio`, `whisper_ready`,
-  `profile`/`encoder`, `portal_stale` and `tctl_c`. A persistent WS session and 5 s env cache
-  keep 2 s polling cheap. On Wayland it sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before Tauri
-  initialises unless already set (AMD Mesa blank-render guard). `studio-app` depends on
-  `cli/`; `cli/` never depends on Tauri/GTK/WebKit.
+  VIEW CHAPTERS / OPEN OUTPUT. `get_state` includes `disk_free_gb`/`disk_low`, `audio`,
+  `whisper_ready`, `profile`/`encoder`, `portal_stale`, `tctl_c` and `clip_progress`
+  (`{active, op, path, elapsed_s}` while `obs-clip` runs, driving the clip-row
+  `clipping…` busy state even for MCP/Hermes-started clips). A persistent WS session and 5 s
+  env cache keep 2 s polling cheap. On Wayland it sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`
+  before Tauri initialises unless already set (AMD Mesa blank-render guard). `studio-app`
+  depends on `cli/`; `cli/` never depends on Tauri/GTK/WebKit.
 - **Post-production**: `obs-clip` wraps FFmpeg/VAAPI (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions`)
   with a CPU-package thermal gate (`thermal_guard_c` in `config.toml`, default 87 °C; refuses
   heavy transcodes within 2 °C — enforced for `web`, `vertical`, `blur`, `sheet`,

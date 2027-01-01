@@ -9,7 +9,7 @@ without leaking machine-local config into git.
 |---|---|---|
 | **Public repo** (`obs-rust-omarchy`) | Git (MIT / CC BY-SA 4.0) | Hardware-neutral Rust CLI (`cli/`), Cyan HUD theme, encoder presets, Omarchy bar widget (`omarchy-plugin/mcpvot.obs-rust/`), Hermes plugin & skill, AI customization guides |
 | **User config** (`~/.config/obs-rust-omarchy/config.toml`) | Local only (untracked) | Machine monitors, preferred capture source, AppImage path, output directory, thermal cap (`thermal_guard_c`, enforced by `obs-clip`), whisper binary/model, custom studio presets |
-| **Runtime state** (`${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`) | Local only (untracked) | `obs-rec.state` (watched by the Omarchy bar widget; written only by `obs-rec` — HUD/MCP toggles do not update it), `active-chapters.json` (live markers while recording, finalized on stop), `obs-rust.log`, `obs-preview.png` |
+| **Runtime state** (`${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`) | Local only (untracked) | `obs-rec.state` (watched by the Omarchy bar widget; written on every successful record start/stop via `record_action_with` — `obs-rec`, `obs-ws`, HUD and MCP all sync it; failed starts never write `rec`), `active-chapters.json` (live markers while recording, finalized on stop), `obs-rust.log`, `obs-preview.png` |
 | **OBS secrets** (`~/.config/obs-studio-rust/plugin_config/obs-websocket/config.json`) | Local only (0600) | Localhost obs-websocket password — read only by the local Rust CLI, never logged or printed (`doctor` reports `password_set` only; input settings redact secret keys) |
 
 ## Skill responsibilities

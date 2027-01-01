@@ -80,8 +80,9 @@
 1. Start the game or demo scene (`obs-ws scene "Demo"`).
 2. `F1` (global start — fires even while the game has focus) or `SUPER+ALT+O` (toggle); or Omarchy bar widget `○ OBS` → `● REC`, or native HUD `R`. Toast confirms.
    Every record start/stop path (`record_action_with`: `obs-rec`, `obs-ws`, MCP, HUD) writes
-   `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state`, which the bar widget
-   watches, so the widget stays in sync across surfaces. Enable Demo DND with
+   `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state` on success only, which
+   the bar widget watches, so the widget stays in sync across surfaces (a failed start leaves
+   the file unchanged — never flips to `rec`). Enable Demo DND with
    `obs-rec --demo`, `[demo] dnd_on_record = true`, or the HUD **DEMO DND** checkbox — the
    CLI uses `omarchy-shell notifications setDnd on` first, then `makoctl`, then `dunstctl`
    (on Omarchy 4.6 `makoctl` is not installed; Quickshell is the notification daemon), and
@@ -105,7 +106,11 @@
    H.264 MP4 + contact sheet + rebased `chapters.md`. Add local subtitles with
    `obs-clip captions <clip.mkv>` (or `--burn`); `captions` is always thermally gated
    before local whisper starts, with or without `--burn`. In the HUD, the last-output bar offers
-   **VIEW SHEET** (contact-sheet QA lightbox, `Esc` closes) and **OPEN OUTPUT** (`open_path`).
+   **VIEW SHEET** (contact-sheet QA lightbox, `Esc` closes), **VIEW CHAPTERS** (inline
+   monospace `chapters.md` panel loaded via `get_chapters_md` — also opens automatically when a
+   bundle/autocut receipt carries `chapters_md`) and **OPEN OUTPUT** (`open_path`). While a
+   long bundle/clip runs, its clip row shows `clipping… OP · Ns` with elapsed seconds instead
+   of a silent list.
 
 ## D. Tune things (no rebuild)
 

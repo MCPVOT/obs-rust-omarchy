@@ -214,6 +214,12 @@ input[type=checkbox]:disabled{opacity:.4;cursor:not-allowed}
 .cliprow .meta{display:flex;flex-direction:column;gap:2px;min-width:0}
 .cliprow .name{font-size:11.5px;color:var(--ink);word-break:break-all}
 .cliprow .sub{font-size:10px;color:var(--faint)}
+.cliprow.busy{border-color:var(--cyan);box-shadow:inset 0 0 0 1px rgba(56,232,242,.18)}
+.cliprow .clipstatus{color:var(--cyan);letter-spacing:.08em;text-transform:uppercase;font-size:9.5px}
+.cliprow .clipstatus::before{content:"● ";color:var(--cyan);animation:hudpulse 1.1s ease-in-out infinite}
+.chapters-panel{margin-top:8px}
+.chapters-panel .f{flex:1 1 160px;min-width:0;font-size:10.5px;color:var(--ink);word-break:break-all}
+.chapters-panel .chapters-text{max-height:220px;white-space:pre-wrap;word-break:break-word;color:var(--ink)}
 .clipdrawer{
   display:flex;flex-direction:column;gap:8px;
   background:var(--panel2);border:1px solid var(--line2);border-left:2px solid var(--cyan);
@@ -438,7 +444,18 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
           <span class="k">LAST OUTPUT</span>
           <span class="f" id="lastOutName">—</span>
           <button id="btnViewSheet" class="primary compact" onclick="viewLastSheet()" title="Preview the contact sheet inside the HUD">VIEW SHEET</button>
+          <button id="btnViewChapters" class="compact" onclick="openLastChapters()" title="View chapters.md inside the HUD">VIEW CHAPTERS</button>
           <button id="btnOpenOutput" class="compact" onclick="openLastOutput()" title="Open the exported file with xdg-open">OPEN OUTPUT</button>
+        </div>
+        <div class="clipdrawer chapters-panel" id="chaptersPanel" hidden>
+          <div class="row">
+            <span class="dlabel">CHAPTERS.MD</span>
+            <span class="f" id="chaptersName">—</span>
+            <span class="grow"></span>
+            <button class="compact" onclick="openLastChapters()" title="Reload chapters.md from disk">RELOAD</button>
+            <button class="compact" onclick="hideChapters()" title="Hide the chapters viewer">× HIDE</button>
+          </div>
+          <pre class="code chapters-text" id="chaptersText"></pre>
         </div>
         <details class="actlog" id="actionLogWrap">
           <summary>Recent Log <span class="hint" id="actionLogCount">0</span></summary>
@@ -487,8 +504,8 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',dndSupported:true,dndActive:false};
-const lastOut={sheet:'',output:'',label:''};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',dndSupported:true,dndActive:false,clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
+const lastOut={sheet:'',output:'',label:'',chapters:''};
 let lbPath='';
 const actionLog=[];
 const ACTION_LOG_MAX=5;
@@ -650,6 +667,7 @@ function requireIpc(){
 async function apiState(){ return await requireIpc()('get_state'); }
 async function apiClips(){ return await requireIpc()('get_clips'); }
 async function apiImage(path){ return await requireIpc()('get_image_data_url',{path}); }
+async function apiChapters(path){ return await requireIpc()('get_chapters_md',{path}); }
 async function apiAction(payload){ return await requireIpc()('run_action',{payload}); }
 async function act(action,extra={},opts={}){
   try{
@@ -712,13 +730,36 @@ function openLightboxFile(){
 function renderLastOutput(){
   const bar=document.getElementById('lastOut');
   if(!bar) return;
-  if(!lastOut.output&&!lastOut.sheet){ bar.hidden=true; return; }
+  if(!lastOut.output&&!lastOut.sheet&&!lastOut.chapters){ bar.hidden=true; return; }
   document.getElementById('lastOutName').textContent=lastOut.label||'—';
   setBtn(document.getElementById('btnViewSheet'), !lastOut.sheet,
     'No contact sheet for this output','Preview the contact sheet inside the HUD');
+  setBtn(document.getElementById('btnViewChapters'), !lastOut.chapters,
+    'No chapters.md for this output','View chapters.md inside the HUD');
   setBtn(document.getElementById('btnOpenOutput'), !lastOut.output,
     'No output file yet','Open the exported file with xdg-open');
   bar.hidden=false;
+}
+async function loadChapters(path){
+  if(!path){ toast('No chapters.md for this output',true); return; }
+  try{
+    const text=await apiChapters(path);
+    const pre=document.getElementById('chaptersText');
+    // Never innerHTML file content: plain text in a monospace <pre>.
+    pre.textContent=(typeof text==='string')?text:String(text==null?'':text);
+    document.getElementById('chaptersName').textContent=basename(path);
+    document.getElementById('chaptersPanel').hidden=false;
+  }catch(e){
+    toast('Chapters failed: '+cleanDetail(e&&e.message?e.message:String(e),'cannot read chapters.md'),true);
+  }
+}
+function openLastChapters(){
+  if(!lastOut.chapters){ toast('No chapters.md yet — run BUNDLE or AUTOCUT',true); return; }
+  loadChapters(lastOut.chapters);
+}
+function hideChapters(){
+  const p=document.getElementById('chaptersPanel');
+  if(p) p.hidden=true;
 }
 function rememberClipOutput(j){
   const d=(j&&j.data)||null;
@@ -733,11 +774,15 @@ function rememberClipOutput(j){
   const output=pick('output','web_mp4','vertical_mp4','srt','chapters_md');
   const sheetKey=pick('sheet_png');
   const sheet=sheetKey||(/\.(png|jpe?g|webp)$/i.test(output)?output:'');
-  if(!output&&!sheet) return;
+  const chapters=pick('chapters_md');
+  if(!output&&!sheet&&!chapters) return;
   lastOut.sheet=sheet;
   lastOut.output=output||sheet;
-  lastOut.label=basename(lastOut.output||lastOut.sheet);
+  lastOut.chapters=chapters;
+  lastOut.label=basename(lastOut.output||lastOut.sheet||lastOut.chapters);
   renderLastOutput();
+  // A bundle/autocut receipt carries chapters_md: show the file inline.
+  if(chapters) loadChapters(chapters);
 }
 function viewLastSheet(){
   if(!lastOut.sheet){ toast('No contact sheet yet — run SHEET QA or BUNDLE',true); return; }
@@ -765,7 +810,46 @@ function toggleRecord(){
   const maxMin=maxEl?Math.max(0,Number(maxEl.value)||0):0;
   act('record',{mode:'toggle',demo:dnd,max_minutes:maxMin});
 }
+function clipBusyText(op,seconds){
+  const base='clipping…';
+  const name=String(op||'').trim().toUpperCase();
+  const s=Math.max(0,Math.floor(Number(seconds)||0));
+  return name?(base+' '+name+' · '+s+'s'):(base+' · '+s+'s');
+}
+function parseClipProgress(p){
+  if(!p||typeof p!=='object'||p.active!==true) return {active:false,op:'',path:'',elapsed_s:0};
+  return {
+    active:true,
+    op:String(p.op||''),
+    path:String(p.path||''),
+    elapsed_s:Math.max(0,Math.floor(Number(p.elapsed_s)||0))
+  };
+}
+function clipPathMatches(rowPath,activePath){
+  if(!rowPath||!activePath) return false;
+  if(rowPath===activePath) return true;
+  return basename(rowPath)===basename(activePath);
+}
+function setClipRowBusy(row,busy,text){
+  if(!row) return;
+  row.classList.toggle('busy',!!busy);
+  if(busy) row.setAttribute('aria-busy','true');
+  else row.removeAttribute('aria-busy');
+  const st=row.querySelector('.clipstatus');
+  if(st){
+    st.hidden=!busy;
+    st.textContent=busy?(text||'clipping…'):'';
+  }
+}
+function applyClipProgress(p){
+  const prog=parseClipProgress(p);
+  document.querySelectorAll('#clipList .cliprow').forEach(row=>{
+    const busy=prog.active&&clipPathMatches(String(row.dataset.path||''),prog.path);
+    setClipRowBusy(row,busy,clipBusyText(prog.op,prog.elapsed_s));
+  });
+}
 let clipBusy=false;
+let clipLocal=null;
 async function runClip(btn,payload,label){
   if(clipBusy) return;
   clipBusy=true;
@@ -775,6 +859,14 @@ async function runClip(btn,payload,label){
   btn.classList.add('working');
   btn.textContent=label+' …';
   toast(label+' running (GPU)…');
+  const startedAt=Date.now();
+  const local={active:true,op:String(payload.op||''),path:String(payload.path||''),elapsed_s:0};
+  clipLocal=local;
+  applyClipProgress(local);
+  const busyTick=setInterval(()=>{
+    local.elapsed_s=Math.floor((Date.now()-startedAt)/1000);
+    applyClipProgress(local);
+  },1000);
   try{
     const j=await apiAction({action:'clip',...payload});
     if(!j||j.ok===false) toast(cleanDetail((j&&(j.error||j.detail))||'', label+' failed'),true);
@@ -786,7 +878,11 @@ async function runClip(btn,payload,label){
   }catch(e){
     toast('Request error: '+cleanDetail(e&&e.message?e.message:String(e), label+' failed'),true);
   }finally{
+    clearInterval(busyTick);
     clipBusy=false;
+    clipLocal=null;
+    lastState.clipProgress={active:false,op:'',path:'',elapsed_s:0};
+    applyClipProgress(lastState.clipProgress);
     btn.classList.remove('working');
     btn.textContent=old;
     all().forEach(b=>b.disabled=false);
@@ -959,6 +1055,10 @@ async function refreshState(){
     lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
     lastState.dndSupported=d.dnd_supported!==false;
     lastState.dndActive=d.dnd_active===true;
+    if(!clipLocal){
+      lastState.clipProgress=parseClipProgress(d.clip_progress);
+      applyClipProgress(lastState.clipProgress);
+    }
     applyControls(lastState);
 
     const led=document.getElementById('recLed');
@@ -1158,9 +1258,11 @@ async function refreshClips(){
       item.className='clipitem';
       const r=document.createElement('div');
       r.className='cliprow';
-      r.innerHTML=`<div class="meta"><div class="name"></div><div class="sub"></div></div><div class="row"></div>`;
+      r.dataset.path=c.path||'';
+      // Static row skeleton only (no file content); names/sub text use textContent.
+      r.innerHTML=`<div class="meta"><div class="name"></div><div class="sub"></div><div class="sub clipstatus" role="status" aria-live="polite" hidden></div></div><div class="row"></div>`;
       r.querySelector('.name').textContent=c.name;
-      r.querySelector('.sub').textContent=`${fmtBytes(c.size)} · ${c.modified||''}`;
+      r.querySelector('.sub:not(.clipstatus)').textContent=`${fmtBytes(c.size)} · ${c.modified||''}`;
       const btns=r.querySelector('.row');
       const isImg=/\.(png|jpe?g|webp)$/i.test(c.name||c.path||'');
       if(isImg){
@@ -1272,6 +1374,7 @@ async function refreshClips(){
       item.appendChild(blurDrawer);
       list.appendChild(item);
     });
+    applyClipProgress(clipLocal||lastState.clipProgress);
   }catch(_){}
 }
 

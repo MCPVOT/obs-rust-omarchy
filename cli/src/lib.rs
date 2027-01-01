@@ -2362,6 +2362,26 @@ pub fn write_rec_state(value: &str) {
     write_rec_state_in(&state_dir(), value);
 }
 
+/// Sync `<dir>/obs-rec.state` from a record-transition result. This is the
+/// single write point shared by every surface (obs-rec, obs-ws start/stop,
+/// HUD `record`, MCP `obs_ctl record`). Only a successful `StartRecord` /
+/// `StopRecord` changes the file; a failed request (or pause) leaves the
+/// previous value untouched so a failed start can never flip the bar widget
+/// to `rec`. Returns the value written, if any.
+pub fn sync_rec_state_in(dir: &Path, action: &str, ok: bool) -> Option<&'static str> {
+    if !ok {
+        return None;
+    }
+    let value = rec_state_for_action(action)?;
+    write_rec_state_in(dir, value);
+    Some(value)
+}
+
+/// [`sync_rec_state_in`] against the live state dir.
+pub fn sync_rec_state(action: &str, ok: bool) -> Option<&'static str> {
+    sync_rec_state_in(&state_dir(), action, ok)
+}
+
 /* ---------------- recording auto-stop guard ---------------- */
 
 /// Hard cap for `max_minutes` / `--max-minutes` (8 hours).
@@ -2520,11 +2540,9 @@ pub fn record_action_with_force(
         "outputPath": output_path,
         "requestStatus": obs_request_status(&r),
     });
-    if ok {
-        if let Some(state_value) = rec_state_for_action(ty) {
-            write_rec_state(state_value);
-        }
-    }
+    // Single obs-rec.state write point for every record surface; only a
+    // successful StartRecord/StopRecord updates it (failed start = no write).
+    sync_rec_state(ty, ok);
     if ok && ty == "StartRecord" {
         match reset_active_chapters() {
             Ok(p) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
@@ -4942,6 +4960,78 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             "idle\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rec_state_sync_start_stop_and_failed_start() {
+        let dir = std::env::temp_dir().join(format!("obs-rec-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = || std::fs::read_to_string(dir.join("obs-rec.state")).unwrap();
+
+        // Successful start writes "rec\n" (creating the state dir).
+        assert_eq!(sync_rec_state_in(&dir, "StartRecord", true), Some("rec"));
+        assert_eq!(state(), "rec\n");
+
+        // Successful stop writes "idle\n".
+        assert_eq!(sync_rec_state_in(&dir, "StopRecord", true), Some("idle"));
+        assert_eq!(state(), "idle\n");
+
+        // Failed start must NOT write "rec": state stays "idle".
+        assert_eq!(sync_rec_state_in(&dir, "StartRecord", false), None);
+        assert_eq!(state(), "idle\n");
+
+        // A failed start while already recording must keep "rec".
+        assert_eq!(sync_rec_state_in(&dir, "StartRecord", true), Some("rec"));
+        assert_eq!(sync_rec_state_in(&dir, "StartRecord", false), None);
+        assert_eq!(state(), "rec\n");
+
+        // Failed stop keeps "rec"; pause / unknown actions never touch it.
+        assert_eq!(sync_rec_state_in(&dir, "StopRecord", false), None);
+        assert_eq!(state(), "rec\n");
+        assert_eq!(sync_rec_state_in(&dir, "ToggleRecordPause", true), None);
+        assert_eq!(sync_rec_state_in(&dir, "bogus", true), None);
+        assert_eq!(state(), "rec\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chapters_md_confinement_allows_only_markdown_in_videos_dir() {
+        let base =
+            std::env::temp_dir().join(format!("obs-chapters-confine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("videos");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(videos.join("clip-chapters.md"), "# Chapters\n").unwrap();
+        std::fs::write(videos.join("notes.txt"), "nope").unwrap();
+        std::fs::write(base.join("escape.md"), "# escape\n").unwrap();
+
+        // The HUD chapters viewer confines to videos_dir with the md extension.
+        let ok = confine_to_videos_dir_in(
+            &videos,
+            &videos.join("clip-chapters.md").display().to_string(),
+            &["md"],
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            std::fs::canonicalize(videos.join("clip-chapters.md")).unwrap()
+        );
+        let err = confine_to_videos_dir_in(
+            &videos,
+            &videos.join("notes.txt").display().to_string(),
+            &["md"],
+        )
+        .unwrap_err();
+        assert!(err.contains("extension not allowed"), "{err}");
+        let err = confine_to_videos_dir_in(
+            &videos,
+            &base.join("escape.md").display().to_string(),
+            &["md"],
+        )
+        .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

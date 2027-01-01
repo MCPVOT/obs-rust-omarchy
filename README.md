@@ -147,8 +147,12 @@ contact-sheet lightbox.
   is closed; runs `apply_profile {preset:"vaapi-hevc"}`), GPU clip exports
   (`AUTO-CUT`/`BUNDLE`/`CAPTIONS`/`REMUX MP4`/`WEB 1080P`/`9:16 VERTICAL`/`SHEET QA`) with
   inline **TRIM** and **BLUR** drawers, a **Contact-Sheet QA lightbox** (`VIEW SHEET` /
-  `OPEN FILE` / `× CLOSE`, `Esc`), a last-output bar with **OPEN OUTPUT** (`open_path`),
-  `OPEN FOLDER`, whisper readiness pill, zoom-while-recording guard and keyboard shortcuts.
+  `OPEN FILE` / `× CLOSE`, `Esc`), a last-output bar with **VIEW CHAPTERS** (inline monospace
+  `chapters.md` panel via the confined `get_chapters_md` IPC command, `textContent` only,
+  auto-opened on bundle/autocut receipts) and **OPEN OUTPUT** (`open_path`), clip rows that
+  show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
+  `get_state.clip_progress` for MCP-started clips), `OPEN FOLDER`, whisper readiness pill,
+  zoom-while-recording guard and keyboard shortcuts.
   Build locally yourself (`cargo build --release --manifest-path studio-app/Cargo.toml` once
   `webkit2gtk-4.1` is installed; Wayland AMD DMABUF guard built in).
 - `config.example.toml` — local `~/.config/obs-rust-omarchy/config.toml` template so personal

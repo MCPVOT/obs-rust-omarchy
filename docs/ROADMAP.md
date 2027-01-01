@@ -46,6 +46,18 @@
   inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `Esc`),
   last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND cleanup, offline repair,
   zoom-while-recording guard, whisper pill, busy feedback and keyboard shortcuts.
+- **HUD inline chapters.md viewer + clip-row progress**: clip/bundle receipts carrying
+  `chapters_md` load the file's text through the `get_chapters_md` Tauri IPC command
+  (confined `.md` inside `videos_dir`, ≤ 256 KiB, UTF-8) into an inline monospace `<pre>`
+  panel with `VIEW CHAPTERS` / `RELOAD` / `× HIDE`; content is set with `textContent`
+  only (never `innerHTML`). Long `obs-clip` bundles show a busy `clipping… OP · Ns` status
+  in the matching clip row (elapsed ticker on click plus backend `clip_progress` from
+  `get_state`, so MCP/Hermes-started clips also show progress); unit-tested without OBS.
+- **Bar widget state sync on every record surface**: `record_action_with` is the single
+  `obs-rec.state` write point for `obs-rec`, `obs-ws start-record`/`stop-record`, the HUD
+  `record` toggle and MCP `obs_ctl record` (CLI/MCP/HUD all sync the Omarchy indicator);
+  only a successful `StartRecord`/`StopRecord` writes (`rec`/`idle`), so a failed start
+  leaves the file unchanged (unit-tested).
 - **Omarchy plugin packaged**: `omarchy-plugin/mcpvot.obs-rust/` (and the standalone
   `MCPVOT/omarchy-obs-rust` repo) — Quickshell bar widget (`○ OBS` / `● REC`; left record,
   middle `obs-ws repair`, right Studio HUD; zero timers; watches `obs-rec.state` via
@@ -65,12 +77,8 @@
 2. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
    change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be an integer; string
    names land as 0 → "No usable encoding profile found").
-3. **HUD follow-ups**: clip-row progress/streaming feedback for very long bundles, inline
-   `chapters.md` viewer, and keep the Tauri IPC schema in lockstep with `cli/` tests.
-4. **Bar widget state sync**: have `obs-ws`/the HUD update `obs-rec.state` too, so the
-   Omarchy indicator follows HUD/MCP record toggles (today only `obs-rec` writes it).
-5. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
+3. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
    (preview off during gameplay, bitrate 30–40 M, keyint, VRR check); tune from data.
-6. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs
+4. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs
    from obs-studio-libs), start upstreaming UI/UX fixes (theme var validation for the
    toggle_border trap, portal app-id registration warning, memory-leaks=2 at exit).

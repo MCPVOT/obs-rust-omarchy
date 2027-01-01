@@ -42,25 +42,31 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   `config.example.toml`; `thermal_guard_c` is enforced by `obs-clip`, optional
   `whisper_bin`/`whisper_model`). Never commit personal paths, usernames, or private presets.
 - **Runtime state:** `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`
-  (`obs-rec.state` — written only by `obs-rec`; `active-chapters.json` — live markers,
-  finalized to `<stem>.chapters.json` on stop; `obs-rust.log`; `obs-preview.png`).
+  (`obs-rec.state` — written on every successful record start/stop via `record_action_with`
+  from `obs-rec`, `obs-ws`, HUD and MCP; failed starts never write `rec`; `active-chapters.json`
+  — live markers, finalized to `<stem>.chapters.json` on stop; `obs-rust.log`;
+  `obs-preview.png`).
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
   - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
   - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
   - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0` (`SUPER+ALT+=/-/0`), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
   zero-port desktop app using direct in-process Rust IPC (`get_state`, `get_preview_data_url`,
-  `get_image_data_url({path})`, `get_clips`, `run_action`; `run_action` covers record/pause/
-  scene/chapter/mute/repair/props/open/close/move/size/zoom/clip/open_path/apply_profile/
-  open_folder). Features: live preview S/M/L/WIDE, Audio Mixer mute buttons, Disk chip +
-  low-disk REC guard, Profile/Encoder badge + 1-click **FIX VAAPI** (only enabled while OBS
-  is closed), amber **REC DIR !** chip when `record_dir_ok` is false, inline TRIM/BLUR
-  drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `× CLOSE`, `Esc`),
-  last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND checkbox (disabled when
-  `dnd_supported` is false), offline repair, zoom-while-recording guard, whisper readiness
-  pill. Layout fits 1100×863: styled select/checkbox, 2 compact transport rows, PREVIEW
-  S/M/L/WIDE tags and a shortcut hint (`R record · P pause · 1–4 window size · +/− zoom`).
-  `get_state` also exposes `record_dir`, `record_dir_ok`, `dnd_supported`, `dnd_active`.
+  `get_image_data_url({path})`, `get_chapters_md({path})`, `get_clips`, `run_action`;
+  `run_action` covers record/pause/scene/chapter/mute/repair/props/open/close/move/size/zoom/
+  clip/open_path/apply_profile/open_folder). Features: live preview S/M/L/WIDE, Audio Mixer
+  mute buttons, Disk chip + low-disk REC guard, Profile/Encoder badge + 1-click **FIX VAAPI**
+  (only enabled while OBS is closed), amber **REC DIR !** chip when `record_dir_ok` is false,
+  inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `× CLOSE`,
+  `Esc`), last-output bar with **VIEW CHAPTERS** (inline monospace `<pre>` from
+  `get_chapters_md`, confined `.md` in `videos_dir`, ≤ 256 KiB, `textContent` only,
+  auto-opened when a receipt carries `chapters_md`) and `OPEN OUTPUT` (`open_path`), clip-row
+  `clipping… OP · Ns` busy/progress state for long bundles (elapsed ticker + `clip_progress`
+  from `get_state`), Demo DND checkbox (disabled when `dnd_supported` is false), offline
+  repair, zoom-while-recording guard, whisper readiness pill. Layout fits 1100×863: styled
+  select/checkbox, 2 compact transport rows, PREVIEW S/M/L/WIDE tags and a shortcut hint
+  (`R record · P pause · 1–4 window size · +/− zoom`). `get_state` also exposes `record_dir`,
+  `record_dir_ok`, `dnd_supported`, `dnd_active`, `clip_progress`.
   Build: `cargo build --release --manifest-path studio-app/Cargo.toml`.
 - **Lean Rust MCP server (`obs-ws mcp`):** 2 compact tools by default (`obs_ctl` + `obs_help`,
   persistent localhost WebSocket, compact JSON) for minimal token overhead across Hermes,
@@ -158,9 +164,10 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   while recording (HUD + CLI/MCP) because it destroys a live take. Change text scale between takes.
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns
   red, and the HUD warns/blocks REC when `disk_low` is true — free space before a long take.
-- **`obs-rec.state` sync:** only `obs-rec` writes it (the bar widget watches it). Recording
-  toggled from the HUD or MCP does not update the file, so the widget dot can lag until the
-  next `obs-rec` toggle. Live chapters live in `active-chapters.json` and move to
+- **`obs-rec.state` sync:** every record surface writes it through `record_action_with`
+  (`obs-rec`, `obs-ws start-record`/`stop-record`, HUD, MCP) so the Omarchy bar widget
+  follows HUD/MCP toggles; only successful starts/stops write (`rec`/`idle`) — a failed start
+  leaves the file unchanged. Live chapters live in `active-chapters.json` and move to
   `<stem>.chapters.json` on stop.
 - **PipeWire restarts drop ScreenCast sessions** — re-pick the monitor in the portal dialog.
 - **Never set `hyprbars:no_bar` on OBS** — under Wayland it strips window controls.

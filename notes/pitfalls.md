@@ -41,10 +41,13 @@
   `redacted_settings_keys`. Never assume a raw token will be printed; never paste secrets
   into issues. `doctor` is also read-only: it detects a stale portal but never restarts
   it — `obs-ws repair` is the action.
-- **`obs-rec.state` is synced across surfaces** — `record_action_with` writes
-  `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state` on every successful
-  record start/stop from the CLI, MCP and the HUD, and the Omarchy bar widget watches that
-  file. Still query `obs-ws req GetRecordStatus` for live truth if a request may have raced.
+- **`obs-rec.state` is synced across surfaces** — `record_action_with` is the single write
+  point for `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state`, writing
+  `rec`/`idle` on every successful record start/stop from the CLI (`obs-rec`,
+  `obs-ws start-record`/`stop-record`), MCP and the HUD, and the Omarchy bar widget watches
+  that file. Only `ok:true` writes (`sync_rec_state`), so a failed start never flips the
+  widget to `rec` — the previous value is left untouched. Still query
+  `obs-ws req GetRecordStatus` for live truth if a request may have raced.
 - **Demo DND never clobbers user DND** — demo start arms DND and creates
   `<state_dir>/demo-dnd.active`; a stop pulls DND only when that marker exists, so a
   user-enabled do-not-disturb survives a non-demo recording stop. `obs-rec`, `obs-ws`/MCP

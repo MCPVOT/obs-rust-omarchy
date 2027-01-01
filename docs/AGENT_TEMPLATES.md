@@ -49,8 +49,9 @@ Goal: add <feature> as an Omarchy-friendly helper: a subcommand in the 100% Rust
 no shell scripts) or a Quickshell widget under omarchy-plugin/, one Hyprland bind in
 ~/.config/hypr/bindings.lua (do not touch existing SUPER+ALT+O/K/M/SHIFT+O/=/-/0 and the global F1/F2 record keys),
 optional row in ~/.config/omarchy/extensions/omarchy-menu.jsonc.
-Use obs-ws for state (GetRecordStatus/GetStats; remember obs-rec.state is written only by
-obs-rec and live chapters live in active-chapters.json), notifications via notify-send or
+Use obs-ws for state (GetRecordStatus/GetStats; record_action_with syncs obs-rec.state on
+every successful start/stop from obs-rec, obs-ws, HUD and MCP — failed starts never write rec
+— and live chapters live in active-chapters.json), notifications via notify-send or
 the Omarchy bar widget. Verify: cargo fmt --check, cargo clippy --all-targets -- -D warnings,
 cargo test; omarchy plugin validate; hyprctl reload → configerrors empty, run the helper,
 print the observed state.
@@ -84,12 +85,15 @@ Edit studio/index.html (keep the Cyan HUD palette #04080c / #38e8f2 / #a7f25a / 
 numerals, pure Tauri v2 IPC via window.__TAURI__.core.invoke — never fetch('/api/...'),
 never an HTTP server, never window.prompt). Keep the 2-tool Rust MCP schema (obs_ctl +
 obs_help) and the studio-app/ commands in sync: get_state (incl. audio, disk_free_gb/
-disk_low, whisper_ready, profile/encoder), get_preview_data_url, get_image_data_url({path}),
-get_clips, run_action (incl. mute {input, muted?}, open_path {path} confined to videos_dir,
-apply_profile {preset, dry_run?}); clip receipts carry data.output/sheet_png/web_mp4/
-chapters_md/vertical_mp4/srt. Preserve the existing Wave 7-9 behaviour: inline TRIM/BLUR
-drawers, Contact-Sheet QA lightbox (#lightbox, Esc + × CLOSE, OPEN FILE via open_path),
-last-output bar (VIEW SHEET / OPEN OUTPUT), Audio Mixer, Disk chip, FIX VAAPI button
+disk_low, whisper_ready, profile/encoder, clip_progress), get_preview_data_url,
+get_image_data_url({path}), get_chapters_md({path}) (confined .md inside videos_dir,
+≤ 256 KiB, textContent-only inline <pre>), get_clips, run_action (incl. mute {input, muted?},
+open_path {path} confined to videos_dir, apply_profile {preset, dry_run?}); clip receipts
+carry data.output/sheet_png/web_mp4/chapters_md/vertical_mp4/srt. Preserve the existing
+Wave 7-9 behaviour: inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (#lightbox, Esc + ×
+CLOSE, OPEN FILE via open_path), last-output bar (VIEW SHEET / VIEW CHAPTERS / OPEN OUTPUT),
+clip-row "clipping…" busy/progress state for long bundles (elapsed ticker + clip_progress),
+Audio Mixer, Disk chip, FIX VAAPI button
 (visible for encoder none/obs_x264, enabled only while OBS is closed, tooltip "Close OBS
 first, then apply VAAPI HEVC profile"), Demo DND cleanup, offline repair, and the
 zoom-while-recording guard.

@@ -2,13 +2,14 @@
 //!
 //! Loads the shared `studio/index.html` HUD and serves it entirely in-process:
 //! no local HTTP server, no listening TCP ports. The HUD detects
-//! `window.__TAURI__.core.invoke` and calls these five commands:
+//! `window.__TAURI__.core.invoke` and calls these six commands:
 //!
 //!   get_state             -> {reachable, ws_address, portal_stale, tctl_c, font_scale,
 //!                             record, stats, current_scene, scenes, capture, audio,
-//!                             disk_free_gb, disk_low, whisper_ready}
+//!                             disk_free_gb, disk_low, whisper_ready, clip_progress}
 //!   get_preview_data_url  -> "data:image/png;base64,..." (empty string when offline/0x0)
 //!   get_image_data_url    -> "data:image/<mime>;base64,..." for a confined image in videos_dir
+//!   get_chapters_md       -> chapters.md text for a confined `.md` file in videos_dir
 //!   get_clips             -> {dir, clips:[{name, path, size, modified}]}
 //!   run_action(payload)   -> {ok, detail, error?}
 //!
@@ -53,6 +54,21 @@ const OPEN_PATH_EXTS: [&str; 11] = [
 ];
 /// Primary artifact paths carried in `data` after a successful `clip` action.
 const CLIP_OUTPUT_KEYS: [&str; 4] = ["output", "sheet_png", "web_mp4", "chapters_md"];
+/// Inline chapters.md viewer (`get_chapters_md`): only `.md` inside videos_dir.
+const CHAPTERS_EXTS: [&str; 1] = ["md"];
+/// Inline chapters.md viewer: hard cap on the markdown file size (256 KiB).
+const CHAPTERS_MAX_BYTES: u64 = 256 * 1024;
+/// Tauri IPC commands the HUD may call; kept in lockstep with
+/// `tauri::generate_handler!` and the `studio/index.html` invoke sites.
+#[cfg(test)]
+const HUD_IPC_COMMANDS: [&str; 6] = [
+    "get_state",
+    "get_preview_data_url",
+    "get_image_data_url",
+    "get_chapters_md",
+    "get_clips",
+    "run_action",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 struct EnvTelemetry {
@@ -73,16 +89,72 @@ struct EnvCache {
     telemetry: EnvTelemetry,
 }
 
+/// In-flight `obs-clip` job tracked so the HUD can show a busy/progress state
+/// on the matching clip row (also when the clip came from MCP/Hermes, not a click).
+#[derive(Clone, Debug)]
+struct ClipActivity {
+    op: String,
+    path: String,
+    started: Instant,
+}
+
 /// Managed app state: one shared persistent obs-websocket pool + 5 s env cache.
 /// Demo DND arming lives in the cross-surface `demo-dnd.active` marker file.
 /// `auto_stop_deadline` is the optional recording max-duration deadline armed
 /// by a `record` action with `max_minutes` (cleared on stop / expiry).
+/// `clip` tracks the in-flight `obs-clip` job for the HUD busy row.
 /// `Arc`-backed so commands can clone it into `spawn_blocking` closures.
 #[derive(Default, Clone)]
 struct AppState {
     ws: Arc<WsPool>,
     env: Arc<Mutex<Option<EnvCache>>>,
     auto_stop_deadline: Arc<Mutex<Option<Instant>>>,
+    clip: Arc<Mutex<Option<ClipActivity>>>,
+}
+
+/// Mark `obs-clip <op> <path>` as running before the blocking child spawn.
+fn begin_clip(state: &AppState, op: &str, path: &str) {
+    if let Ok(mut guard) = state.clip.lock() {
+        *guard = Some(ClipActivity {
+            op: op.to_string(),
+            path: path.to_string(),
+            started: Instant::now(),
+        });
+    }
+}
+
+/// Clear the in-flight clip marker once `obs-clip` returns (success or error).
+fn end_clip(state: &AppState) {
+    if let Ok(mut guard) = state.clip.lock() {
+        *guard = None;
+    }
+}
+
+/// Pure serializer for `get_state.clip_progress`: testable with synthetic
+/// instants and no live OBS / GPU encode.
+fn clip_progress_from(activity: Option<&ClipActivity>, now: Instant) -> Value {
+    match activity {
+        Some(a) => json!({
+            "active": true,
+            "op": a.op,
+            "path": a.path,
+            "elapsed_s": now.saturating_duration_since(a.started).as_secs(),
+        }),
+        None => json!({"active": false, "op": "", "path": "", "elapsed_s": 0}),
+    }
+}
+
+fn clip_progress_now(state: &AppState) -> Value {
+    let activity = state.clip.lock().ok().and_then(|g| g.clone());
+    clip_progress_from(activity.as_ref(), Instant::now())
+}
+
+/// Attach the HUD-only `clip_progress` field to a `get_state` snapshot.
+fn attach_clip_progress(mut out: Value, clip_progress: Value) -> Value {
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("clip_progress".into(), clip_progress);
+    }
+    out
 }
 
 fn needs_dmabuf_workaround(wayland_display: Option<&str>, dmabuf_renderer: Option<&str>) -> bool {
@@ -198,6 +270,41 @@ fn image_data_url(path: &str) -> Result<String, String> {
 fn image_data_url_in(root: &Path, path: &str) -> Result<String, String> {
     let canon = confine_to_videos_dir_in(root, path, &IMAGE_EXTS)?;
     image_data_url_from_file(&canon)
+}
+
+/// Read a confined chapters markdown file as UTF-8 text. Refuses files above
+/// [`CHAPTERS_MAX_BYTES`] before reading them and rejects non-UTF-8 content.
+fn chapters_md_from_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.len() > CHAPTERS_MAX_BYTES {
+        return Err(format!(
+            "chapters file too large: {} bytes (max 256 KiB)",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > CHAPTERS_MAX_BYTES {
+        return Err(format!(
+            "chapters file too large: {} bytes (max 256 KiB)",
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("chapters file is not valid UTF-8: {}", path.display()))
+}
+
+/// `get_chapters_md` core: confine `path` to the videos dir (`.md` only),
+/// then return the file's text for the HUD's inline `<pre>` viewer.
+fn chapters_md_text(path: &str) -> Result<String, String> {
+    let canon = confine_to_videos_dir(path, &CHAPTERS_EXTS)?;
+    chapters_md_from_file(&canon)
+}
+
+/// Test seam: the same confinement against an injectable videos-dir root.
+#[cfg(test)]
+fn chapters_md_text_in(root: &Path, path: &str) -> Result<String, String> {
+    let canon = confine_to_videos_dir_in(root, path, &CHAPTERS_EXTS)?;
+    chapters_md_from_file(&canon)
 }
 
 /// Parse the optional `muted` boolean from a mute action payload.
@@ -424,13 +531,14 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
         }
         let remaining = remaining_auto_stop_s(auto_stop_deadline(&state), Instant::now());
         let out = with_hud_state_extras(out, sources, remaining);
-        Ok(with_hud_dnd_and_record(
+        let out = with_hud_dnd_and_record(
             out,
             tel.dnd_supported,
             tel.dnd_active,
             tel.record_dir,
             tel.record_dir_ok,
-        ))
+        );
+        Ok(attach_clip_progress(out, clip_progress_now(&state)))
     })
     .await
     .map_err(|e| format!("get_state task failed: {e}"))?
@@ -454,6 +562,13 @@ async fn get_image_data_url(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || image_data_url(&path))
         .await
         .map_err(|e| format!("get_image_data_url task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_chapters_md(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || chapters_md_text(&path))
+        .await
+        .map_err(|e| format!("get_chapters_md task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1107,7 +1222,12 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                 Ok(a) => a,
                 Err(e) => return ActionOutcome::BadRequest(e),
             };
-            run_clip_outcome(&args)
+            let op = args.first().cloned().unwrap_or_default();
+            let path = args.get(1).cloned().unwrap_or_default();
+            begin_clip(state, &op, &path);
+            let outcome = run_clip_outcome(&args);
+            end_clip(state);
+            outcome
         }
         "open_path" => match s("path").filter(|p| !p.trim().is_empty()) {
             Some(path) => match open_path_action(path.trim()) {
@@ -1144,6 +1264,7 @@ fn main() {
             get_state,
             get_preview_data_url,
             get_image_data_url,
+            get_chapters_md,
             get_clips,
             run_action
         ])
@@ -2248,5 +2369,146 @@ mod tests {
         set_auto_stop_deadline(&state, None);
         assert_eq!(auto_stop_deadline(&state), None);
         assert_eq!(remaining_auto_stop_s(auto_stop_deadline(&state), t0), None);
+    }
+
+    #[test]
+    fn chapters_md_ipc_confines_to_videos_dir_and_returns_text() {
+        let (root, videos) = temp_videos("chapters");
+        let md = "# Chapters\n\n- 00:00 Intro\n- 00:12 Demo\n";
+        let file = videos.join("clip-chapters.md");
+        std::fs::write(&file, md).unwrap();
+        std::fs::write(videos.join("notes.txt"), "nope").unwrap();
+        std::fs::write(root.join("escape.md"), "# escape\n").unwrap();
+
+        // A chapters.md inside videos_dir is returned verbatim for the <pre>.
+        assert_eq!(
+            chapters_md_text_in(&videos, &file.display().to_string()).unwrap(),
+            md
+        );
+
+        // Outside paths, `..` traversal, disallowed extensions and missing
+        // files are rejected before anything is read.
+        let err = chapters_md_text_in(&videos, &root.join("escape.md").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let trav = format!("{}/../escape.md", videos.display());
+        assert!(chapters_md_text_in(&videos, &trav)
+            .unwrap_err()
+            .contains("outside videos dir"));
+        let err = chapters_md_text_in(&videos, &videos.join("notes.txt").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("extension not allowed"), "{err}");
+        let err = chapters_md_text_in(&videos, &videos.join("missing.md").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("file not found"), "{err}");
+
+        // Non-UTF-8 markdown is rejected with a readable error.
+        let bad = videos.join("bad.md");
+        std::fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
+        let err = chapters_md_text_in(&videos, &bad.display().to_string()).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chapters_md_ipc_caps_file_size() {
+        let (root, videos) = temp_videos("chaptersbig");
+        let big = videos.join("big.md");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(CHAPTERS_MAX_BYTES + 1).unwrap();
+        drop(f);
+        let err = chapters_md_from_file(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(err.contains("max 256 KiB"), "{err}");
+        assert_eq!(CHAPTERS_MAX_BYTES, 256 * 1024);
+
+        // Exactly at the cap is still accepted.
+        let ok = videos.join("ok.md");
+        std::fs::write(&ok, vec![b'a'; CHAPTERS_MAX_BYTES as usize]).unwrap();
+        assert_eq!(
+            chapters_md_text_in(&videos, &ok.display().to_string())
+                .unwrap()
+                .len(),
+            CHAPTERS_MAX_BYTES as usize
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clip_progress_tracks_inflight_clip_without_obs() {
+        let state = AppState::default();
+        let inactive = clip_progress_from(None, Instant::now());
+        assert_eq!(
+            inactive,
+            json!({"active": false, "op": "", "path": "", "elapsed_s": 0})
+        );
+        assert_eq!(clip_progress_now(&state)["active"], false);
+
+        let now = Instant::now();
+        let activity = ClipActivity {
+            op: "bundle".into(),
+            path: "/videos/clip.mkv".into(),
+            started: now.checked_sub(Duration::from_secs(12)).unwrap(),
+        };
+        let snap = clip_progress_from(Some(&activity), now);
+        assert_eq!(snap["active"], true);
+        assert_eq!(snap["op"], "bundle");
+        assert_eq!(snap["path"], "/videos/clip.mkv");
+        assert_eq!(snap["elapsed_s"], 12);
+
+        begin_clip(&state, "bundle", "/videos/clip.mkv");
+        let live = clip_progress_now(&state);
+        assert_eq!(live["active"], true);
+        assert_eq!(live["op"], "bundle");
+        assert_eq!(live["path"], "/videos/clip.mkv");
+        assert!(live["elapsed_s"].as_u64().is_some());
+        end_clip(&state);
+        assert_eq!(clip_progress_now(&state)["active"], false);
+
+        // get_state attaches the field without disturbing the shared schema.
+        let with = attach_clip_progress(state_snapshot_offline(false, None), live);
+        assert_eq!(with["clip_progress"]["op"], "bundle");
+        assert_eq!(with["reachable"], false);
+        assert!(with["record"].is_object());
+    }
+
+    #[test]
+    fn hud_index_matches_ipc_command_schema_and_viewer_contract() {
+        let html = include_str!("../../studio/index.html");
+        for cmd in HUD_IPC_COMMANDS {
+            assert!(
+                html.contains(&format!("requireIpc()('{cmd}'")),
+                "studio/index.html never invokes {cmd}"
+            );
+        }
+        // Every HUD invoke site names a command registered in generate_handler!.
+        for (idx, _) in html.match_indices("requireIpc()('") {
+            let rest = &html[idx + "requireIpc()('".len()..];
+            let name = rest.split('\'').next().unwrap_or("");
+            assert!(
+                HUD_IPC_COMMANDS.contains(&name),
+                "studio/index.html invokes unregistered IPC command {name:?}"
+            );
+        }
+        // Chapters viewer: <pre> content is set with textContent only.
+        assert!(html.contains("id=\"chaptersPanel\""));
+        assert!(html.contains("id=\"chaptersText\""));
+        assert!(html.contains("pre.textContent="));
+        assert!(!html.contains("chaptersText.innerHTML"));
+        // Clip-row busy state for long bundles.
+        assert!(html.contains("clipping…"));
+        assert!(html.contains("function clipBusyText("));
+        assert!(html.contains("function setClipRowBusy("));
+        assert!(html.contains("function applyClipProgress("));
+        assert!(html.contains("clip_progress"));
+
+        // generate_handler! stays in lockstep with HUD_IPC_COMMANDS.
+        let src = include_str!("main.rs");
+        let start = src.find("generate_handler![").unwrap();
+        let end = src[start..].find(']').unwrap() + start;
+        let handler = &src[start..end];
+        for cmd in HUD_IPC_COMMANDS {
+            assert!(handler.contains(cmd), "generate_handler! missing {cmd}");
+        }
     }
 }

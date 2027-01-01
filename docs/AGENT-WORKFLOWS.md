@@ -159,11 +159,14 @@ in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
   only while OBS is closed; tooltip explains why when OBS is running)
 - Clip rows with `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
   `SHEET QA`, plus inline **TRIM** and **BLUR** drawers inside the card (no `window.prompt`),
-  busy/disabled feedback while long GPU actions run, an `OPEN FOLDER` button and a subtle
-  `WHISPER READY / MISSING` pill from `d.whisper_ready`
+  busy/disabled feedback while long GPU actions run (the active row shows `clipping… OP · Ns`
+  with elapsed seconds; `get_state.clip_progress` also drives it for MCP-started clips), an
+  `OPEN FOLDER` button and a subtle `WHISPER READY / MISSING` pill from `d.whisper_ready`
 - A last-output bar after `SHEET QA` / `BUNDLE` (or any clip export) with **VIEW SHEET**
   (opens the Contact-Sheet QA lightbox via `get_image_data_url`; filename label, `OPEN FILE`,
-  `× CLOSE`, `Esc` closes) and **OPEN OUTPUT** (`open_path` via `xdg-open`, confined to the
+  `× CLOSE`, `Esc` closes), **VIEW CHAPTERS** (inline monospace `<pre>` loaded via
+  `get_chapters_md`, also auto-opened when the receipt carries `chapters_md`, `textContent`
+  only) and **OPEN OUTPUT** (`open_path` via `xdg-open`, confined to the
   recordings folder); `.png` clips in the list open straight into the lightbox
 - Keyboard shortcuts when not typing in an input: `R` record, `P` pause, `1/2/3/4` OBS window
   Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the lightbox (shown as the hint

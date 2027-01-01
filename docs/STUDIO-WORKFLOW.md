@@ -143,7 +143,11 @@ and privacy redaction before uploading. The native Studio HUD exposes the same o
 one-click `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
 `SHEET QA`, inline **TRIM** and **BLUR** drawers, `OPEN FOLDER`, plus a last-output bar whose
 **VIEW SHEET** opens the contact-sheet QA lightbox (filename label, `OPEN FILE`, `× CLOSE`,
-`Esc`) and **OPEN OUTPUT** hands the exported file to `xdg-open`. The HUD also shows the
+`Esc`), **VIEW CHAPTERS** opens the inline monospace `chapters.md` panel (loaded via the
+`get_chapters_md` IPC command, auto-opened when a bundle/autocut receipt carries
+`chapters_md`, `textContent` only) and **OPEN OUTPUT** hands the exported file to `xdg-open`.
+While a long bundle/clip runs its clip row shows `clipping… OP · Ns` with elapsed seconds.
+The HUD also shows the
 **Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`, which also refuses
 `StartRecord` under 10 GiB free unless forced), the amber **`REC DIR !`** chip when
 `record_dir_ok` is false (recording not landing in `videos_dir`), and blocks font-zoom
