@@ -183,7 +183,8 @@ stays empty), and pause silently stops working. OBS created a fresh default prof
    runs).
 2. `obs-rust apply-profile --preset vaapi-hevc --dry-run` → then run for real (backups to
    `*.bak-<ts>`). It writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
-   `videos_dir`) + `recordEncoder.json` (`"profile": 1` integer).
+   `videos_dir`, `[Video] ColorFormat=P010`) + `recordEncoder.json` (integer `"profile": 2`
+   for VAAPI HEVC Main10, CQP 20 constant quality, 2 s keyint).
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into the live
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your
    absolute path.

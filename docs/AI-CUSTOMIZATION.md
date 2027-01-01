@@ -48,7 +48,7 @@ HUD listening sockets.
 
 | GPU vendor | OBS `RecEncoder` | Key `recordEncoder.json` settings |
 |---|---|---|
-| **AMD** (RDNA/VCN, VAAPI) | `hevc_ffmpeg_vaapi_tex` (or `ffmpeg_vaapi_tex`) | **`"profile": 1` (integer — HEVC Main)**, `rate_control: "CBR"`, `bitrate: 30000–40000`, `keyint_sec: 2`, `bframes: 0` |
+| **AMD** (RDNA/VCN, VAAPI) | `hevc_ffmpeg_vaapi_tex` (or `ffmpeg_vaapi_tex`) | **`"profile": 2` (integer — HEVC Main10)**, `rate_control: "CQP"`, `qp: 20`, `keyint_sec: 2`, `bframes: 0`; `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for publishing |
 | **Intel** (QSV / VAAPI) | `hevc_ffmpeg_vaapi_tex` or `ffmpeg_vaapi_tex` | Check `vainfo`; verify profile id with a 5 s clip |
 | **NVIDIA** (NVENC) | `jim_nvenc` / `obs_nvenc_hevc_tex` | `rate_control: "CBR"`, preset `p5`, 2 s keyint |
 | **No HW encoder** | `obs_x264` (last resort) | Lower resolution/fps to stay thermally safe |

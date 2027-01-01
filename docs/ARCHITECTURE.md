@@ -74,8 +74,11 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   offline. The systemd drop-in `PartOf=pipewire.service` prevents the stale-portal 5 s
   timeout permanently.
 - **Encoding**: reference profile `HUD Game` — Advanced output, `hevc_ffmpeg_vaapi_tex`
-  (`recordEncoder.json`: `"profile": 1` = HEVC Main integer id, bitrate 40000, CBR,
-  keyint_sec 2, bframes 0) → iGPU VCN. Audio: 48 kHz AAC 256k, `Mic/Aux` muted, Desktop
+  (VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, MKV; `recordEncoder.json`:
+  `"profile": 2` = HEVC Main10 integer id, rate_control CQP, qp 20, keyint_sec 2,
+  bframes 0) → iGPU VCN. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it);
+  HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export re-encodes
+  to H.264 8-bit for publishing. Audio: 48 kHz AAC 256k, `Mic/Aux` muted, Desktop
   Audio only. Other vendors pick NVENC or VAAPI H.264/AV1 in `docs/AI-CUSTOMIZATION.md` or
   via `obs-rust apply-profile`.
 - **Automation**: obs-websocket v5 on loopback `127.0.0.1:4455` (auth required; password in

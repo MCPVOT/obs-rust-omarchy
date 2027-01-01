@@ -42,8 +42,9 @@ const APPLY_PROFILE_USAGE: &str =
     "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]\n\
   Applies a hardware encoder preset to the active OBS profile (user.ini ProfileDir,\n\
   else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
-  recordEncoder.json (vaapi-hevc: integer \"profile\": 1, CBR 40000, keyint 2, 0 B-frames;\n\
-  vaapi-h264: CBR 30000; nvenc: CQP 18). Existing files are backed up to *.bak-<unix_ts>\n\
+  recordEncoder.json (vaapi-hevc: VAAPI HEVC Main10 CQP 20 (constant quality), integer\n\
+  \"profile\": 2, keyint 2, 0 B-frames, ColorFormat=P010; vaapi-h264: CBR 30000;\n\
+  nvenc: CQP 18). Existing files are backed up to *.bak-<unix_ts>\n\
   before an atomic write. Refuses to write while OBS is running; --dry-run reports\n\
   obs_running without failing and prints the plan as compact JSON.";
 

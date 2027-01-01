@@ -66,9 +66,11 @@
 - **Profile edits only while OBS is closed** — `obs-rust apply-profile` and the HUD's FIX
   VAAPI action refuse while `obs-studio-rust` is running (OBS rewrites `user.ini` and the
   profile files on exit). `apply-profile` backs existing files up to
-  `*.bak-<unix_ts>` before atomic writes, and VAAPI HEVC still needs the integer
-  `"profile": 1` in `recordEncoder.json` (strings parse to 0 →
-  `No usable encoding profile found`).
+  `*.bak-<unix_ts>` before atomic writes, and VAAPI HEVC Main10 needs the integer
+  `"profile": 2` in `recordEncoder.json` (strings parse to 0 →
+  `No usable encoding profile found`). 10-bit needs `[Video] ColorFormat=P010`
+  (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
+  `obs-clip web` export re-encodes to H.264 8-bit for publishing.
 - **Live chapters live in `active-chapters.json`** (state dir) while recording; they move to
   `<stem>.chapters.json` next to the recording on stop, and the active file is removed.
   `autocut`/`bundle` read the sidecar or embedded ffprobe chapters.

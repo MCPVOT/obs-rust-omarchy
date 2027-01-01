@@ -17,7 +17,7 @@ flowchart LR
 
   subgraph OBS[OBS-Studio-Rust 1.1.3-beta · obs.slice 150% CPU]
     SRC --> GTH[obs_graphics_thread<br/>OpenGL EGL · GPU render]
-    GTH --> ENC[FFmpeg VAAPI / NVENC<br/>GPU encode · CBR]
+    GTH --> ENC[FFmpeg VAAPI / NVENC<br/>GPU encode · CQP 20 / CBR]
     GTH --> PRV[Preview]
     ENC --> MKV[(~/Videos/OBS-Rust/*.mkv)]
     AU[Desktop Audio monitor<br/>Mic/Aux muted] --> ENC
@@ -96,7 +96,7 @@ stateDiagram-v2
   Recording --> Encoding: GPU encode thread
   state Encoding {
     [*] --> Video
-    Video: GPU encoder (VAAPI HEVC profile=1 CBR / NVENC)
+    Video: GPU encoder (VAAPI HEVC Main10 profile=2 CQP 20 / NVENC)
     Video --> Audio: 48k stereo, Desktop Audio
     Audio --> MKV: adv_file_output + active-chapters.json
   }

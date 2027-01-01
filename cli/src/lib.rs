@@ -1271,9 +1271,10 @@ pub fn vaapi_device() -> String {
     }
 }
 
-/// `recordEncoder.json` body for `preset`. VAAPI HEVC carries `"profile": 1`
-/// (Main) as an **integer** — string names parse to 0 and fail with
-/// "No usable encoding profile found".
+/// `recordEncoder.json` body for `preset`. VAAPI HEVC carries `"profile": 2`
+/// (Main10) as an **integer** — string names parse to 0 and fail with
+/// "No usable encoding profile found". `bframes` stays 0: this OBS VAAPI
+/// build ignores the key.
 pub fn record_encoder_settings(preset: &str, device: Option<&str>) -> serde_json::Value {
     let dev = device.unwrap_or(DEFAULT_VAAPI_DEVICE);
     match preset {
@@ -1294,11 +1295,10 @@ pub fn record_encoder_settings(preset: &str, device: Option<&str>) -> serde_json
         }),
         _ => serde_json::json!({
             "vaapi_device": dev,
-            "profile": 1,
-            "rate_control": "CBR",
-            "bitrate": 40000,
-            "maxrate": 40000,
+            "rate_control": "CQP",
+            "qp": 20,
             "keyint_sec": 2,
+            "profile": 2,
             "bframes": 0,
         }),
     }
@@ -1313,10 +1313,20 @@ fn preset_encoders(preset: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// `[Video] ColorFormat` for `preset`: Main10 HEVC needs 10-bit input (P010);
+/// the H.264/NVENC presets stay 8-bit (NV12).
+fn preset_color_format(preset: &str) -> &'static str {
+    match preset {
+        "vaapi-hevc" => "P010",
+        _ => "NV12",
+    }
+}
+
 /// `basic.ini` after applying `preset`: Advanced output, hardware Read encoder,
 /// MKV container and `$HOME/Videos/OBS-Rust` (or the configured videos dir).
 fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> String {
     let (stream_encoder, rec_encoder) = preset_encoders(preset);
+    let color_format = preset_color_format(preset);
     let dir = videos_dir.display().to_string();
     let mut out = existing.to_string();
     out = ini_set(&out, "Output", "Mode", "Advanced");
@@ -1326,6 +1336,7 @@ fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> Stri
     out = ini_set(&out, "AdvOut", "RecFilePath", &dir);
     out = ini_set(&out, "SimpleOutput", "FilePath", &dir);
     out = ini_set(&out, "SimpleOutput", "RecFormat2", "mkv");
+    out = ini_set(&out, "Video", "ColorFormat", color_format);
     out
 }
 
@@ -1417,6 +1428,8 @@ pub fn apply_profile_in(
     );
     let recorder_existing = std::fs::read_to_string(&recorder_path).ok();
 
+    let planned_settings = record_encoder_settings(preset, Some(&vaapi_device()));
+    let planned_color_format = preset_color_format(preset);
     let mut planned: Vec<(PathBuf, String)> = Vec::new();
     if let Some(ini_new) = &user_ini_new {
         if *ini_new != user_ini_existing {
@@ -1453,6 +1466,8 @@ pub fn apply_profile_in(
             "obs_running": obs_running,
             "backups": backups,
             "updated_files": planned_paths,
+            "record_encoder": planned_settings,
+            "color_format": planned_color_format,
         }));
     }
 
@@ -1479,6 +1494,8 @@ pub fn apply_profile_in(
         "obs_running": obs_running,
         "backups": backups,
         "updated_files": updated_files,
+        "record_encoder": planned_settings,
+        "color_format": planned_color_format,
     }))
 }
 
@@ -5453,9 +5470,13 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             Some("mkv")
         );
         assert!(basic.contains("[Video]\nBaseCX=2560"));
+        assert_eq!(
+            ini_get(&basic, "Video", "ColorFormat").as_deref(),
+            Some("P010")
+        );
 
-        // recordEncoder.json: integer "profile": 1 (Main), CBR 40 Mbps, 2 s
-        // keyint, 0 B-frames, MKV path is in basic.ini.
+        // recordEncoder.json: integer "profile": 2 (Main10), CQP 20 constant
+        // quality, 2 s keyint, 0 B-frames, MKV path is in basic.ini.
         let raw = std::fs::read_to_string(&rec_path).unwrap();
         let rec: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(
@@ -5463,14 +5484,15 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             "profile must be an integer, got {}",
             rec["profile"]
         );
-        assert_eq!(rec["profile"], 1);
-        assert_eq!(rec["rate_control"], "CBR");
-        assert_eq!(rec["bitrate"], 40000);
-        assert_eq!(rec["maxrate"], 40000);
+        assert_eq!(rec["profile"], 2);
+        assert_eq!(rec["rate_control"], "CQP");
+        assert_eq!(rec["qp"], 20);
+        assert!(rec.get("bitrate").is_none(), "{raw}");
+        assert!(rec.get("maxrate").is_none(), "{raw}");
         assert_eq!(rec["keyint_sec"], 2);
         assert_eq!(rec["bframes"], 0);
         assert!(rec["vaapi_device"].as_str().is_some_and(|d| !d.is_empty()));
-        assert!(raw.contains("\"profile\":1"), "{raw}");
+        assert!(raw.contains("\"profile\":2"), "{raw}");
         assert!(!raw.contains("\"profile\":\""), "{raw}");
 
         // A second run is a no-op: nothing updated, no extra backups.
@@ -5481,6 +5503,35 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         assert!(json_strings(&again, "backups").is_empty());
         assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), basic);
         assert!(!pdir.join("basic.ini.bak-1700000001").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_vaapi_hevc_main10_cqp_20_p010() {
+        let (cfg, videos, root) = apply_profile_fixture("main10");
+        let v = apply_profile_in(&cfg, &videos, "vaapi-hevc", false, false, 1_700_000_000).unwrap();
+        assert_eq!(v["preset"], "vaapi-hevc");
+        assert_eq!(v["color_format"], "P010");
+        assert_eq!(v["record_encoder"]["rate_control"], "CQP");
+        assert_eq!(v["record_encoder"]["qp"], 20);
+        assert!(v["record_encoder"]["profile"].is_i64());
+        assert_eq!(v["record_encoder"]["profile"], 2);
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+        assert_eq!(
+            ini_get(&basic, "Video", "ColorFormat").as_deref(),
+            Some("P010")
+        );
+        let raw = std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rec["rate_control"], "CQP");
+        assert_eq!(rec["qp"], 20);
+        assert!(rec["profile"].is_i64(), "profile must be integer: {raw}");
+        assert_eq!(rec["profile"], 2);
+        assert_eq!(rec["keyint_sec"], 2);
+        assert_eq!(rec["bframes"], 0);
+        assert!(raw.contains("\"profile\":2"), "{raw}");
+        assert!(!raw.contains("\"profile\":\"main10\""), "{raw}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5503,6 +5554,10 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             assert_eq!(
                 ini_get(&basic, "AdvOut", "RecFormat2").as_deref(),
                 Some("mkv")
+            );
+            assert_eq!(
+                ini_get(&basic, "Video", "ColorFormat").as_deref(),
+                Some("NV12")
             );
             let rec: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),

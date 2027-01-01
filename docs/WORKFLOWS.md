@@ -166,8 +166,9 @@ bad output path`.
 Fix (OBS closed — `obs-close`):
 1. `obs-rust apply-profile --preset vaapi-hevc --dry-run` (reports the target profile dir and
    `obs_running` without writing).
-2. Run it for real: writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
-   `config.toml` `videos_dir`, `"profile": 1` in `recordEncoder.json`) into the **active**
+2. Run it for real: writes `basic.ini` (Advanced, MKV, `[Video] ColorFormat=P010`, absolute
+   `RecFilePath` from `config.toml` `videos_dir`, integer `"profile": 2` — VAAPI HEVC Main10,
+   CQP 20 constant quality, 2 s keyint — in `recordEncoder.json`) into the **active**
    profile dir, backing up to `*.bak-<unix_ts>`.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your real

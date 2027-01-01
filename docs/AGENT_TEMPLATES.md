@@ -23,9 +23,13 @@ from the log.
 ```
 Repository: obs-rust-omarchy.
 Run `obs-ws doctor` (read-only) and `obs-ws selftest` first; record a 10 s test clip with the
-current profile (obs-rec twice), then ffprobe it: expect hevc Main 2560x1440 60/1 + aac 48k
-stereo ~40 Mbps; capture obs-ws req GetStats (activeFps, averageFrameRenderTime) and
-`sensors` Tctl rows during the clip. Rules: VAAPI HEVC only (profile int 1); if the active
+current profile (obs-rec twice), then ffprobe it: expect hevc Main10 (profile 2) 2560x1440
+60/1 + aac 48k stereo, VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint,
+MKV; capture obs-ws req GetStats (activeFps, averageFrameRenderTime) and
+`sensors` Tctl rows during the clip. Rules: VAAPI HEVC only (profile int 2; 10-bit needs
+`[Video] ColorFormat=P010`, which `apply-profile` sets; HEVC Main-10 playback requires a
+10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for publishing);
+if the active
 encoder is obs_x264/none cite `obs-ws doctor` and propose `obs-rust apply-profile
 --preset vaapi-hevc` with OBS closed (it backs up existing files; --dry-run reports
 obs_running and the planned files first); verify Mic/Aux is muted via `obs-ws mute`;
@@ -57,7 +61,7 @@ print the observed state.
 ```
 Repo: obs-rust-omarchy → upstream obs-rust/obs-studio.
 Candidate: themes/CyanHUD.ovt as a Yami variant (docs under themes/) and/or the
-recordEncoder profile-id bug: VAAPI HEVC requires "profile": 1 (integer); strings
+recordEncoder profile-id bug: VAAPI HEVC requires an integer "profile" (2 = Main10); strings
 parse to 0 → "[hevc_vaapi] No usable encoding profile found". Prove with a 10 s clip on
 1.1.3-beta.20261230. High-value only; one PR; include evidence commands, no filler.
 Commit identity: MCPVOT <mcpvot@users.noreply.github.com> or contributor's own noreply.

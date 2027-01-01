@@ -66,9 +66,12 @@ obs-open && obs-ws doctor
 - Capture: `obs-ws repair` (or `obs-ws props` for the picker alone) → **Open Selector →
   Outputs → monitor → Share → OK**. `obs-ws doctor` is read-only — it reports
   `portal_stale_after_pipewire_restart` but never restarts anything.
-- Encoder: **VAAPI HEVC needs `"profile": 1` (integer) in `recordEncoder.json`** — string
-  names parse to 0 → `No usable encoding profile found`. `obs-rust apply-profile` writes the
-  integer form and refuses while OBS is running.
+- Encoder: **VAAPI HEVC Main10 (profile 2) needs `"profile": 2` (integer) in
+  `recordEncoder.json`** — string names parse to 0 → `No usable encoding profile found`.
+  `obs-rust apply-profile` writes the integer form and refuses while OBS is running.
+  10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback
+  requires a 10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for
+  publishing.
 - Stale portal fix: `systemd/xdg-desktop-portal-hyprland.partof-pipewire.conf`
   (`PartOf=pipewire.service`) permanently prevents the 5 s black-preview timeout after a
   PipeWire restart; `obs-ws repair` recovers live without touching audio/mic.
@@ -96,8 +99,11 @@ contact-sheet lightbox.
 - `themes/CyanHUD.ovt` — OBS theme variant extending `com.obsproject.Yami`: navy glass
   `#04080c`, cyan `#38e8f2` linework, green `#a7f25a` OK, amber `#f6c453` warn, red
   `#ff6157` crit, ink `#e6f3f8` (never `#fff`), no pink/purple, mono font, cyan hairlines.
-- `profiles/HUD Game/` — Advanced output, `hevc_ffmpeg_vaapi_tex` 40 Mbps CBR, 2 s
-  keyint, 0 B-frames, MKV → `~/Videos/OBS-Rust`, 2560×1440@60 NV12/BT.709, 48 kHz AAC 256k.
+- `profiles/HUD Game/` — Advanced output, `hevc_ffmpeg_vaapi_tex` VAAPI HEVC Main10
+  (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames, MKV → `~/Videos/OBS-Rust`,
+  2560×1440@60 P010/BT.709, 48 kHz AAC 256k. 10-bit needs `[Video] ColorFormat=P010`
+  (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
+  `obs-clip web` export re-encodes to H.264 8-bit for publishing.
 - `systemd/` — `obs.slice` (CPUQuota 150 %, CPUWeight 50, MemoryHigh 4G, MemoryMax 6G) and
   `xdg-desktop-portal-hyprland.partof-pipewire.conf` (portal restart ordering fix).
 - `hypr/obs.lua` — float + slight transparency rule (require it from `hyprland.lua`).

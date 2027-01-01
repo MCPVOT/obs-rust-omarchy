@@ -94,7 +94,8 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Apply-profile repair:** when `doctor` shows the wrong profile dir/encoder or clips land
   in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset vaapi-hevc --dry-run` →
   run for real → confirm `profiles/<ProfileDir>/basic.ini` is `Mode=Advanced`, `RecFormat2=mkv`
-  and an absolute `RecFilePath`, and `recordEncoder.json` has `"profile": 1` → reopen OBS →
+  and an absolute `RecFilePath`, `[Video] ColorFormat=P010`, and `recordEncoder.json` has
+  integer `"profile": 2` (VAAPI HEVC Main10, CQP 20 constant quality, 2 s keyint, MKV) → reopen OBS →
   `obs-ws doctor` shows the tuned `profile_dir` and `record_dir_ok: true`.
 - **HUD operator:** run `obs-studio-hud` (or `obs-ws mcp` → `obs_ctl {op:"window",
   arg:"hud"}`); shortcuts `R` record, `P` pause, `1–4` OBS window size, `+/−` HUD zoom,
@@ -134,10 +135,13 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   unsupported.
 - **Open-folder lookup:** `open_folder` / `open_path` search `xdg-open` on `PATH`, then
   `/usr/bin`, `/usr/sbin`, `/bin`, then fall back to `gio`.
-- **VAAPI HEVC needs `"profile": 1` (integer)** in `recordEncoder.json` — string names parse
-  to `0` → `No usable encoding profile found`. Use `obs-rust apply-profile --preset
-  vaapi-hevc` with OBS closed (backs up to `*.bak-<ts>`; refuses while OBS runs). Keep
-  encoding on the GPU (VAAPI/NVENC), never CPU x264 unless no hardware encoder exists.
+- **VAAPI HEVC needs an integer `"profile": 2` (Main10)** in `recordEncoder.json` — string
+  names parse to `0` → `No usable encoding profile found`. Use `obs-rust apply-profile --preset
+  vaapi-hevc` with OBS closed (backs up to `*.bak-<ts>`; refuses while OBS runs). Recording
+  preset: VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, MKV. 10-bit
+  needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback requires
+  a 10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for publishing.
+  Keep encoding on the GPU (VAAPI/NVENC), never CPU x264 unless no hardware encoder exists.
 - **Portal picker needs Share:** clicking a monitor thumbnail only selects it — press **Share**
   then OK. If `obs-ws doctor` / `obs-ws list` shows `0x0` or `portal_stale_after_pipewire_restart`,
   run `obs-ws repair` (it reopens and focuses the dialog; `obs-ws props` only opens the

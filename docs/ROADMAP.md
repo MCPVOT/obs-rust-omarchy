@@ -9,7 +9,10 @@
 
 - Cyan HUD theme variant (`themes/CyanHUD.ovt`) — glass panel palette, mono font,
   cyan hairlines, status colours, no pink/white/purple.
-- HUD Game profile: 1440p60 HEVC VAAPI 40 Mbps CBR MKV on the iGPU; Mic muted.
+- HUD Game profile: 1440p60 VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s
+  keyint, MKV on the iGPU; Mic muted. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile`
+  sets it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export
+  re-encodes to H.264 8-bit for publishing.
 - `obs.slice` cap (150 % / weight 50 / 6 G) + Rust launcher in the slice; idempotent
   `obs-rust setup [--dry-run]` installer (config.toml, obs.slice, portal drop-in, HUD desktop
   entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`
@@ -60,7 +63,7 @@
    from the Appearance signal (upstream-friendly change) or add a View → UI Scale menu. Until
    then `obs-zoom` restarts the app cleanly and is blocked while recording.
 2. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
-   change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be int 1; string
+   change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be an integer; string
    names land as 0 → "No usable encoding profile found").
 3. **HUD follow-ups**: clip-row progress/streaming feedback for very long bundles, inline
    `chapters.md` viewer, and keep the Tauri IPC schema in lockstep with `cli/` tests.
