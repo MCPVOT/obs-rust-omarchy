@@ -5,6 +5,18 @@ runtime can be inspected with `obs-ws doctor` (read-only), `obs-ws selftest`, th
 Studio HUD (`obs-studio-hud`) or `obs-ws preview`. There is no hosted server or HTTP listener
 in the companion stack.
 
+## The six maps
+
+1. System map — capture, OBS, audio, setup, the control plane
+2. Capture start — read-only `doctor` vs `repair` sequence
+3. Recording lifecycle — `obs-rec` state machine
+4. Post-production — `obs-clip`
+5. Tuning lanes — hot paths and guards
+6. Agent control plane — zero ports
+
+Animated versions (Mermaid cannot animate): `assets/hero.svg` (the five-stage pipeline) and
+`assets/flow.svg` (zero-port control plane: data plane + control plane + guards).
+
 ## 1. System map
 
 ```mermaid
@@ -46,6 +58,12 @@ flowchart LR
   OB[Omarchy bar widget mcpvot.obs-rust] --> CLI
   RECSTATE[obs-rec.state<br/>written by every record start/stop<br/>record_action_with: CLI · MCP · HUD] --> OB
   CLIP[obs-clip bundle / captions<br/>captions always thermal-gated] --> MKV
+  classDef cy fill:#08131a,stroke:#38e8f2,color:#e6f3f8;
+  classDef gr fill:#08160f,stroke:#a7f25a,color:#e6f3f8;
+  classDef am fill:#1a1408,stroke:#f6c453,color:#e6f3f8;
+  class M,P,SRC,PTL,GTH,PRV,PW,HS,APP,AU,WS,CLI,MCP,HUD,HP,OB,CLIP cy;
+  class ENC,MKV,RECSTATE gr;
+  class SETUP,AP,SLICE,KEY,DISK am;
 ```
 
 ## 2. Capture start (sequence: read-only doctor vs repair)
@@ -135,6 +153,12 @@ flowchart LR
   GATE -.->|only with --web| AC
   GATE -.->|only with --web| TRIM
   GATE -.->|always before whisper| CAP
+  classDef cy fill:#08131a,stroke:#38e8f2,color:#e6f3f8;
+  classDef gr fill:#08160f,stroke:#a7f25a,color:#e6f3f8;
+  classDef am fill:#1a1408,stroke:#f6c453,color:#e6f3f8;
+  class MKV,PROBE,REMUX,WEB,VERT,BLUR,SHEET,TRIM,CAP cy;
+  class BUN,AC gr;
+  class GATE am;
 ```
 
 ## 5. Tuning lanes (hot paths)
@@ -172,4 +196,10 @@ flowchart LR
   CLI -->|audio mute state + toggles| MIX[Audio Mixer inputs]
   CLI -->|selftest scorecard| HEALTH[(2 MCP tools · setup dry-run · disk · zero HUD ports)]
   CLI -->|apply-profile preset| ENC[(recordEncoder.json + backups)]
+  classDef cy fill:#08131a,stroke:#38e8f2,color:#e6f3f8;
+  classDef gr fill:#08160f,stroke:#a7f25a,color:#e6f3f8;
+  classDef am fill:#1a1408,stroke:#f6c453,color:#e6f3f8;
+  class AG,HP,HUD cy;
+  class MCP,CLI,HEALTH gr;
+  class OBS,CLIPS,MIX,ENC am;
 ```

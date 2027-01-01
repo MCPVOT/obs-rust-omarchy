@@ -1,5 +1,18 @@
 # obs-rust-omarchy
 
+<p align="center">
+  <img src="assets/hero.svg" width="100%" alt="obs-rust-omarchy — Monitor → ScreenCast portal → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV recordings">
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/code-MIT-38e8f2?style=flat-square" alt="code: MIT"></a>
+  <a href="LICENSE-DOCS.md"><img src="https://img.shields.io/badge/docs-CC%20BY--SA%204.0-a7f25a?style=flat-square" alt="docs: CC BY-SA 4.0"></a>
+  <img src="https://img.shields.io/badge/Rust-stable-f6c453?style=flat-square&amp;logo=rust&amp;logoColor=04080c" alt="Rust stable">
+  <img src="https://img.shields.io/badge/OBS--Studio--Rust-1.1.3--beta-38e8f2?style=flat-square" alt="OBS-Studio-Rust 1.1.3-beta">
+  <img src="https://img.shields.io/badge/listening%20ports-0-a7f25a?style=flat-square" alt="zero listening ports">
+  <a href="https://github.com/MCPVOT/obs-rust-omarchy/actions/workflows/ci.yml"><img src="https://github.com/MCPVOT/obs-rust-omarchy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
 **OBS-Studio-Rust, tuned for Omarchy/Hyprland — for humans and coding agents.**
 
 A companion project for [obs-rust/obs-studio](https://github.com/obs-rust/obs-studio) (the
@@ -18,23 +31,13 @@ Reference setup: Omarchy 4.6 / Hyprland on a Ryzen AI MAX+ / Radeon 8060S machin
 HEVC, 2560×1440@60). Nothing is tied to it: swap the encoder/device in `profiles/` and the
 paths in `config.toml` — theme, keybinds, plugins, CLI, Studio HUD and docs stay the same.
 
-```mermaid
-flowchart LR
-  M[Monitor] -->|ScreenCast portal| P[PipeWire stream]
-  P --> OBS[OBS-Studio-Rust]
-  OBS -->|OpenGL EGL| R[GPU render]
-  R -->|VAAPI / NVENC| E[Encoder]
-  E --> F[(MKV recordings)]
-  AU[PipeWire audio] --> OBS
-  WS[obs-websocket 127.0.0.1:4455] -.-> OBS
-  K[Hyprland keybinds] --> CLI[Rust CLI<br/>obs-ws / obs-rec / obs-open / obs-size / obs-clip]
-  CLI --> WS
-  MCP[obs-ws mcp · obs_ctl + obs_help] --> WS
-  HUD[obs-studio-hud · Tauri v2<br/>in-process IPC · zero ports] --> CLI
-  H[Hermes plugin obs-rust] --> CLI
-  O[Omarchy bar widget] --> CLI
-  REC[(obs-rec.state)] --> O
-```
+<p align="center">
+  <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
+</p>
+
+**Jump to:** [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [What's inside](#whats-inside) ·
+[Omarchy integration](#omarchy-integration) · [Hermes integration](#hermes-integration--fine-tuned-for-agentic-work) ·
+[Engineering maps & docs](#engineering-maps--docs) · [Contributing](#contributing--leaderboard)
 
 ## Quick start
 
@@ -149,7 +152,7 @@ contact-sheet lightbox.
     `active-chapters.json` sidecar on stop), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`,
     `obs-leaderboard`
 - `studio-app/` + `studio/index.html` — **zero-Node, zero-server Tauri v2 native desktop app**
-  (`obs-studio-hud`, ~6.1 MB stripped ELF, **zero listening TCP ports** — direct in-process
+  (`obs-studio-hud`, stripped ELF, **zero listening TCP ports** — direct in-process
   Rust IPC via `window.__TAURI__.core.invoke`): live preview with S/M/L/WIDE sizing,
   1-click portal repair + display picker (offline repair reconnects a stale portal first),
   instant window sizing, close OBS, Demo DND toggle (DND is always restored on stop),
@@ -173,6 +176,9 @@ contact-sheet lightbox.
   `obs_rust_sources`, `obs_rust_studio`, `obs_rust_window` (incl. `hud`), `obs_rust_clip`.
 - `omarchy-plugin/mcpvot.obs-rust/` — Omarchy bar widget (`○ OBS` / `● REC`: left record,
   middle `obs-ws repair`, right native Studio HUD; XDG-clean, watches `obs-rec.state`).
+- `assets/` — animated SVG hero and zero-port flowgraph (`hero.svg`, `flow.svg`: SMIL
+  `<animate>` / `<animateMotion>` pulses, cyan/green HUD palette, pulses hidden under
+  `prefers-reduced-motion`)
 - `skills/obs-rust-omarchy/` — Hermes skill; `docs/`, `notes/`, `AGENTS.md` — AI customization,
   agent/MCP/computer-use workflows (`docs/AGENT-WORKFLOWS.md`), studio demo pipeline, and maps.
 
@@ -203,7 +209,7 @@ contact-sheet lightbox.
 - `docs/AI-CUSTOMIZATION.md` — 3-step AI onboarding (`obs-ws doctor` → `config.toml` + GPU encoder preset → `ffprobe` verify)
 - `docs/STUDIO-WORKFLOW.md` — product/demo video showcasing: chapters, privacy blur, `obs-clip` bundle/autocut/trim/captions, local whisper.cpp subtitles
 - `docs/ARCHITECTURE.md` — zero-server system map, runtime wiring, health checks
-- `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes
+- `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes, agent control plane (six flowgraphs; the animated version is `assets/flow.svg`)
 - `docs/WORKFLOWS.md` — install (`obs-rust setup`), preview recovery (the Share step), recording stint, tuning, publish
 - `docs/ROADMAP.md` — live UI zoom theme override, Omarchy plugin packaging, upstream PRs, fork build
 - `docs/SKILL-AUDIT.md` — public/local boundary & cross-agent builder/reviewer pattern

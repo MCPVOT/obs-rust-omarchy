@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" role="img" aria-labelledby="f-title f-desc">
+<title id="f-title">obs-rust-omarchy — zero-port control plane flowgraph</title>
+<desc id="f-desc">Data plane: monitor to ScreenCast portal to PipeWire to OBS-Studio-Rust to VAAPI HEVC to MKV to obs-clip. Control plane: Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and the Hermes plugin or MCP server all call the Rust CLI, which talks to OBS over the loopback obs-websocket on 127.0.0.1:4455.</desc>
+<defs>
+<pattern id="fgrid" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1.4" cy="1.4" r="1" fill="#0e1c24"/></pattern>
+<marker id="farrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38e8f2"/></marker>
+<marker id="farrowg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#a7f25a"/></marker>
+<marker id="farrowa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#f6c453"/></marker>
+</defs>
+<style>
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+@media (prefers-reduced-motion: reduce){.pk,.wave{display:none}}
+</style>
+<rect width="1200" height="600" rx="18" fill="#04080c"/>
+<rect width="1200" height="600" rx="18" fill="url(#fgrid)" opacity=".7"/>
+<rect x="1" y="1" width="1198" height="598" rx="17" fill="none" stroke="#12323c"/>
+
+<text x="28" y="34" font-size="15" fill="#e6f3f8" font-weight="700">obs-rust-omarchy — zero-port control plane</text>
+<text x="1172" y="34" font-size="10" fill="#6f8b98" text-anchor="end">every action is a CLI call · JSON receipts · no HTTP server</text>
+<line x1="28" y1="46" x2="1172" y2="46" stroke="#16323d"/>
+
+<text x="28" y="76" font-size="10" fill="#38e8f2" letter-spacing="1.6">DATA PLANE</text>
+<text x="1172" y="76" font-size="10" fill="#6f8b98" text-anchor="end">capture → encode → files</text>
+
+<!-- data plane boxes -->
+<rect x="28" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M40 88 H188" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="40" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">MONITOR</text>
+<text x="40" y="136" font-size="9.5" fill="#9fb6c2">ScreenCast picker</text>
+<rect x="28" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#38e8f2" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="0s" repeatCount="indefinite"/></rect>
+
+<path d="M204 126 H216" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>
+<circle class="pk" r="2.8" fill="#00ff9c"><animateMotion dur="1.5s" begin="0.00s" repeatCount="indefinite" path="M 202 126 H 220"/></circle>
+
+<rect x="222" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M234 88 H382" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="234" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">PIPEWIRE</text>
+<text x="234" y="136" font-size="9.5" fill="#9fb6c2">BGRA 60 fps + audio</text>
+<rect x="222" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#38e8f2" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="1.2s" repeatCount="indefinite"/></rect>
+
+<path d="M398 126 H410" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>
+<circle class="pk" r="2.8" fill="#00ff9c"><animateMotion dur="1.5s" begin="0.30s" repeatCount="indefinite" path="M 396 126 H 414"/></circle>
+
+<rect x="416" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M428 88 H576" stroke="#00ff9c" stroke-width="1.6" opacity=".9"/>
+<text x="428" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">OBS-STUDIO-RUST</text>
+<text x="428" y="136" font-size="9.5" fill="#9fb6c2">OpenGL EGL · GPU render</text>
+<rect x="416" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#00ff9c" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="2.4s" repeatCount="indefinite"/></rect>
+
+<path d="M592 126 H604" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>
+<circle class="pk" r="2.8" fill="#00ff9c"><animateMotion dur="1.5s" begin="0.60s" repeatCount="indefinite" path="M 590 126 H 608"/></circle>
+
+<rect x="610" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M622 88 H770" stroke="#a7f25a" stroke-width="1.6" opacity=".9"/>
+<text x="622" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">VAAPI HEVC</text>
+<text x="622" y="136" font-size="9.5" fill="#9fb6c2">Main10 · CQP 20 · P010</text>
+<rect x="610" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#a7f25a" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="3.6s" repeatCount="indefinite"/></rect>
+
+<path d="M786 126 H798" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>
+<circle class="pk" r="2.8" fill="#00ff9c"><animateMotion dur="1.5s" begin="0.90s" repeatCount="indefinite" path="M 784 126 H 802"/></circle>
+
+<rect x="804" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M816 88 H964" stroke="#f6c453" stroke-width="1.6" opacity=".9"/>
+<text x="816" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">MKV</text>
+<text x="816" y="136" font-size="9.5" fill="#9fb6c2">obs-rec.state · chapters</text>
+<rect x="804" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#f6c453" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="4.8s" repeatCount="indefinite"/></rect>
+
+<path d="M980 126 H992" stroke="#f6c453" stroke-width="1.4" marker-end="url(#farrowa)" opacity=".85"/>
+<circle class="pk" r="2.8" fill="#f6c453"><animateMotion dur="1.5s" begin="1.20s" repeatCount="indefinite" path="M 978 126 H 996"/></circle>
+
+<rect x="998" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M1010 88 H1158" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="1010" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">obs-clip</text>
+<text x="1010" y="136" font-size="9.5" fill="#9fb6c2">bundle · web · captions</text>
+
+<!-- obs-websocket loopback box -->
+<rect x="888" y="190" width="284" height="52" rx="10" fill="#08131a" stroke="#16323d"/>
+<path d="M900 190 H1160" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="900" y="214" font-size="11.5" fill="#e6f3f8" font-weight="700">obs-websocket</text>
+<text x="900" y="230" font-size="9.5" fill="#9fb6c2">127.0.0.1:4455 · loopback only</text>
+<path d="M888 216 H502 V 172" fill="none" stroke="#38e8f2" stroke-width="1.4" stroke-dasharray="5 6" opacity=".85" marker-end="url(#farrow)"/>
+<circle class="pk" r="2.8" fill="#00e5ff"><animateMotion dur="3.6s" repeatCount="indefinite" path="M 888 216 H 502 V 172"/></circle>
+
+<!-- control plane: CLI bar -->
+<rect x="28" y="262" width="1144" height="68" rx="12" fill="#071019" stroke="#14313c"/>
+<path d="M40 262 H1160" stroke="#00ff9c" stroke-width="1.8" opacity=".9"/>
+<text x="44" y="289" font-size="12.5" fill="#e6f3f8" font-weight="700">RUST CLI — obs-ws · obs-rec · obs-open · obs-close · obs-move · obs-size · obs-zoom · obs-clip · obs-leaderboard</text>
+<text x="44" y="308" font-size="9.5" fill="#9fb6c2">10 binaries · std + serde_json only · JSON receipts · zero shell scripts · zero listening ports</text>
+<text x="1156" y="308" font-size="9.5" fill="#6f8b98" text-anchor="end">CLI calls obs-websocket → OBS</text>
+<path d="M1014 262 V 248" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>
+<circle class="pk" r="2.6" fill="#00e5ff"><animateMotion dur="1.6s" begin="0.4s" repeatCount="indefinite" path="M 1014 262 V 246"/></circle>
+
+<!-- controllers row -->
+<rect x="28" y="350" width="265" height="66" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M40 350 H281" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="40" y="375" font-size="12" fill="#e6f3f8" font-weight="700">HYPRLAND KEYBINDS</text>
+<text x="40" y="392" font-size="9.5" fill="#9fb6c2">F1 / F2 · SUPER+ALT+O K M</text>
+
+<rect x="313" y="350" width="265" height="66" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M325 350 H566" stroke="#38e8f2" stroke-width="1.6" opacity=".9"/>
+<text x="325" y="375" font-size="12" fill="#e6f3f8" font-weight="700">OMARCHY BAR WIDGET</text>
+<text x="325" y="392" font-size="9.5" fill="#9fb6c2">○ OBS / ● REC · obs-ws repair</text>
+
+<rect x="598" y="350" width="265" height="66" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M610 350 H851" stroke="#a7f25a" stroke-width="1.6" opacity=".9"/>
+<text x="610" y="375" font-size="12" fill="#e6f3f8" font-weight="700">STUDIO HUD · TAURI V2</text>
+<text x="610" y="392" font-size="9.5" fill="#9fb6c2">in-process IPC · 0 ports</text>
+
+<rect x="883" y="350" width="265" height="66" rx="10" fill="#071019" stroke="#14313c"/>
+<path d="M895 350 H1136" stroke="#a7f25a" stroke-width="1.6" opacity=".9"/>
+<text x="895" y="375" font-size="12" fill="#e6f3f8" font-weight="700">HERMES PLUGIN · MCP</text>
+<text x="895" y="392" font-size="9.5" fill="#9fb6c2">obs_ctl + obs_help · stdio</text>
+
+<path d="M160 350 V 336" stroke="#a7f25a" stroke-width="1.4" marker-end="url(#farrowg)" opacity=".85"/>
+<path d="M445 350 V 336" stroke="#a7f25a" stroke-width="1.4" marker-end="url(#farrowg)" opacity=".85"/>
+<path d="M730 350 V 336" stroke="#a7f25a" stroke-width="1.4" marker-end="url(#farrowg)" opacity=".85"/>
+<path d="M1015 350 V 336" stroke="#a7f25a" stroke-width="1.4" marker-end="url(#farrowg)" opacity=".85"/>
+
+<!-- guard / invariant chips -->
+<rect x="28" y="440" width="125" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="44" y="461" font-size="10.5" fill="#9fb6c2">obs.slice 150%</text>
+<rect x="165" y="440" width="125" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="181" y="461" font-size="10.5" fill="#9fb6c2">thermal_guard_c</text>
+<rect x="302" y="440" width="158" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="318" y="461" font-size="10.5" fill="#9fb6c2">disk guard &lt; 10 GiB</text>
+<rect x="472" y="440" width="158" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="488" y="461" font-size="10.5" fill="#9fb6c2">zero listening ports</text>
+<rect x="642" y="440" width="178" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="658" y="461" font-size="10.5" fill="#9fb6c2">Tauri v2 HUD · 0 ports</text>
+<rect x="832" y="440" width="165" height="34" rx="17" fill="#08131a" stroke="#16323d"/>
+<text x="848" y="461" font-size="10.5" fill="#9fb6c2">std + serde_json only</text>
+
+<text x="28" y="512" font-size="10.5" fill="#6f8b98">obs-ws doctor (read-only) · obs-ws selftest (JSON scorecard) · obs-ws mcp (2 tools, ~110 schema tokens) · obs-ws repair (stale portal only)</text>
+
+<text x="28" y="558" font-size="10.5" fill="#6f8b98">github.com/MCPVOT/obs-rust-omarchy · MIT code / CC BY-SA 4.0 docs</text>
+<text x="1172" y="558" font-size="10.5" fill="#38e8f2" text-anchor="end">OBS-Studio-Rust 1.1.3-beta · obs-websocket 5.x</text>
+</svg>
