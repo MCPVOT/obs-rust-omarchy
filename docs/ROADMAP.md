@@ -11,27 +11,44 @@
   cyan hairlines, status colours, no pink/white/purple.
 - HUD Game profile: 1440p60 HEVC VAAPI 40 Mbps CBR MKV on the iGPU; Mic muted.
 - `obs.slice` cap (150 % / weight 50 / 6 G) + Rust launcher in the slice; idempotent
-  `obs-rust setup [--dry-run]` installer.
+  `obs-rust setup [--dry-run]` installer (config.toml, obs.slice, portal drop-in, HUD desktop
+  entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`
+  (backups first, refuses while OBS runs).
 - obs-websocket enabled + **100% Rust CLI** (`obs-ws`, `obs-rec`, `obs-open`, `obs-close`,
   `obs-move`, `obs-zoom`, `obs-size`, `obs-clip`, `obs-leaderboard`, `obs-rust`), Hyprland
   keybinds, Omarchy menu row.
-- `obs-ws doctor` (stale portal detection, redacted JSON) + `obs-ws repair` (restart stale
-  portal, fit canvas, open picker, focus OBS) + permanent portal drop-in
+- `obs-ws doctor` (read-only redacted JSON: stale portal detection, encoders, disk) +
+  `obs-ws repair` (restart stale portal, fit canvas, open picker, focus OBS; reconnects a
+  stale portal even when OBS is offline) + permanent portal drop-in
   `PartOf=pipewire.service`.
-- `obs-ws preview`, `scene`, `chapter`, `pause`, and the lean **2-tool Rust MCP server**
-  (`obs-ws mcp`: `obs_ctl` + `obs_help`, ~110 schema tokens, persistent WS, `--full` opt-in).
+- `obs-ws preview`, `scene`, `chapter`, `pause`, `mute [input] [--on|--off]` (audio input
+  list + mute toggle), `selftest` (JSON scorecard: setup dry-run, 2-tool MCP byte budget,
+  clip list, disk, zero HUD sockets), and the lean **2-tool Rust MCP server** (`obs-ws mcp`:
+  `obs_ctl` + `obs_help`, ~110 schema tokens, persistent WS, `--full` opt-in; `obs_ctl` ops
+  incl. `audio`, `apply_profile`, `window hud`).
 - `obs-clip` pipeline: lossless remux, 1080p web MP4, 9:16 vertical, privacy blur, contact
   sheet, `autocut` RETAKE removal, `trim`, one-command `bundle` with rebased `chapters.md`,
-  hardware-agnostic local whisper.cpp `captions`, thermal ceiling check.
+  hardware-agnostic local whisper.cpp `captions`, thermal ceiling check (`thermal_guard_c`
+  on web/vertical/blur/sheet/autocut --web/trim --web/bundle/captions --burn).
+- Live chapter sidecar `active-chapters.json` in the state dir, finalized to
+  `<stem>.chapters.json` next to the recording on stop.
 - Floating window rules (no tiling, no `hyprbars:no_bar`); instant transform-aware
   `obs-size` S/M/L/FULL; `obs-move` left↔right.
-- UI font zoom: `obs-zoom +/-/0` (FontScale 8–16, default 10) bound SUPER+ALT+= / - / 0.
+- UI font zoom: `obs-zoom +/-/0` (FontScale 8–16, default 10) bound SUPER+ALT+= / - / 0;
+  refused while recording because it restarts OBS.
 - **Zero-server native Studio HUD**: standalone Tauri v2 app (`studio-app/` → `obs-studio-hud`,
   ~6 MB stripped ELF, zero Node/npm, zero listening ports, direct in-process IPC, Wayland AMD
-  DMABUF guard), embedding `studio/index.html` with captions/open-folder/whisper pill/busy
-  feedback/keyboard shortcuts.
-- Quickshell Omarchy bar widget (`○ OBS` / `● REC`, left record / middle repair / right HUD)
-  and Hermes plugin v0.3.0.
+  DMABUF guard), embedding `studio/index.html` with live preview + S/M/L/WIDE, Audio Mixer
+  mute buttons, Disk chip + low-disk guard, Profile/Encoder badge + 1-click FIX VAAPI,
+  inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `Esc`),
+  last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND cleanup, offline repair,
+  zoom-while-recording guard, whisper pill, busy feedback and keyboard shortcuts.
+- **Omarchy plugin packaged**: `omarchy-plugin/mcpvot.obs-rust/` (and the standalone
+  `MCPVOT/omarchy-obs-rust` repo) — Quickshell bar widget (`○ OBS` / `● REC`; left record,
+  middle `obs-ws repair`, right Studio HUD; zero timers; watches `obs-rec.state` via
+  `Quickshell.env`), validated with `omarchy plugin validate` and `omarchy agent look plugin`.
+- Hermes plugin v0.3.0 (`obs_rust_status`, `obs_rust_record`, `obs_rust_sources`,
+  `obs_rust_studio`, `obs_rust_window` incl. `hud`, `obs_rust_clip` incl. captions `model`).
 - Live portal capture verified with preview + verified 10 s recording; audio calm PipeWire
   quantum 2048 drop-in.
 - Docs: `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/DIAGRAMS.md`, `docs/WORKFLOWS.md`,
@@ -41,15 +58,14 @@
 
 1. **Seamless zoom**: avoid the ~10 s restart — patch OBS-Studio-Rust to apply FontScale live
    from the Appearance signal (upstream-friendly change) or add a View → UI Scale menu. Until
-   then `obs-zoom` restarts the app cleanly.
-2. **Omarchy plugin packaging**: keep the bar widget + launcher + keybinds as an `omarchy-*`
-   plugin (REC dot from `obs-rec.state`; commands: start/stop record, repair portal, resize,
-   zoom, launch native Studio HUD). Treat OBS as a first-class Omarchy app.
-3. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
+   then `obs-zoom` restarts the app cleanly and is blocked while recording.
+2. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
    change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be int 1; string
    names land as 0 → "No usable encoding profile found").
-4. **HUD follow-ups**: clip-row progress/streaming feedback for very long bundles, inline
-   chapters.md viewer, and keep the Tauri IPC schema in lockstep with `cli/` tests.
+3. **HUD follow-ups**: clip-row progress/streaming feedback for very long bundles, inline
+   `chapters.md` viewer, and keep the Tauri IPC schema in lockstep with `cli/` tests.
+4. **Bar widget state sync**: have `obs-ws`/the HUD update `obs-rec.state` too, so the
+   Omarchy indicator follows HUD/MCP record toggles (today only `obs-rec` writes it).
 5. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
    (preview off during gameplay, bitrate 30–40 M, keyint, VRR check); tune from data.
 6. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs

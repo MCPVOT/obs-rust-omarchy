@@ -166,6 +166,29 @@ pre.code{
   margin:6px 0 0;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);
   border-radius:8px;color:var(--dim);font-size:11px;overflow:auto;white-space:pre-wrap;
 }
+button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
+.lastout{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  margin:8px 0 2px;padding:6px 10px;border-radius:8px;
+  background:var(--panel2);border:1px solid var(--line);border-left:2px solid var(--cyan);
+}
+.lastout .k{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.lastout .f{flex:1 1 200px;min-width:0;font-size:10.5px;color:var(--ink);word-break:break-all}
+#lightbox{
+  position:fixed;inset:0;z-index:120;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:12px;padding:22px;
+  background:rgba(4,8,12,.94);
+}
+#lightbox .lbmeta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;max-width:94vw}
+#lightbox .lbtag{font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--cyan)}
+#lightbox .lbname{font-size:11px;color:var(--ink);word-break:break-all}
+#lightbox .lbhint{font-size:10px;color:var(--faint)}
+#lightbox .lbbox{
+  display:flex;align-items:center;justify-content:center;
+  width:min(1400px,94vw);max-height:78vh;background:#020508;
+  border:1px solid var(--line2);border-radius:12px;overflow:hidden;
+}
+#lightbox img{display:block;max-width:100%;max-height:78vh;width:auto;height:auto;object-fit:contain}
 #toast{
   position:fixed;bottom:16px;left:50%;transform:translateX(-50%);
   background:var(--panel2);border:1px solid var(--line2);color:var(--ink);
@@ -248,7 +271,13 @@ pre.code{
     </section>
 
     <section class="panel c4">
-      <h2><span>Window · Scenes · Telemetry</span><span class="hint" id="wsAddr">—</span></h2>
+      <h2>
+        <span>Window · Scenes · Telemetry</span>
+        <span class="row">
+          <button id="btnFixVaapi" class="warn compact" hidden onclick="fixVaapi()" title="Close OBS first, then apply VAAPI HEVC profile">FIX VAAPI</button>
+          <span class="hint" id="wsAddr">—</span>
+        </span>
+      </h2>
 
       <div class="subhead">OBS Window (instant — no restart)</div>
       <div class="btngrid g3">
@@ -304,6 +333,12 @@ pre.code{
           <button onclick="act('open_folder')" title="Open the recordings folder in your file manager">OPEN FOLDER</button>
           <button onclick="refreshClips()">REFRESH CLIPS</button>
         </div>
+        <div class="lastout" id="lastOut" hidden>
+          <span class="k">LAST OUTPUT</span>
+          <span class="f" id="lastOutName">—</span>
+          <button id="btnViewSheet" class="primary compact" onclick="viewLastSheet()" title="Preview the contact sheet inside the HUD">VIEW SHEET</button>
+          <button id="btnOpenOutput" class="compact" onclick="openLastOutput()" title="Open the exported file with xdg-open">OPEN OUTPUT</button>
+        </div>
         <div class="cliplist" id="clipList"><div class="hint">Loading clips…</div></div>
       </div>
 
@@ -326,6 +361,18 @@ pre.code{
     </section>
   </main>
 </div>
+<div id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Contact sheet QA">
+  <div class="lbmeta">
+    <span class="lbtag">CONTACT SHEET QA</span>
+    <span class="lbname" id="lbName">—</span>
+  </div>
+  <div class="lbbox"><img id="lbImg" alt="Contact sheet preview"></div>
+  <div class="lbmeta">
+    <button class="primary" onclick="openLightboxFile()" title="Open this image with your desktop viewer">OPEN FILE</button>
+    <button class="danger" onclick="closeLightbox()" title="Close lightbox (Esc)">× CLOSE</button>
+    <span class="lbhint">Esc closes · images confined to recordings folder</span>
+  </div>
+</div>
 <div id="toast"></div>
 
 <script>
@@ -335,7 +382,9 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:''};
+const lastOut={sheet:'',output:'',label:''};
+let lbPath='';
 
 const ORIG_TITLE=new WeakMap();
 document.querySelectorAll('button').forEach(b=>ORIG_TITLE.set(b,b.title||''));
@@ -434,6 +483,7 @@ function requireIpc(){
 }
 async function apiState(){ return await requireIpc()('get_state'); }
 async function apiClips(){ return await requireIpc()('get_clips'); }
+async function apiImage(path){ return await requireIpc()('get_image_data_url',{path}); }
 async function apiAction(payload){ return await requireIpc()('run_action',{payload}); }
 async function act(action,extra={}){
   try{
@@ -457,6 +507,87 @@ function launchObs(){
   setTimeout(refreshState,1500);
   setTimeout(refreshClips,2200);
 }
+function basename(p){
+  const s=String(p||'');
+  const i=Math.max(s.lastIndexOf('/'),s.lastIndexOf('\\'));
+  return i>=0?s.slice(i+1):s;
+}
+function openLightbox(path,name){
+  if(!path){ toast('No contact sheet to preview',true); return; }
+  openLightboxPath(path,name);
+}
+async function openLightboxPath(path,name){
+  try{
+    const url=await apiImage(path);
+    if(!url){ toast('Image not available (missing or over 12 MiB)',true); return; }
+    const img=document.getElementById('lbImg');
+    const lb=document.getElementById('lightbox');
+    img.src=url;
+    document.getElementById('lbName').textContent=name||basename(path);
+    lbPath=path;
+    lb.hidden=false;
+  }catch(e){
+    toast('Preview failed: '+cleanDetail(e&&e.message?e.message:String(e),'cannot load image'),true);
+  }
+}
+function closeLightbox(){
+  const lb=document.getElementById('lightbox');
+  if(!lb) return;
+  lb.hidden=true;
+  const img=document.getElementById('lbImg');
+  if(img) img.removeAttribute('src');
+  lbPath='';
+}
+function openLightboxFile(){
+  if(!lbPath){ toast('No lightbox image selected',true); return; }
+  act('open_path',{path:lbPath});
+}
+function renderLastOutput(){
+  const bar=document.getElementById('lastOut');
+  if(!bar) return;
+  if(!lastOut.output&&!lastOut.sheet){ bar.hidden=true; return; }
+  document.getElementById('lastOutName').textContent=lastOut.label||'—';
+  setBtn(document.getElementById('btnViewSheet'), !lastOut.sheet,
+    'No contact sheet for this output','Preview the contact sheet inside the HUD');
+  setBtn(document.getElementById('btnOpenOutput'), !lastOut.output,
+    'No output file yet','Open the exported file with xdg-open');
+  bar.hidden=false;
+}
+function rememberClipOutput(j){
+  const d=(j&&j.data)||null;
+  if(!d||typeof d!=='object') return;
+  const pick=(...keys)=>{
+    for(const k of keys){
+      const v=d[k];
+      if(typeof v==='string'&&v.trim()) return v.trim();
+    }
+    return '';
+  };
+  const output=pick('output','web_mp4','vertical_mp4','srt','chapters_md');
+  const sheetKey=pick('sheet_png');
+  const sheet=sheetKey||(/\.(png|jpe?g|webp)$/i.test(output)?output:'');
+  if(!output&&!sheet) return;
+  lastOut.sheet=sheet;
+  lastOut.output=output||sheet;
+  lastOut.label=basename(lastOut.output||lastOut.sheet);
+  renderLastOutput();
+}
+function viewLastSheet(){
+  if(!lastOut.sheet){ toast('No contact sheet yet — run SHEET QA or BUNDLE',true); return; }
+  openLightboxPath(lastOut.sheet,basename(lastOut.sheet));
+}
+function openLastOutput(){
+  if(!lastOut.output){ toast('No output file yet — run a clip export first',true); return; }
+  act('open_path',{path:lastOut.output});
+}
+async function fixVaapi(){
+  if(lastState.reachable){
+    toast('Close OBS first, then apply VAAPI HEVC profile',true);
+    return;
+  }
+  const j=await act('apply_profile',{preset:'vaapi-hevc'});
+  if(j&&j.ok!==false) setTimeout(refreshState,400);
+}
 function toggleRecord(){
   if(!lastState.reachable){
     toast('OBS offline — launch OBS first',true);
@@ -478,7 +609,10 @@ async function runClip(btn,payload,label){
   try{
     const j=await apiAction({action:'clip',...payload});
     if(!j||j.ok===false) toast(cleanDetail((j&&(j.error||j.detail))||'', label+' failed'),true);
-    else toast(cleanDetail(j.detail, label.toLowerCase()+' ok'));
+    else{
+      rememberClipOutput(j);
+      toast(cleanDetail(j.detail, label.toLowerCase()+' ok'));
+    }
   }catch(e){
     toast('Request error: '+cleanDetail(e&&e.message?e.message:String(e), label+' failed'),true);
   }finally{
@@ -599,6 +733,15 @@ function applyControls(st){
   const zoomDisabled=offline||rec;
   const zoomTip=offline?'Launch OBS first':'Stop recording before changing OBS text scale — restarts OBS';
   document.querySelectorAll('.zoombtn').forEach(b=>setBtn(b, zoomDisabled, zoomTip));
+
+  const btnFix=document.getElementById('btnFixVaapi');
+  if(btnFix){
+    const enc=String(lastState.encoder||'').toLowerCase();
+    btnFix.hidden=!(enc==='none'||enc==='obs_x264');
+    setBtn(btnFix, st.reachable,
+      'Close OBS first, then apply VAAPI HEVC profile',
+      'Apply VAAPI HEVC profile (OBS closed)');
+  }
 }
 
 async function refreshState(){
@@ -619,6 +762,7 @@ async function refreshState(){
     lastState.paused=paused;
     lastState.hasStream=hasStream;
     lastState.diskLow=!!d.disk_low;
+    lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
     applyControls(lastState);
 
     const led=document.getElementById('recLed');
@@ -773,6 +917,28 @@ async function refreshClips(){
       r.querySelector('.name').textContent=c.name;
       r.querySelector('.sub').textContent=`${fmtBytes(c.size)} · ${c.modified||''}`;
       const btns=r.querySelector('.row');
+      const isImg=/\.(png|jpe?g|webp)$/i.test(c.name||c.path||'');
+      if(isImg){
+        const nm=r.querySelector('.name');
+        nm.style.cursor='pointer';
+        nm.title='Preview this contact sheet inside the HUD';
+        nm.onclick=()=>openLightboxPath(c.path,c.name);
+        const vb=document.createElement('button');
+        vb.textContent='VIEW SHEET';
+        vb.className='clipact primary';
+        vb.title='Preview this contact sheet inside the HUD';
+        vb.onclick=()=>openLightboxPath(c.path,c.name);
+        btns.appendChild(vb);
+        const ob=document.createElement('button');
+        ob.textContent='OPEN FILE';
+        ob.className='clipact';
+        ob.title='Open this image with your desktop viewer';
+        ob.onclick=()=>act('open_path',{path:c.path});
+        btns.appendChild(ob);
+        item.appendChild(r);
+        list.appendChild(item);
+        return;
+      }
       [
         ['AUTO-CUT','autocut',{web:true},'Drop RETAKE takes and export 1080p MP4'],
         ['BUNDLE','bundle',{},'One-command showcase bundle: clean web MP4 + contact sheet + chapters.md'],
@@ -890,8 +1056,16 @@ document.getElementById('chapInput').addEventListener('keydown',e=>{
   }
   addChapter();
 });
+document.getElementById('lightbox').addEventListener('click',e=>{
+  if(e.target&&e.target.id==='lightbox') closeLightbox();
+});
 document.addEventListener('keydown',e=>{
   if(e.metaKey||e.ctrlKey||e.altKey||e.repeat) return;
+  const lb=document.getElementById('lightbox');
+  if(lb&&!lb.hidden){
+    if(e.key==='Escape'){ e.preventDefault(); closeLightbox(); }
+    return;
+  }
   if(isTypingTarget(document.activeElement)) return;
   const k=(e.key||'').toLowerCase();
   if(k==='+'||e.key==='='||e.key===']') applyScale(uiScale+0.1);

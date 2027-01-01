@@ -48,6 +48,22 @@ def _run(*args: str, timeout: float = 10.0) -> str:
     return _run_bin("obs-ws", "OBS_WS_BIN", *args, timeout=timeout)
 
 
+def _spawn_detached(name: str, env_key: str) -> str:
+    """Launch a GUI helper (e.g. obs-studio-hud) detached from this agent process."""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    path = _bin(name, env_key)
+    subprocess.Popen(
+        [path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    return path
+
+
 def _json(text: str) -> Any:
     try:
         return json.loads(text)
@@ -123,7 +139,13 @@ def tool_window(args: Mapping[str, Any] | None = None) -> str:
     if action == "zoom":
         arg = value or "--get"
         return json.dumps({"ok": True, "result": _run_bin("obs-zoom", "OBS_ZOOM_BIN", arg, timeout=30.0)[:300]})
-    return json.dumps({"ok": False, "error": "action must be open|close|move|size|zoom"})
+    if action == "hud":
+        try:
+            path = _spawn_detached("obs-studio-hud", "OBS_HUD_BIN")
+        except Exception as exc:
+            return json.dumps({"ok": False, "action": "hud", "error": str(exc)})
+        return json.dumps({"ok": True, "action": "hud", "result": f"launched {path}"})
+    return json.dumps({"ok": False, "error": "action must be open|close|move|size|zoom|hud"})
 
 
 def tool_clip(args: Mapping[str, Any] | None = None) -> str:
@@ -138,12 +160,15 @@ def tool_clip(args: Mapping[str, Any] | None = None) -> str:
         cmd = [op, path]
         if op == "web" and data.get("res"):
             cmd.extend(["--res", str(data["res"])])
-        if op in ("autocut", "trim") and data.get("web"):
+        if op == "autocut" and data.get("web"):
             cmd.append("--web")
         if op == "bundle" and data.get("vertical"):
             cmd.append("--vertical")
-        if op == "captions" and data.get("burn"):
-            cmd.append("--burn")
+        if op == "captions":
+            if data.get("burn"):
+                cmd.append("--burn")
+            if data.get("model"):
+                cmd.extend(["--model", str(data["model"])])
         return _run_bin("obs-clip", "OBS_CLIP_BIN", *cmd, timeout=240.0)
     if op == "trim":
         start = str(data.get("start", "")).strip()
@@ -222,9 +247,9 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schema(
             "obs_rust_window",
-            "Control the OBS-Studio-Rust desktop window: open/focus, close, move across monitors, resize instantly (small|medium|large|full|+|-), or change OBS UI text scale (+|-|0|--get).",
+            "Control the OBS-Studio-Rust desktop window: open/focus, close, move across monitors, resize instantly (small|medium|large|full|+|-), change OBS UI text scale (+|-|0|--get), or launch the native Studio HUD (hud).",
             {
-                "action": {"type": "string", "enum": ["open", "close", "move", "size", "zoom"], "description": "open | close | move | size | zoom"},
+                "action": {"type": "string", "enum": ["open", "close", "move", "size", "zoom", "hud"], "description": "open | close | move | size | zoom | hud"},
                 "value": {"type": "string", "description": "Preset for size (small|medium|large|full|+|-), or arg for zoom (+|-|0|--get)"},
             },
             required=["action"],
@@ -247,6 +272,7 @@ def register(ctx: Any) -> None:
                 "web": {"type": "boolean", "description": "Transcode to VAAPI 1080p web MP4 (autocut/trim)"},
                 "vertical": {"type": "boolean", "description": "Also export 9:16 vertical MP4 (bundle)"},
                 "burn": {"type": "boolean", "description": "Burn SRT captions into VAAPI MP4 (captions)"},
+                "model": {"type": "string", "description": "Optional ggml whisper.cpp model path (captions)"},
             },
             required=["op"],
         ),

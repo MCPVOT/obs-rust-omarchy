@@ -70,4 +70,6 @@ verification commands and expected output. Agents: read `AGENTS.md` first, then
 
 We keep a **high-value commits leaderboard** (`docs/LEADERBOARD.md`): weighted by merged
 PR value label, not raw commit count — so one solid fix beats ten typos. See the doc for
-weights and run `bin/obs-leaderboard` to refresh.
+weights and refresh it with `obs-leaderboard --write` (built to
+`cli/target/release/obs-leaderboard`; install it to `~/.local/bin/` alongside the other
+Rust binaries).

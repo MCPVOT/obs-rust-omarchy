@@ -1,8 +1,9 @@
 # Diagrams — OBS-Studio-Rust on Omarchy/Hyprland (Mermaid)
 
 GitHub renders these Mermaid blocks. This file is the engineering map kept in git; the live
-runtime can be inspected with `obs-ws doctor`, the native Studio HUD (`obs-studio-hud`) or
-`obs-ws preview`. There is no hosted server or HTTP listener in the companion stack.
+runtime can be inspected with `obs-ws doctor` (read-only), `obs-ws selftest`, the native
+Studio HUD (`obs-studio-hud`) or `obs-ws preview`. There is no hosted server or HTTP listener
+in the companion stack.
 
 ## 1. System map
 
@@ -11,7 +12,7 @@ flowchart LR
   subgraph Capture
     M[Monitor] --> P[xdg-desktop-portal-hyprland<br/>ScreenCast picker + RestoreToken]
     P -->|BGRA frames| SRC[OBS: pipewire-screen-capture-source]
-    PTL[drop-in: PartOf=pipewire.service] -.-> P
+    PTL[portal drop-in: PartOf=pipewire.service] -.-> P
   end
 
   subgraph OBS[OBS-Studio-Rust 1.1.3-beta · obs.slice 150% CPU]
@@ -28,42 +29,55 @@ flowchart LR
     PW -->|monitor| AU
   end
 
+  subgraph Setup[obs-rust installer]
+    SETUP[obs-rust setup<br/>config.toml · obs.slice · portal drop-in · HUD desktop] -.-> PTL
+    SETUP -.-> SLICE[obs.slice]
+    AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc] -->|backup + write| ENC
+  end
+
   WS[obs-websocket<br/>127.0.0.1:4455 loopback] -.-> OBS
   KEY[Hyprland keybinds] --> CLI[Rust CLI<br/>obs-ws / obs-rec / obs-open / obs-close /<br/>obs-move / obs-zoom / obs-size / obs-clip]
   CLI --> WS
   MCP[obs-ws mcp<br/>obs_ctl + obs_help] --> WS
   HUD[obs-studio-hud<br/>Tauri v2 · in-process IPC · zero ports] --> CLI
+  HUD -->|Audio Mixer mute / Audio Mixer state| WS
+  DISK[disk guard<br/>disk_free_gb · disk_low] --> HUD
   HP[Hermes plugin obs-rust] --> CLI
   OB[Omarchy bar widget mcpvot.obs-rust] --> CLI
   RECSTATE[obs-rec.state] --> OB
   CLIP[obs-clip bundle / captions] --> MKV
 ```
 
-## 2. Capture start (sequence)
+## 2. Capture start (sequence: read-only doctor vs repair)
 
 ```mermaid
 sequenceDiagram
   actor U as User
   participant OB as OBS Rust
-  participant CLI as obs-ws CLI / HUD
+  participant DOC as obs-ws doctor
+  participant REP as obs-ws repair
   participant P as xdg-desktop-portal-hyprland
   participant PW as PipeWire
-  U->>CLI: obs-ws doctor (or HUD refresh)
-  CLI->>CLI: compare portal vs pipewire start times
-  alt stale portal / capture 0x0
-    CLI->>P: systemctl --user restart xdg-desktop-portal-hyprland
-    CLI->>OB: fit source bounds OBS_BOUNDS_SCALE_INNER
+  U->>DOC: obs-ws doctor
+  DOC->>DOC: compare portal vs pipewire start times
+  DOC-->>U: JSON only: portal_stale_after_pipewire_restart + capture 0x0 (no side effects)
+  alt stale portal or capture 0x0
+    U->>REP: obs-ws repair (or HUD repair / obs_ctl repair)
+    REP->>P: restart xdg-desktop-portal-hyprland only when stale
+    REP->>OB: fit source bounds OBS_BOUNDS_SCALE_INNER
+    REP->>OB: open Properties picker and focus OBS
+    Note over REP,P: OBS offline? repair still reconnects a stale portal before reporting OBS offline
   end
   U->>OB: click Open Selector (Properties)
-  OB->>P: CreateSession → SelectSources(monitor) → Start
+  OB->>P: CreateSession to SelectSources monitor to Start
   P-->>U: Hyprland share picker (Windows | Outputs | Region)
-  U->>P: Outputs → click display → Share
+  U->>P: Outputs then click display then Share
   P-->>OB: stream fd + restore_token
   OB->>PW: connect stream (BGRA, monitor resolution)
-  PW-->>OB: frames @60fps
-  OB->>CLI: source settings saved (RestoreToken)
-  CLI-->>U: preview live, capture width/height non-zero
-  Note over OB,P: after any PipeWire restart the token is void → repair + picker again
+  PW-->>OB: frames at 60fps
+  OB->>DOC: source settings saved (RestoreToken)
+  DOC-->>U: preview live, capture width/height non-zero
+  Note over OB,P: after any PipeWire restart the token is void and repair + picker runs again
 ```
 
 ## 3. Recording lifecycle
@@ -73,8 +87,9 @@ stateDiagram-v2
   [*] --> Idle
   Idle --> Recording: SUPER+ALT+O (obs-rec toggle) / HUD R / StartRecord
   Recording --> Idle: SUPER+ALT+O / StopRecord
-  Recording --> Paused: pauseRecord (obs-ws pause / HUD P)
-  Paused --> Recording: resume
+  Recording --> Paused: ToggleRecordPause (obs-ws pause / HUD P)
+  Paused --> Recording: ToggleRecordPause (resume)
+  Paused --> Idle: StopRecord
   Recording --> Chapters: obs-ws chapter / HUD + CHAPTER / MARK RETAKE
   Chapters --> Recording
   Recording --> Encoding: GPU encode thread
@@ -82,8 +97,14 @@ stateDiagram-v2
     [*] --> Video
     Video: GPU encoder (VAAPI HEVC profile=1 CBR / NVENC)
     Video --> Audio: 48k stereo, Desktop Audio
-    Audio --> MKV: adv_file_output + .chapters.json sidecar
+    Audio --> MKV: adv_file_output + active-chapters.json
   }
+  note right of Recording
+    Demo DND: makoctl do-not-disturb armed on start, always restored on stop
+    Audio Mixer: obs-ws mute / HUD mute toggles SetInputMute
+    Disk guard: disk_low warns in the HUD header and blocks REC when low
+    Chapters: active-chapters.json lives in the state dir until stop
+  end note
   Idle --> [*]: obs-close (ConfirmOnExit=false)
 ```
 
@@ -102,11 +123,14 @@ flowchart LR
   MKV --> CAP[captions · whisper.cpp SRT / --burn MP4]
   MKV --> BUN[bundle · autocut + web + sheet + rebased chapters.md]
   AC --> BUN
-  GATE[thermal ceiling check<br/>config.toml thermal_guard_c] -.-> BUN
+  GATE[thermal ceiling check<br/>config.toml thermal_guard_c<br/>refuses within 2 °C] -.-> BUN
   GATE -.-> WEB
   GATE -.-> VERT
   GATE -.-> BLUR
-  GATE -.-> CAP
+  GATE -.-> SHEET
+  GATE -.->|only with --web| AC
+  GATE -.->|only with --web| TRIM
+  GATE -.->|only with --burn| CAP
 ```
 
 ## 5. Tuning lanes (hot paths)
@@ -134,11 +158,14 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  AG[Any agent/model] -->|stdio JSON-RPC| MCP[obs-ws mcp<br/>obs_ctl + obs_help]
+  AG[Any agent/model] -->|stdio JSON-RPC| MCP[obs-ws mcp<br/>obs_ctl: status/audio/doctor/repair/<br/>record/pause/scene/chapter/preview/<br/>window/clip/apply_profile + obs_help]
   AG -->|optional shim| HP[Hermes plugin obs-rust]
   MCP --> CLI[Rust CLI library / binaries]
   HP --> CLI
   HUD[obs-studio-hud Tauri v2] -->|in-process IPC| CLI
   CLI -->|loopback obs-websocket :4455| OBS[OBS-Studio-Rust]
   CLI -->|FFmpeg VAAPI| CLIPS[(web / vertical / blur / bundle / captions)]
+  CLI -->|audio mute state + toggles| MIX[Audio Mixer inputs]
+  CLI -->|selftest scorecard| HEALTH[(2 MCP tools · setup dry-run · disk · zero HUD ports)]
+  CLI -->|apply-profile preset| ENC[(recordEncoder.json + backups)]
 ```

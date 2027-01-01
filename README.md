@@ -33,6 +33,7 @@ flowchart LR
   HUD[obs-studio-hud · Tauri v2<br/>in-process IPC · zero ports] --> CLI
   H[Hermes plugin obs-rust] --> CLI
   O[Omarchy bar widget] --> CLI
+  REC[(obs-rec.state)] --> O
 ```
 
 ## Quick start
@@ -42,30 +43,38 @@ git clone https://github.com/MCPVOT/obs-rust-omarchy && cd obs-rust-omarchy
 # 1. 100% Rust CLI (10 binaries, 0 shell scripts, 0 listening companion ports — std + serde_json only)
 cargo build --release --manifest-path cli/Cargo.toml
 install -m755 cli/target/release/{obs-rust,obs-ws,obs-rec,obs-open,obs-close,obs-move,obs-size,obs-zoom,obs-clip,obs-leaderboard} ~/.local/bin/
-# 2. install repo assets idempotently (theme, profile, slice, portal drop-in, hypr float rule, config template)
+# 2. install the portable assets idempotently: config.toml (only when absent), obs.slice,
+#    portal drop-in and the obs-studio-hud.desktop entry (daemon-reload runs best-effort)
 obs-rust setup              # add --dry-run to print the plan as JSON
-systemctl --user daemon-reload
-# 3. Optional: native zero-port Tauri v2 Studio HUD desktop app (zero Node/npm, zero HTTP server — requires webkit2gtk-4.1)
+# 3. copy the OBS-side assets separately (OBS must be closed while editing its config):
+install -Dm644 themes/CyanHUD.ovt ~/.config/obs-studio-rust/themes/CyanHUD.ovt
+cp -r "profiles/HUD Game" ~/.config/obs-studio-rust/basic/profiles/
+cp hypr/obs.lua ~/.config/hypr/obs.lua   # and require("obs") from hyprland.lua
+#    …or let Rust write a hardware encoder preset (backs up existing files first):
+obs-rust apply-profile --preset vaapi-hevc      # --dry-run reports obs_running without writing
+# 4. Optional: native zero-port Tauri v2 Studio HUD desktop app (zero Node/npm, zero HTTP server — requires webkit2gtk-4.1)
 cargo build --release --manifest-path studio-app/Cargo.toml
 install -m755 studio-app/target/release/obs-studio-hud ~/.local/bin/
-install -Dm644 desktop/obs-studio-hud.desktop ~/.local/share/applications/obs-studio-hud.desktop
-# 4. launch OBS and run diagnostics (or launch native `obs-studio-hud`):
+# 5. launch OBS and run diagnostics (or launch native `obs-studio-hud`):
 obs-open && obs-ws doctor
 ```
 
 - `user.ini`: `[Basic] Profile=HUD Game` · `[Appearance] Theme=com.obsproject.Yami.CyanHUD`
   · `[General] FirstRun=false` · `[BasicWindow] ConfirmOnExit=false`.
-- obs-websocket: enable in OBS (`server_enabled: true`, keep auth, loopback only — port
+- `obs-websocket`: enable in OBS (`server_enabled: true`, keep auth, loopback only — port
   auto-read from `config.json`).
-- Capture: `obs-ws repair` (or `obs-ws props`) → **Open Selector → Outputs → monitor → Share → OK**.
+- Capture: `obs-ws repair` (or `obs-ws props` for the picker alone) → **Open Selector →
+  Outputs → monitor → Share → OK**. `obs-ws doctor` is read-only — it reports
+  `portal_stale_after_pipewire_restart` but never restarts anything.
 - Encoder: **VAAPI HEVC needs `"profile": 1` (integer) in `recordEncoder.json`** — string
-  names parse to 0 → `No usable encoding profile found`.
+  names parse to 0 → `No usable encoding profile found`. `obs-rust apply-profile` writes the
+  integer form and refuses while OBS is running.
 - Stale portal fix: `systemd/xdg-desktop-portal-hyprland.partof-pipewire.conf`
   (`PartOf=pipewire.service`) permanently prevents the 5 s black-preview timeout after a
   PipeWire restart; `obs-ws repair` recovers live without touching audio/mic.
 - Personalization: edit `~/.config/obs-rust-omarchy/config.toml` (monitors, capture source,
-  AppImage path, thermal limit, whisper model) — or ask an AI agent to run `obs-ws doctor`
-  and follow `docs/AI-CUSTOMIZATION.md`.
+  AppImage path, thermal limit, whisper binary/model) — or ask an AI agent to run
+  `obs-ws doctor` and follow `docs/AI-CUSTOMIZATION.md`.
 
 ## Keybinds (Hyprland)
 
@@ -79,7 +88,8 @@ obs-open && obs-ws doctor
 | SUPER + drag | move (left) / resize (right) the floating window |
 
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,
-`1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom.
+`1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the
+contact-sheet lightbox.
 
 ## What's inside
 
@@ -90,35 +100,57 @@ Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pau
   keyint, 0 B-frames, MKV → `~/Videos/OBS-Rust`, 2560×1440@60 NV12/BT.709, 48 kHz AAC 256k.
 - `systemd/` — `obs.slice` (CPUQuota 150 %, CPUWeight 50, MemoryHigh 4G, MemoryMax 6G) and
   `xdg-desktop-portal-hyprland.partof-pipewire.conf` (portal restart ordering fix).
+- `hypr/obs.lua` — float + slight transparency rule (require it from `hyprland.lua`).
 - `cli/` — **100% Rust** crate `obs-rust-cli` (`serde_json` only — 10 binaries, 0 shell
   scripts, 0 listening ports):
-  - `obs-rust` — AppImage launcher in `obs.slice` + idempotent `obs-rust setup [--dry-run]` installer
-  - `obs-ws` — WebSocket v5 client: `info|list|settings|props|doctor|repair|preview|scene|chapter|pause|mcp|req`
-    (`doctor` detects stale portal after PipeWire restart; `repair` restarts stale portal,
-    fits canvas `OBS_BOUNDS_SCALE_INNER`, opens picker + focuses OBS; `obs-ws mcp` is an
-    ultra-lean **2-tool** persistent-WS stdio MCP server: `obs_ctl` + `obs_help`, ~110
-    schema tokens, `--full` optional)
+  - `obs-rust` — AppImage launcher in `obs.slice`; `obs-rust setup [--dry-run]` installs
+    `config.toml` (create-only), `obs.slice`, the portal drop-in and the
+    `obs-studio-hud.desktop` entry into the XDG dirs; `obs-rust apply-profile [--dry-run]
+    [--preset vaapi-hevc|vaapi-h264|nvenc]` writes an encoder preset into the active OBS
+    profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run` reports
+    `obs_running` without failing)
+  - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
+    `start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|`
+    `req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]`
+    (`doctor` is a read-only redacted JSON probe including stale-portal detection; `repair`
+    restarts only a stale portal, fits canvas `OBS_BOUNDS_SCALE_INNER`, opens the picker +
+    focuses OBS, and reconnects a stale portal before reporting OBS offline; `mute` lists
+    audio inputs with mute states or toggles/mutes one input; `selftest` prints a JSON
+    scorecard for `obs-rust setup --dry-run`, the 2-tool MCP byte budget, `obs-clip list`,
+    disk space and zero HUD listening sockets; `obs-ws mcp` is an ultra-lean **2-tool**
+    persistent-WS stdio MCP server: `obs_ctl` + `obs_help`, ~110 schema tokens, `--full`
+    optional)
   - `obs-size` — instant transform-aware Hyprland floating window resize
-    (`small|medium|large|full|+|-`, zero restart)
+    (`small|medium|large|full|+|-`, zero restart, JSON receipt)
   - `obs-clip` — `list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions`:
-    VAAPI GPU encoding with thermal ceiling check, automatic RETAKE removal, one-command
-    `bundle` with rebased `chapters.md`, hardware-agnostic local whisper.cpp captions
-  - `obs-rec` (`--demo` DND mode via `makoctl`, chapter sidecar finalizer), `obs-open`,
-    `obs-close`, `obs-move`, `obs-zoom`, `obs-leaderboard`
+    VAAPI GPU encoding with a `thermal_guard_c` ceiling check (heavy transcodes refuse
+    within 2 °C), automatic RETAKE removal, one-command `bundle` with rebased `chapters.md`,
+    hardware-agnostic local whisper.cpp captions
+  - `obs-rec` (`--demo` / `[demo] dnd_on_record` makoctl DND, writes
+    `<state_dir>/obs-rec.state`, finalizes `<stem>.chapters.json` from the live
+    `active-chapters.json` sidecar on stop), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`,
+    `obs-leaderboard`
 - `studio-app/` + `studio/index.html` — **zero-Node, zero-server Tauri v2 native desktop app**
   (`obs-studio-hud`, ~6.1 MB stripped ELF, **zero listening TCP ports** — direct in-process
   Rust IPC via `window.__TAURI__.core.invoke`): live preview with S/M/L/WIDE sizing,
-  1-click portal repair + display picker, instant window sizing, close OBS, Demo DND mode,
-  chapters/retakes, GPU clip exports with `AUTO-CUT`/`BUNDLE`/`CAPTIONS`/`TRIM`, `OPEN FOLDER`,
-  whisper readiness pill and keyboard shortcuts. Build locally yourself
-  (`cargo build --release --manifest-path studio-app/Cargo.toml` once `webkit2gtk-4.1` is
-  installed; Wayland AMD DMABUF guard built in).
+  1-click portal repair + display picker (offline repair reconnects a stale portal first),
+  instant window sizing, close OBS, Demo DND toggle (DND is always restored on stop),
+  chapters/retakes, **Audio Mixer** mute toggles, **Disk chip + low-disk guard**, active
+  **Profile/Encoder badge** with a 1-click amber **FIX VAAPI** button (enabled only while OBS
+  is closed; runs `apply_profile {preset:"vaapi-hevc"}`), GPU clip exports
+  (`AUTO-CUT`/`BUNDLE`/`CAPTIONS`/`REMUX MP4`/`WEB 1080P`/`9:16 VERTICAL`/`SHEET QA`) with
+  inline **TRIM** and **BLUR** drawers, a **Contact-Sheet QA lightbox** (`VIEW SHEET` /
+  `OPEN FILE` / `× CLOSE`, `Esc`), a last-output bar with **OPEN OUTPUT** (`open_path`),
+  `OPEN FOLDER`, whisper readiness pill, zoom-while-recording guard and keyboard shortcuts.
+  Build locally yourself (`cargo build --release --manifest-path studio-app/Cargo.toml` once
+  `webkit2gtk-4.1` is installed; Wayland AMD DMABUF guard built in).
 - `config.example.toml` — local `~/.config/obs-rust-omarchy/config.toml` template so personal
-  monitors, capture sources, whisper paths, and presets never touch git.
+  monitors, capture sources, whisper paths, thermal caps and presets never touch git.
+  `thermal_guard_c` is enforced by `obs-clip` before heavy VAAPI encodes.
 - `hermes-plugin/` — thin Hermes shim v0.3.0: `obs_rust_status`, `obs_rust_record`,
-  `obs_rust_sources`, `obs_rust_studio`, `obs_rust_window`, `obs_rust_clip`.
+  `obs_rust_sources`, `obs_rust_studio`, `obs_rust_window` (incl. `hud`), `obs_rust_clip`.
 - `omarchy-plugin/mcpvot.obs-rust/` — Omarchy bar widget (`○ OBS` / `● REC`: left record,
-  middle `obs-ws repair`, right native Studio HUD; XDG-clean).
+  middle `obs-ws repair`, right native Studio HUD; XDG-clean, watches `obs-rec.state`).
 - `skills/obs-rust-omarchy/` — Hermes skill; `docs/`, `notes/`, `AGENTS.md` — AI customization,
   agent/MCP/computer-use workflows (`docs/AGENT-WORKFLOWS.md`), studio demo pipeline, and maps.
 
@@ -140,9 +172,9 @@ Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pau
 | Plugin | `hermes-plugin/` → `hermes plugins install obs-rust` (catalog) or `hermes plugins install MCPVOT/obs-rust-omarchy --subdir hermes-plugin --force --enable` |
 | MCP | `{"mcpServers":{"obs-rust":{"command":"obs-ws","args":["mcp"]}}}` — 2 lean tools (`obs_ctl`, `obs_help`) |
 | Skill | `skills/obs-rust-omarchy/SKILL.md` (also in `NousResearch/hermes-agent` optional-skills PR) |
-| Agent templates | `docs/AGENT_TEMPLATES.md` — 6 paste-ready tasks (theme, encoder tune, plugin/keybind, upstream PR, bug report, flowgraph) |
+| Agent templates | `docs/AGENT_TEMPLATES.md` — 6 paste-ready tasks (theme, encoder tune, plugin/keybind, upstream PR, bug report, HUD/Studio) |
 | Agent guide | `AGENTS.md` — ground rules, layout, commands, hardware safety |
-| Automation | every action is a CLI call with fixed JSON output: `obs-ws doctor|repair|list|settings|props|req`, `obs-clip …`, `obs-size …`; recording toggle by keybind, bar widget or HUD |
+| Automation | every action is a CLI call: `obs-ws doctor`, `obs-ws selftest`, `obs-ws mcp` and `obs-ws req` emit JSON; `obs-clip …` and `obs-size …` print JSON receipts; `obs-ws` `settings`, `props`, `start-record`, `stop-record`, `scene`, `chapter`, `pause`, `mute` and `repair` print JSON; `obs-ws info`, `list` and `toggle-record` are human-readable text (use `obs-ws req`/`doctor` for machine parsing). Recording toggle by keybind, bar widget or HUD |
 
 ## Engineering maps & docs
 
@@ -154,7 +186,7 @@ Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pau
 - `docs/ROADMAP.md` — live FontScale patch, Omarchy plugin packaging, upstream PRs, fork build
 - `docs/SKILL-AUDIT.md` — public/local boundary & cross-agent builder/reviewer pattern
 - `notes/pitfalls.md` — traps learned the hard way (VAAPI profile id, PipeWire restart side
-  effects, `hyprbars:no_bar`, theme var sizes)
+  effects, `hyprbars:no_bar`, theme var sizes, zoom restart, `obs-rec.state` sync)
 - `docs/LEADERBOARD.md` — contributor ranking
 
 ## Contributing & leaderboard

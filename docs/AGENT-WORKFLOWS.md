@@ -14,8 +14,8 @@ This stack connects three layers into one human- and agent-friendly video studio
 ## Model choice (agent-agnostic)
 
 Every tool here speaks standard **JSON-RPC 2.0 MCP** (`obs-ws mcp`), CLI JSON (`obs-ws doctor`,
-`obs-clip`, …), or the optional Hermes standalone plugin (`hermes-plugin/`). You can connect
-**any** model or agent:
+`obs-ws selftest`, `obs-clip`, …), or the optional Hermes standalone plugin (`hermes-plugin/`).
+You can connect **any** model or agent:
 
 - **Recommended fast / low-cost default:** **DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1214`)** — fast tool calling, low cost per demo/editing run, ideal for routine capture, chaptering, clipping, and CI checks.
 - **Any other model works identically:** Gemini, Claude, GPT, or local Ollama / llama.cpp models — swap only your Hermes/MCP host model config; zero code changes here.
@@ -41,27 +41,39 @@ By default `obs-ws mcp` exposes **only 2 tools** (~110 schema tokens total) over
 localhost obs-websocket session with single-line JSON responses:
 
 - `obs_ctl` — unified dispatcher: `{op, arg?, args?}` where `op` is one of
-  `status | doctor | repair | record | pause | scene | chapter | preview | window | clip`.
-  - `doctor` — JSON health probe (OBS WS, capture dimensions, stale portal detection, GPU,
-    paths; redacts all secrets/tokens).
-  - `repair` — restarts stale `xdg-desktop-portal-hyprland` if older than PipeWire, fits the
-    capture source to canvas (`OBS_BOUNDS_SCALE_INNER`), and opens the picker if `0×0`.
-  - `record [start|stop|toggle]`, `pause`, `scene [name]`, `chapter <label>`,
-    `preview [out.png]`.
-  - `window` — `open | close | move`, `size small|medium|large|full|+|-`, `zoom +|-|0|N`.
+  `status | audio | doctor | repair | record | pause | scene | chapter | preview | window | clip | apply_profile`.
+  - `status` — JSON snapshot (reachable, record, stats, scene, capture, audio, disk).
+  - `audio [name]` — list audio inputs + mute states (omit `arg`), or mute/unmute the named
+    input with `args {muted:true|false}` (omit `muted` to toggle).
+  - `doctor` — **read-only** JSON health probe (OBS WS, capture dimensions, stale portal
+    detection, GPU/encoders, paths, disk; redacts secrets/tokens). It changes nothing.
+  - `repair` — restarts a stale `xdg-desktop-portal-hyprland` (only when older than
+    PipeWire), fits the capture source to canvas (`OBS_BOUNDS_SCALE_INNER`), opens the picker
+    and focuses OBS. Offline, it still reconnects a stale portal before reporting OBS offline.
+  - `record [start|stop|toggle]` (`args {demo:true}` arms `makoctl` DND with the recording),
+    `pause`, `scene [name]`, `chapter <label>`, `preview [out.png]`.
+  - `window` — `open | close | move | hud`, `size small|medium|large|full|+|-`,
+    `zoom +|-|0|N` (zoom is refused while a recording is active — it restarts OBS).
   - `clip <op> [path]` — `list | probe | remux | web | vertical | blur | sheet | autocut |
     trim | bundle | captions` with args `{op, path?, region?, res?, start?, end?, web?,
-    vertical?, burn?, model?}`.
+    vertical?, burn?, model?}` (`model` passes a `ggml-*.bin` path to `captions`).
+  - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc`
+    (default `vaapi-hevc`) into the active OBS profile with `*.bak-<ts>` backups; args
+    `{preset?, dry_run?}`; refuses while OBS is running.
 - `obs_help` — terse `obs_ctl` usage and examples (lazy reference; no schema bloat).
 
 `obs-ws mcp --full` opts into 8 separate tools (`obs_doctor`, `obs_repair`, `obs_status`,
 `obs_record`, `obs_scene`, `obs_chapter`, `obs_window`, `obs_clip`) for clients that prefer
-one tool per verb. Example 2-tool calls:
+one tool per verb. `obs-ws selftest` (CLI) verifies the 2-tool schema stays under its byte
+budget. Example 2-tool calls:
 
 ```json
 {"name": "obs_ctl", "arguments": {"op": "doctor"}}
+{"name": "obs_ctl", "arguments": {"op": "audio", "arg": "Mic/Aux", "args": {"muted": true}}}
+{"name": "obs_ctl", "arguments": {"op": "window", "arg": "hud"}}
 {"name": "obs_ctl", "arguments": {"op": "clip", "args": {"op": "bundle", "path": "clip.mkv", "vertical": true}}}
 {"name": "obs_ctl", "arguments": {"op": "clip", "args": {"op": "captions", "path": "clip.mkv", "burn": true}}}
+{"name": "obs_ctl", "arguments": {"op": "apply_profile", "args": {"preset": "vaapi-hevc", "dry_run": true}}}
 ```
 
 ### Option B — Hermes Plugin (catalog / standalone)
@@ -71,20 +83,29 @@ hermes plugins install MCPVOT/obs-rust-omarchy --subdir hermes-plugin --force --
 ```
 
 Exposes thin Python shims over the Rust CLI: `obs_rust_status`, `obs_rust_record`,
-`obs_rust_sources`, `obs_rust_studio`, `obs_rust_window`, `obs_rust_clip`.
+`obs_rust_sources`, `obs_rust_studio` (`doctor` / `repair` / `chapter` / `scene`),
+`obs_rust_window` (`open` / `close` / `move` / `size` / `zoom` / `hud`), and `obs_rust_clip`
+(incl. `captions` with optional `model`). Install the repo assets with `obs-rust setup`
+(config.toml, obs.slice, portal drop-in, HUD desktop entry; theme/profile/hypr are copied
+separately) — see `docs/WORKFLOWS.md` A.
 
 ## One-command workflows to give your agent
 
 ### 1. Fix black preview & prepare display (CLI + Computer-Use handoff)
-1. Agent runs `obs_ctl {op:"doctor"}` (or `obs-ws doctor`).
+1. Agent runs `obs_ctl {op:"doctor"}` (or `obs-ws doctor`) — read-only JSON: it reports
+   reachability, capture size, `portal_stale_after_pipewire_restart` and disk, but changes
+   nothing.
 2. If `portal_stale_after_pipewire_restart: true` or capture is `0×0`, agent runs
-   `obs_ctl {op:"repair"}` (reconnects `xdg-desktop-portal-hyprland`, fits source bounds to
-   canvas, opens OBS Properties dialog and focuses OBS).
+   `obs_ctl {op:"repair"}` (or `obs-ws repair`) — reconnects `xdg-desktop-portal-hyprland`,
+   fits source bounds to canvas, opens OBS Properties dialog and focuses OBS. (Offline, it
+   still reconnects a stale portal first.)
 3. **Human / computer-use consent step:** in the OBS Properties dialog click **Open Selector**
    → **Outputs** tab → click your display thumbnail → press **Share** (bottom-right) → click
    **OK**. (Wayland ScreenCast requires explicit picker confirmation.)
 4. Agent re-runs `doctor` and verifies non-zero dimensions (e.g. `2560×1440`) and grabs a live
    preview via `obs_ctl {op:"preview"}` or the native zero-port Studio HUD (`obs-studio-hud`).
+5. Optional health proof: `obs-ws selftest` → JSON scorecard (`setup_dry_run`, `mcp_stdio`,
+   `clip_list`, `disk_free`, `hud_port_free`).
 
 ### 2. Record a product / CRM showcase demo
 > *"Call `obs_ctl doctor`, resize OBS to compact (`window` size `small`), switch to my Demo
@@ -92,21 +113,38 @@ Exposes thin Python shims over the Rust CLI: `obs_rust_status`, `obs_rust_record
 > then run `obs_ctl clip bundle` to export a clean 1080p VAAPI H.264 MP4, contact sheet, and
 > rebased `chapters.md`, plus `obs_ctl clip captions` for local subtitles."*
 
+Live chapter markers accumulate in `<state_dir>/active-chapters.json` while recording and are
+finalized to `<stem>.chapters.json` on stop. `obs-rec` writes `obs-rec.state` for the Omarchy
+bar widget — HUD/MCP toggles do not update that file, so the widget can lag until the next
+`obs-rec` toggle.
+
 ### 3. Redact sensitive info & create social clips
 > *"Blur the sidebar region (`obs_ctl clip` → `{op:'blur', path, region:'0:80:320:900'}`),
 > export a 9:16 vertical clip (`{op:'vertical'}`), trim the intro (`{op:'trim', start:'00:05',
 > end:'01:10'}`), and verify both outputs with `{op:'probe'}`."*
 
+Mute a noisy input first if needed: `obs_ctl {op:"audio", arg:"Mic/Aux", args:{muted:true}}`.
+
 ### 4. Studio HUD (human-friendly native Tauri v2 cockpit — zero open ports)
-Run `obs-studio-hud` (or click the right side of the Omarchy bar widget) to launch the native
-Rust Tauri v2 app (zero HTTP server, zero Node/npm, direct in-process Rust IPC via
-`window.__TAURI__.core.invoke`) with:
+Run `obs-studio-hud` (or `obs_ctl {op:"window", arg:"hud"}`, or the right side of the Omarchy
+bar widget) to launch the native Rust Tauri v2 app (zero HTTP server, zero Node/npm, direct
+in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
 - Live display preview with **S / M / L / WIDE** sizing right on the main page
-- One-click **REPAIR PORTAL + PICK DISPLAY**, **RECORD / PAUSE / CHAPTER / RETAKE**, **DEMO DND**,
+- One-click **REPAIR PORTAL + PICK DISPLAY** (offline repair still reconnects a stale
+  portal), **RECORD / PAUSE / CHAPTER / RETAKE**, **DEMO DND** (always restored on stop),
   **SIZE S/M/L/FULL**, **CLOSE OBS**, and **CLIPS & GPU EXPORT**
+- **Audio Mixer** mute buttons, a **Disk** chip with a low-disk REC guard, and an active
+  **Profile · Encoder** badge with a 1-click amber **FIX VAAPI** button (enabled only while
+  OBS is closed; tooltip explains why when OBS is running)
 - Clip rows with `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
-  `SHEET QA`, `TRIM` (busy/disabled feedback while long GPU actions run), plus a clips-header
-  `OPEN FOLDER` button and a subtle `WHISPER READY / MISSING` pill from `d.whisper_ready`
+  `SHEET QA`, plus inline **TRIM** and **BLUR** drawers inside the card (no `window.prompt`),
+  busy/disabled feedback while long GPU actions run, an `OPEN FOLDER` button and a subtle
+  `WHISPER READY / MISSING` pill from `d.whisper_ready`
+- A last-output bar after `SHEET QA` / `BUNDLE` (or any clip export) with **VIEW SHEET**
+  (opens the Contact-Sheet QA lightbox via `get_image_data_url`; filename label, `OPEN FILE`,
+  `× CLOSE`, `Esc` closes) and **OPEN OUTPUT** (`open_path` via `xdg-open`, confined to the
+  recordings folder); `.png` clips in the list open straight into the lightbox
 - Keyboard shortcuts when not typing in an input: `R` record, `P` pause, `1/2/3/4` OBS window
-  Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom
+  Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the lightbox. Font-zoom buttons
+  are blocked while recording (`obs-zoom` restarts OBS).
 - The `HERMES / MCP AGENTS` tab with a copy-ready `obs-ws mcp` config and demo prompt

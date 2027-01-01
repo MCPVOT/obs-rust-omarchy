@@ -7,17 +7,28 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 
 ## 1. Pre-flight (before hitting record)
 
-1. Run `obs-ws doctor` — confirm OBS is running, capture dimensions are non-zero (not `0×0`),
-   the portal is not stale, and the audio input state matches the take.
-2. Switch to your clean showcase scene:
+1. Run `obs-ws doctor` — a **read-only** JSON probe: confirm OBS is running, capture
+   dimensions are non-zero (not `0×0`), the portal is not stale, the audio input state
+   matches the take and `disk_free_gb` is healthy. `doctor` never repairs anything; if it
+   reports `portal_stale_after_pipewire_restart` or `0×0`, run `obs-ws repair` and complete
+   the picker (see `docs/WORKFLOWS.md` B).
+2. Confirm the hardware encoder is active: `obs-ws doctor` reports the configured encoder; if
+   it is `obs_x264`/`none`, close OBS and run
+   `obs-rust apply-profile --preset vaapi-hevc` (or `vaapi-h264` / `nvenc`; backs up the
+   active profile files, refuses while OBS runs). The HUD also shows the active
+   profile/encoder badge with a 1-click **FIX VAAPI** button that does the same.
+3. `obs-ws selftest` proves the stack end to end: `obs-rust setup --dry-run`, the 2-tool MCP
+   byte budget, `obs-clip list`, disk space and zero HUD listening sockets.
+4. Switch to your clean showcase scene:
    ```bash
    obs-ws scene "Demo-Clean"
    ```
-3. Optional: size OBS instantly with `obs-size medium` (no restart), and launch
+5. Optional: size OBS instantly with `obs-size medium` (no restart), and launch
    `obs-studio-hud` for the live preview, telemetry and clip export dashboard.
-4. Enable Demo DND / close private tabs and notifications so nothing leaks into the recording.
+6. Enable Demo DND / close private tabs and notifications so nothing leaks into the recording.
    `obs-rec --demo` (or the HUD **DEMO DND** toggle) turns on `makoctl` do-not-disturb while
-   recording and restores it on stop.
+   recording and always restores it on stop. Mute microphone/other inputs live with
+   `obs-ws mute` (list), `obs-ws mute Mic/Aux --on`, or the HUD **Audio Mixer** buttons.
 
 ## 2. Live recording with chapter markers
 
@@ -36,15 +47,21 @@ obs-ws chapter "RETAKE — bad take"     # removed automatically by autocut/bund
 obs-ws pause
 ```
 
+Live markers are appended to `<state_dir>/active-chapters.json` (reset on record start).
 Stop with `SUPER+ALT+O` or `obs_ctl {op:"record", arg:"stop"}`. Recordings save as
-crash-safe `.mkv` (so even a hard crash never corrupts the file); `obs-rec` also finalizes
-the `<stem>.chapters.json` sidecar on stop.
+crash-safe `.mkv` (so even a hard crash never corrupts the file); `obs-rec` / the record stop
+path finalizes `<stem>.chapters.json` next to the recording and removes the active sidecar.
+`obs-rec` also writes `<state_dir>/obs-rec.state` for the Omarchy bar widget — HUD/MCP
+toggles do not write that file, so the widget can show a stale dot until the next `obs-rec`
+toggle.
 
 ## 3. One-command post-production (`obs-clip`, GPU-accelerated)
 
 `obs-clip` wraps FFmpeg with the matching hardware encoder and a thermal ceiling check
 (`thermal_guard_c` in `config.toml`, default 87 °C — heavy transcodes refuse to start within
-2 °C of the limit). Never CPU x264 on the main path.
+2 °C of the limit). The gate is enforced for `web`, `vertical`, `blur`, `sheet`,
+`autocut --web`, `trim --web`, `bundle`, and `captions --burn`; lossless `remux`, lossless
+`autocut`/`trim` and plain `captions` skip it. Never CPU x264 on the main path.
 
 ### Showcase bundle (recommended)
 
@@ -58,8 +75,9 @@ Runs `autocut` (drops every RETAKE take losslessly), then emits:
 - `<stem>-chapters.md` — chapter timings rebased to the cleaned timeline
 - `<stem>-vertical.mp4` — only with `--vertical`
 
-The JSON manifest lists every output path; `autocut` and `bundle` read chapter markers from
-`<stem>.chapters.json` or embedded ffprobe chapters.
+The JSON manifest lists every output path (`web_mp4`, `sheet_png`, `chapters_md`,
+`vertical_mp4`); `autocut` and `bundle` read chapter markers from `<stem>.chapters.json` or
+embedded ffprobe chapters.
 
 ### Individual steps
 
@@ -98,5 +116,9 @@ obs_ctl {op:"clip", args:{op:"probe", path:"<clip.mkv>"}}
 
 Then inspect the contact sheet, `ffprobe` summary and `chapters.md` for framing, legibility
 and privacy redaction before uploading. The native Studio HUD exposes the same operations with
-one-click `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `TRIM`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
-`SHEET QA` and `OPEN FOLDER` buttons.
+one-click `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
+`SHEET QA`, inline **TRIM** and **BLUR** drawers, `OPEN FOLDER`, plus a last-output bar whose
+**VIEW SHEET** opens the contact-sheet QA lightbox (filename label, `OPEN FILE`, `× CLOSE`,
+`Esc`) and **OPEN OUTPUT** hands the exported file to `xdg-open`. The HUD also shows the
+**Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`), and blocks font-zoom
+changes while recording because `obs-zoom` restarts OBS.

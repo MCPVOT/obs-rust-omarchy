@@ -44,7 +44,7 @@ jobs:
           ! grep -rEn "BWS_ACCESS_TOKEN=|HERMES_PROVIDER_|OP_SERVICE_ACCOUNT_TOKEN|PRIVATE KEY-----" --exclude-dir=.git --exclude-dir=.github --include="*" .
           # generic personal-path guard: any /home/<name> other than the /home/user and /home/u placeholders
           ! grep -rnP "/home/(?!user\b|u\b)[a-z]" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target --exclude-dir=node_modules .
-          ! grep -rEn "[A-Za-z0-9._%+-]+@gmail\.com" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target . || true
+          ! grep -rEn "[A-Za-z0-9._%+-]+@gmail\.com" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target .
       - name: Leaderboard up to date
         run: |
           ./cli/target/release/obs-leaderboard > /tmp/lb.txt && echo "leaderboard table computed ($(wc -l < /tmp/lb.txt) rows)"

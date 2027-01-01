@@ -1,5 +1,6 @@
 # obs-rust-omarchy local user configuration
 # Copy to ~/.config/obs-rust-omarchy/config.toml (never commit personal paths!)
+# `obs-rust setup` creates this file from config.example.toml only when it is absent.
 # Every key is optional — omitted keys are auto-detected at runtime.
 
 # Local obs-websocket connection (default: read server_port from OBS config.json, fallback 127.0.0.1:4455)
@@ -18,10 +19,19 @@
 # appimage = "~/Applications/OBS-Studio-Rust.AppImage"
 
 # Recording output directory for studio helpers (default: ~/Videos/OBS-Rust)
+# Also the confinement root for the HUD's get_image_data_url / open_path IPC actions.
 # videos_dir = "~/Videos/OBS-Rust"
 
-# Optional CPU temperature ceiling (°C) checked by agent workflows before heavy encodes/builds
+# CPU temperature ceiling (°C) enforced by `obs-clip` before heavy VAAPI transcodes
+# (web / vertical / blur / sheet / autocut --web / trim --web / bundle / captions --burn
+# refuse to start within 2 °C of this limit). Default: 87
 # thermal_guard_c = 85
+
+# Optional local whisper.cpp captions (obs-clip captions + HUD WHISPER READY pill).
+# Binary discovery: OBS_WHISPER_BIN env -> whisper_bin -> whisper-cli / whisper-cpp / main on PATH.
+# Model discovery: --model flag -> OBS_WHISPER_MODEL env -> whisper_model.
+# whisper_bin = "/usr/local/bin/whisper-cli"
+# whisper_model = "~/Models/ggml-large-v3-turbo.bin"
 
 [demo]
 # Pause desktop notifications (makoctl DND) while recording product/CRM demos

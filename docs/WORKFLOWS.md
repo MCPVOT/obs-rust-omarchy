@@ -8,32 +8,53 @@
    cargo build --release --manifest-path cli/Cargo.toml
    install -m755 cli/target/release/{obs-rust,obs-ws,obs-rec,obs-open,obs-close,obs-move,obs-size,obs-zoom,obs-clip,obs-leaderboard} ~/.local/bin/
    ```
-3. Install repo assets idempotently (theme, `HUD Game` profile, `obs.slice`, portal drop-in,
-   Hyprland float rule, config template):
+3. Install the portable assets idempotently:
    ```bash
    obs-rust setup            # --dry-run prints the plan as JSON
-   systemctl --user daemon-reload
    ```
-4. `user.ini`: `FirstRun=false`, `[Basic] Profile=HUD Game`,
+   `setup` writes exactly four files — `~/.config/obs-rust-omarchy/config.toml` (created
+   only when absent, never overwritten), `~/.config/systemd/user/obs.slice`, the portal
+   drop-in `~/.config/systemd/user/xdg-desktop-portal-hyprland.service.d/10-pipewire-partof.conf`
+   and `~/.local/share/applications/obs-studio-hud.desktop` — then runs
+   `systemctl --user daemon-reload` best-effort and prints a compact JSON summary
+   (`installed`, `skipped`, `portal_dropin_active`, `hud_binary_present`, `mcp_ready`).
+4. Copy the OBS-side and desktop assets separately (OBS must be closed while editing its
+   config):
+   ```bash
+   install -Dm644 themes/CyanHUD.ovt ~/.config/obs-studio-rust/themes/CyanHUD.ovt
+   cp -r "profiles/HUD Game" ~/.config/obs-studio-rust/basic/profiles/
+   cp hypr/obs.lua ~/.config/hypr/obs.lua   # require("obs") from hyprland.lua
+   ```
+   Prefer a generated encoder preset over copying the profile? Run
+   `obs-rust apply-profile --preset vaapi-hevc` (or `vaapi-h264` / `nvenc`) while OBS is
+   closed — it writes `basic.ini` + `recordEncoder.json` into the active profile, backs up
+   existing files to `*.bak-<unix_ts>` and refuses while OBS is running (`--dry-run` reports
+   `obs_running` without writing).
+5. `user.ini`: `FirstRun=false`, `[Basic] Profile=HUD Game`,
    `[Appearance] Theme=com.obsproject.Yami.CyanHUD`, `[BasicWindow] ConfirmOnExit=false`;
    obs-websocket `server_enabled: true` (keep auth, loopback only).
-5. Optional native Studio HUD (Tauri v2, zero Node/npm, requires `webkit2gtk-4.1`):
+6. Optional native Studio HUD (Tauri v2, zero Node/npm, requires `webkit2gtk-4.1`):
    ```bash
    cargo build --release --manifest-path studio-app/Cargo.toml
    install -m755 studio-app/target/release/obs-studio-hud ~/.local/bin/
    install -Dm644 desktop/obs-studio-hud.desktop ~/.local/share/applications/obs-studio-hud.desktop
    ```
-6. Launch with `obs-open`; add the capture source once via portal (see B).
-7. Verify: `obs-ws doctor`, `obs-ws list` → transform matches monitor, `ffprobe` a 10 s clip,
-   `ss -tlnp` shows no companion listener.
+7. Launch with `obs-open`; add the capture source once via portal (see B).
+8. Verify: `obs-ws doctor` (read-only JSON), `obs-ws selftest` (JSON scorecard: setup dry-run,
+   2-tool MCP, `obs-clip list`, disk, zero HUD sockets), `obs-ws list` → transform matches
+   monitor, `ffprobe` a 10 s clip, `ss -tlnp` shows no companion listener.
 
 ## B. Capture / preview lost (black preview `0×0`)
 
-1. `obs-ws doctor` → checks OBS reachability, capture dimensions and whether
-   `xdg-desktop-portal-hyprland` is stale after a PipeWire restart.
-2. Quickest fix: `obs-ws repair` — restarts ONLY a stale portal (never touches audio/mic),
-   fits the capture source to canvas (`OBS_BOUNDS_SCALE_INNER`), opens the Properties dialog
-   and focuses OBS.
+1. `obs-ws doctor` — **read-only**: checks OBS reachability, capture dimensions, whether
+   `xdg-desktop-portal-hyprland` is stale after a PipeWire restart, GPU/encoders, paths and
+   disk. It never restarts a service or edits a file.
+2. Quickest fix: `obs-ws repair` (or HUD `REPAIR PORTAL + PICK DISPLAY` / `FIX PREVIEW`,
+   `obs_ctl {op:"repair"}`, or the bar widget's middle click) — restarts ONLY a stale portal
+   (never touches audio/mic), fits the capture source to canvas (`OBS_BOUNDS_SCALE_INNER`),
+   opens the Properties dialog and focuses OBS. If OBS is offline, `repair` still reconnects a
+   stale portal before reporting OBS offline (`Portal reconnected; click LAUNCH OBS to pick
+   your display`).
 3. **Open Selector → picker → Outputs tab → click the display thumbnail → press Share
    (bottom-right) → OK.** (A single click only selects; Share confirms.)
 4. Verify: `obs-ws doctor` shows non-zero capture dimensions; `obs-ws preview` saves a PNG;
@@ -45,24 +66,35 @@
 
 1. Start the game or demo scene (`obs-ws scene "Demo"`).
 2. `SUPER+ALT+O` (or Omarchy bar widget `○ OBS` → `● REC`, or native HUD `R`). Toast confirms.
+   `obs-rec` writes `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state`, which
+   the bar widget watches — note that **only `obs-rec` writes that file**; starting/stopping
+   from the HUD or an MCP agent does not update it (the widget catches up the next time
+   `obs-rec` toggles). Enable Demo DND with `obs-rec --demo`, `[demo] dnd_on_record = true`, or
+   the HUD **DEMO DND** checkbox (restored on stop even if unchecked mid-take).
 3. During the take: `obs-ws chapter "Intro"` / `obs-ws chapter "RETAKE — clean pass"` (HUD
    `+ CHAPTER` / `MARK RETAKE`), optional `obs-ws req GetStats` (FPS, render ms, skipped).
+   Live markers accumulate in `<state_dir>/active-chapters.json`; on stop they are finalized
+   to `<stem>.chapters.json` next to the recording. `obs-ws mute [input] [--on|--off]` (or the
+   HUD Audio Mixer buttons) toggles an input mute live.
 4. Stop with `SUPER+ALT+O`. File: `~/Videos/OBS-Rust/<ts>.mkv` (+ `.chapters.json` sidecar).
 5. One-command publish: `obs-clip bundle <clip.mkv>` — drop RETAKE takes, export 1080p
    H.264 MP4 + contact sheet + rebased `chapters.md`. Add local subtitles with
-   `obs-clip captions <clip.mkv>` (or `--burn`).
+   `obs-clip captions <clip.mkv>` (or `--burn`). In the HUD, the last-output bar offers
+   **VIEW SHEET** (contact-sheet QA lightbox, `Esc` closes) and **OPEN OUTPUT** (`open_path`).
 
 ## D. Tune things (no rebuild)
 
 | What | How |
 |---|---|
-| UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, restarts OBS ≈10 s) |
+| UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, restarts OBS ≈10 s; blocked while recording) |
+| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc` (OBS closed; backs up; `--dry-run` first) |
 | OBS window size | `obs-size small\|medium\|large\|full\|+\|-` (instant, transform-aware) |
 | Studio HUD size | preview `S / M / L / WIDE`, HUD zoom `+ / - / 0` |
-| Recording bitrate | edit `profiles/HUD Game/recordEncoder.json` → restart OBS |
+| Recording bitrate | `obs-rust apply-profile` or edit `profiles/HUD Game/recordEncoder.json` → restart OBS |
+| Audio mute | `obs-ws mute` (list) / `obs-ws mute Mic/Aux --on` (or HUD Audio Mixer) |
 | Move OBS screen | `SUPER+ALT+M` (`obs-move`, left↔right, centred) |
 | Close / focus / launch | `SUPER+ALT+SHIFT+O` / `SUPER+ALT+K` / `obs-open` |
-| Privacy redaction | `obs-clip blur <clip.mkv> x:y:w:h` |
+| Privacy redaction | `obs-clip blur <clip.mkv> x:y:w:h` (or HUD `BLUR` drawer) |
 | 9:16 social clip | `obs-clip vertical <clip.mkv>` |
 | Subtitles | `obs-clip captions <clip.mkv> [--burn]` (local whisper.cpp) |
 | Audio crackle | PipeWire quantum 2048 drop-in → restart PipeWire, then re-pick the display (B) |
