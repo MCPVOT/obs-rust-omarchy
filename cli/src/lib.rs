@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1004,6 +1004,30 @@ pub fn portal_status() -> PortalStatus {
     }
 }
 
+/// True when the portal process started before the current PipeWire process.
+pub fn portal_stale_after_pipewire_restart() -> bool {
+    portal_status().stale()
+}
+
+/// Restart `xdg-desktop-portal-hyprland.service` when stale; returns whether a
+/// restart was performed.
+pub fn ensure_portal_fresh() -> Result<bool, String> {
+    if !portal_stale_after_pipewire_restart() {
+        return Ok(false);
+    }
+    restart_portal_service()?;
+    Ok(true)
+}
+
+/// Clean message for `repair` when obs-websocket cannot be reached.
+pub fn repair_offline_message(portal_restarted: bool) -> &'static str {
+    if portal_restarted {
+        "Portal reconnected; click LAUNCH OBS to pick your display"
+    } else {
+        "OBS is not running — click LAUNCH OBS first"
+    }
+}
+
 /// Parse the `Tctl:` line from `sensors` output.
 pub fn parse_sensors_tctl(text: &str) -> Option<f64> {
     for line in text.lines() {
@@ -1074,6 +1098,57 @@ pub fn obs_font_scale() -> i64 {
     ini_get(&ini, "Appearance", "FontScale")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(10)
+}
+
+/// Active OBS profile directory: `user.ini` `[Basic] ProfileDir`, else the
+/// newest directory under `basic/profiles`.
+pub fn profile_dir() -> Option<PathBuf> {
+    profile_dir_in(&obs_config_dir())
+}
+
+fn profile_dir_in(config_dir: &Path) -> Option<PathBuf> {
+    let ini = std::fs::read_to_string(config_dir.join("user.ini")).unwrap_or_default();
+    if let Some(name) = ini_get(&ini, "Basic", "ProfileDir").filter(|s| !s.is_empty()) {
+        let p = config_dir.join("basic/profiles").join(&name);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let rd = std::fs::read_dir(config_dir.join("basic/profiles")).ok()?;
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+fn profile_name_from_dir(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn encoder_from_basic_ini(basic: &str) -> Option<String> {
+    ini_get(basic, "AdvOut", "RecEncoder")
+        .or_else(|| ini_get(basic, "SimpleOutput", "RecEncoder"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `(profile basename, recording encoder)` read from disk; `("", "none")`
+/// when no profile/encoder is configured.
+pub fn profile_encoder_telemetry() -> (String, String) {
+    let Some(dir) = profile_dir() else {
+        return (String::new(), "none".to_string());
+    };
+    let profile = profile_name_from_dir(&dir);
+    let basic = std::fs::read_to_string(dir.join("basic.ini")).unwrap_or_default();
+    let encoder = encoder_from_basic_ini(&basic).unwrap_or_else(|| "none".to_string());
+    (profile, encoder)
 }
 
 /* ---------------- recordings directory / clip listing ---------------- */
@@ -1706,7 +1781,18 @@ pub fn repair_session_with(ws: &mut Ws, restart_portal: bool) -> Result<serde_js
 }
 
 pub fn repair_session(restart_portal: bool) -> Result<serde_json::Value, String> {
-    let mut ws = Ws::connect()?;
+    let portal_restarted = if restart_portal {
+        ensure_portal_fresh().unwrap_or(false)
+    } else {
+        false
+    };
+    let mut ws = match Ws::connect() {
+        Ok(ws) => ws,
+        Err(e) if is_transport_error(&e) || e.contains("obs-websocket connect failed") => {
+            return Err(repair_offline_message(portal_restarted).to_string());
+        }
+        Err(e) => return Err(e),
+    };
     repair_session_with(&mut ws, restart_portal)
 }
 
@@ -2492,6 +2578,16 @@ fn write_font_scale(ini: &str, v: i64) {
     let _ = std::fs::write(ini, out);
 }
 
+/// Hard guard: OBS restarts on a font-scale change, which would kill an active
+/// recording. Returns an error while recording is active.
+pub fn zoom_blocked_while_recording(recording_active: bool) -> Result<(), String> {
+    if recording_active {
+        Err("Stop recording before changing OBS text scale (restarts OBS)".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 /// `obs-zoom` action in-process: `+|-|0|N` (restarts OBS when the value changes).
 pub fn zoom_obs_font(arg: &str) -> Result<String, String> {
     hypr_env();
@@ -2639,6 +2735,55 @@ pub fn mako_dnd(add: bool) {
     let _ = Command::new("makoctl")
         .args(["mode", flag, "do-not-disturb"])
         .status();
+}
+
+/// Pure demo-DND state machine result: which mako transition to apply (if any)
+/// and the `demo_dnd_active` flag afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DemoDndStep {
+    pub dnd: Option<bool>,
+    pub armed_after: bool,
+}
+
+/// Arming happens when a recording starts with Demo Safe Mode requested; ANY
+/// stop disarms and always restores notifications, even if `demo` was
+/// unchecked mid-recording.
+pub fn demo_dnd_step(armed: bool, demo_requested: bool, record_action: &str) -> DemoDndStep {
+    match record_action {
+        "StartRecord" => {
+            if demo_requested {
+                DemoDndStep {
+                    dnd: Some(true),
+                    armed_after: true,
+                }
+            } else {
+                DemoDndStep {
+                    dnd: None,
+                    armed_after: armed,
+                }
+            }
+        }
+        "StopRecord" => DemoDndStep {
+            dnd: Some(false),
+            armed_after: false,
+        },
+        _ => DemoDndStep {
+            dnd: None,
+            armed_after: armed,
+        },
+    }
+}
+
+/// Apply [`demo_dnd_step`] to the shared armed flag; the caller performs the
+/// mako DND transition when `dnd` is `Some`.
+pub fn update_demo_dnd_state(
+    armed: &AtomicBool,
+    demo_requested: bool,
+    record_action: &str,
+) -> DemoDndStep {
+    let step = demo_dnd_step(armed.load(Ordering::SeqCst), demo_requested, record_action);
+    armed.store(step.armed_after, Ordering::SeqCst);
+    step
 }
 
 /// Record action + optional Demo Safe Mode DND: on success, toggles mako DND to
@@ -3569,6 +3714,101 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             &dirs
         ));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zoom_guard_blocks_while_recording() {
+        assert!(zoom_blocked_while_recording(false).is_ok());
+        let err = zoom_blocked_while_recording(true).unwrap_err();
+        assert_eq!(
+            err,
+            "Stop recording before changing OBS text scale (restarts OBS)"
+        );
+    }
+
+    #[test]
+    fn repair_offline_messages_are_clean() {
+        assert_eq!(
+            repair_offline_message(false),
+            "OBS is not running — click LAUNCH OBS first"
+        );
+        assert_eq!(
+            repair_offline_message(true),
+            "Portal reconnected; click LAUNCH OBS to pick your display"
+        );
+        assert!(!repair_offline_message(false).contains("os error 111"));
+    }
+
+    #[test]
+    fn demo_dnd_state_machine_arms_on_demo_start_and_restores_on_any_stop() {
+        let armed = AtomicBool::new(false);
+        // Start with demo -> arms and enables DND.
+        let step = update_demo_dnd_state(&armed, true, "StartRecord");
+        assert_eq!(step.dnd, Some(true));
+        assert!(step.armed_after);
+        assert!(armed.load(Ordering::SeqCst));
+
+        // User unchecks demo mid-recording; stop still restores DND & disarms.
+        let step = update_demo_dnd_state(&armed, false, "StopRecord");
+        assert_eq!(step.dnd, Some(false));
+        assert!(!step.armed_after);
+        assert!(!armed.load(Ordering::SeqCst));
+
+        // Stop without ever arming still restores DND (always).
+        let step = update_demo_dnd_state(&armed, false, "StopRecord");
+        assert_eq!(step.dnd, Some(false));
+        assert!(!armed.load(Ordering::SeqCst));
+
+        // Pause transitions leave the armed state untouched.
+        let step = demo_dnd_step(false, true, "ToggleRecordPause");
+        assert_eq!(step.dnd, None);
+        assert!(!step.armed_after);
+
+        // Start without demo does not arm or touch DND.
+        let step = demo_dnd_step(false, false, "StartRecord");
+        assert_eq!(step.dnd, None);
+        assert!(!step.armed_after);
+    }
+
+    #[test]
+    fn profile_and_encoder_helpers_parse_basic_ini_and_dir_names() {
+        let basic = "[SimpleOutput]\nRecEncoder=x264\n[AdvOut]\nRecEncoder=hevc_ffmpeg_vaapi_tex\n";
+        assert_eq!(
+            encoder_from_basic_ini(basic).as_deref(),
+            Some("hevc_ffmpeg_vaapi_tex")
+        );
+        assert_eq!(
+            encoder_from_basic_ini("[SimpleOutput]\nRecEncoder=obs_x264\n").as_deref(),
+            Some("obs_x264")
+        );
+        assert_eq!(encoder_from_basic_ini("[AdvOut]\nRecEncoder=\n"), None);
+        assert_eq!(
+            profile_name_from_dir(Path::new("/x/basic/profiles/HUD_Game")),
+            "HUD_Game"
+        );
+        assert_eq!(profile_name_from_dir(Path::new("/")), "");
+
+        let root = std::env::temp_dir().join(format!("obs-profile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("basic/profiles/HUD_Game")).unwrap();
+        std::fs::create_dir_all(root.join("basic/profiles/Untitled")).unwrap();
+        std::fs::write(root.join("user.ini"), "[Basic]\nProfileDir=HUD_Game\n").unwrap();
+        std::fs::write(root.join("basic/profiles/HUD_Game/basic.ini"), basic).unwrap();
+        assert_eq!(
+            profile_dir_in(&root),
+            Some(root.join("basic/profiles/HUD_Game"))
+        );
+        let dir = profile_dir_in(&root).unwrap();
+        let enc = encoder_from_basic_ini(&std::fs::read_to_string(dir.join("basic.ini")).unwrap());
+        assert_eq!(enc.as_deref(), Some("hevc_ffmpeg_vaapi_tex"));
+
+        // Fallback to the newest profile dir when ProfileDir is missing.
+        std::fs::write(root.join("user.ini"), "[Basic]\nProfileDir=Nope\n").unwrap();
+        assert_eq!(
+            profile_dir_in(&root),
+            Some(root.join("basic/profiles/Untitled"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

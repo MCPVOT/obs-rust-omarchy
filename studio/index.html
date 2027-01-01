@@ -24,6 +24,7 @@
   --mono:ui-monospace,"JetBrainsMono NF","JetBrains Mono",Menlo,Consolas,monospace;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:12px;line-height:1.45;min-height:100vh}
 body{
   background:
@@ -67,10 +68,12 @@ button.working{opacity:.75;cursor:progress;border-color:var(--cyan);animation:hu
 button.primary{border-color:rgba(56,232,242,.5);background:rgba(56,232,242,.13);color:var(--cyan);font-weight:600}
 button.rec{border-color:rgba(255,97,87,.6);background:rgba(255,97,87,.18);color:var(--red);font-weight:700}
 button.rec.live{background:var(--red);color:#04080c;border-color:var(--red)}
+button.rec.disk-low{border-color:var(--amber);background:rgba(246,196,83,.12);color:var(--amber)}
 button.ok{border-color:rgba(167,242,90,.45);color:var(--green)}
 button.warn{border-color:rgba(246,196,83,.5);background:rgba(246,196,83,.12);color:var(--amber);font-weight:600}
 button.danger{border-color:rgba(255,97,87,.45);color:var(--red)}
 button.active{border-color:var(--cyan);color:var(--cyan);background:rgba(56,232,242,.14)}
+button.warn.active{border-color:var(--amber);color:var(--amber);background:rgba(246,196,83,.18)}
 
 main.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
 section.panel{
@@ -134,6 +137,7 @@ input[type=text]:focus{outline:none;border-color:var(--cyan)}
 .tabs{display:flex;gap:6px}
 .tabpane.hidden{display:none}
 .cliplist{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto;margin-top:8px}
+.clipitem{display:flex;flex-direction:column;gap:6px}
 .cliprow{
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
   background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 10px;
@@ -141,6 +145,23 @@ input[type=text]:focus{outline:none;border-color:var(--cyan)}
 .cliprow .meta{display:flex;flex-direction:column;gap:2px;min-width:0}
 .cliprow .name{font-size:11.5px;color:var(--ink);word-break:break-all}
 .cliprow .sub{font-size:10px;color:var(--faint)}
+.clipdrawer{
+  display:flex;flex-direction:column;gap:8px;
+  background:var(--panel2);border:1px solid var(--line2);border-left:2px solid var(--cyan);
+  border-radius:8px;padding:8px 10px;
+}
+.clipdrawer.hidden{display:none}
+.clipdrawer .dlabel{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan)}
+.clipdrawer label{
+  display:inline-flex;align-items:center;gap:5px;
+  font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);
+  font-variant-numeric:tabular-nums;
+}
+.clipdrawer input[type=text]{
+  min-width:78px;flex:0 1 96px;padding:4px 7px;font-size:10.5px;
+}
+.clipdrawer input.blur-region{min-width:112px;flex:0 1 132px}
+.clipdrawer input[type=checkbox]{width:13px;height:13px;margin:0;accent-color:var(--cyan)}
 pre.code{
   margin:6px 0 0;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);
   border-radius:8px;color:var(--dim);font-size:11px;overflow:auto;white-space:pre-wrap;
@@ -173,13 +194,14 @@ pre.code{
     <div class="hud-right">
       <span class="chip"><span id="recLed" class="led"></span><span class="k">STATE</span><span id="recState">—</span></span>
       <span class="chip"><span class="k">FPS</span><span id="hdrFps">—</span></span>
+      <span class="chip" id="hdrDiskChip" title="Free space in recording folder"><span class="k">DISK</span><span id="hdrDisk">—</span></span>
       <span class="chip"><span class="k">TCTL</span><span id="hdrTctl">—</span></span>
       <div class="uictl" aria-label="Studio page zoom">
         <button id="uiMinus" title="Zoom out (-)">−</button>
         <button id="uiScale" title="Reset 100% (0)">100%</button>
         <button id="uiPlus" title="Zoom in (+)">+</button>
       </div>
-      <button class="danger" onclick="act('close')" title="Close OBS cleanly">× CLOSE OBS</button>
+      <button id="btnCloseHdr" class="danger" onclick="act('close')" title="Close OBS cleanly">× CLOSE OBS</button>
     </div>
   </header>
 
@@ -201,11 +223,12 @@ pre.code{
         <div class="preview-overlay" id="previewOverlay">
           <div class="title" id="overlayTitle">NO LIVE DISPLAY STREAM (0×0)</div>
           <div class="desc" id="overlayDesc">OBS is running, but the Wayland PipeWire capture source has no active stream yet.</div>
-          <div class="steps">Click <b>REPAIR + PICK DISPLAY</b> below → in OBS click <b>Open Selector</b> → <b>Outputs</b> tab → click your display → press <b>Share</b> → <b>OK</b>.</div>
+          <div class="steps" id="overlaySteps">Click <b>REPAIR + PICK DISPLAY</b> below → in OBS click <b>Open Selector</b> → <b>Outputs</b> tab → click your display → press <b>Share</b> → <b>OK</b>.</div>
           <div class="row">
-            <button class="warn" onclick="act('repair')">REPAIR PORTAL + PICK DISPLAY</button>
-            <button class="primary" onclick="act('props')">OPEN OBS PICKER</button>
-            <button onclick="act('open')">FOCUS OBS</button>
+            <button id="btnLaunch" class="primary" onclick="launchObs()" hidden>▶ LAUNCH OBS</button>
+            <button id="btnRepair" class="warn" onclick="act('repair')">REPAIR PORTAL + PICK DISPLAY</button>
+            <button id="btnProps" class="primary" onclick="act('props')" title="Open OBS capture properties / display picker">OPEN OBS PICKER</button>
+            <button id="btnFocus" onclick="act('open')">FOCUS OBS</button>
           </div>
         </div>
       </div>
@@ -218,37 +241,40 @@ pre.code{
           <span class="k">DEMO DND</span>
         </label>
         <input id="chapInput" type="text" placeholder="Chapter marker (e.g. CRM pipeline demo)">
-        <button class="primary" onclick="addChapter()">+ CHAPTER</button>
-        <button onclick="act('chapter',{label:'RETAKE'})">MARK RETAKE</button>
-        <button onclick="act('repair')" title="Reconnect stale portal, fit capture to canvas, open picker if 0x0">FIX PREVIEW</button>
+        <button id="btnChapter" class="primary" onclick="addChapter()">+ CHAPTER</button>
+        <button id="btnRetake" onclick="act('chapter',{label:'RETAKE'})">MARK RETAKE</button>
+        <button id="btnFixPreview" onclick="act('repair')" title="Reconnect stale portal, fit capture to canvas, open picker if 0x0">FIX PREVIEW</button>
       </div>
     </section>
 
     <section class="panel c4">
-      <h2><span>Window · Scenes · Telemetry</span><span class="hint" id="wsAddr">localhost</span></h2>
+      <h2><span>Window · Scenes · Telemetry</span><span class="hint" id="wsAddr">—</span></h2>
 
       <div class="subhead">OBS Window (instant — no restart)</div>
       <div class="btngrid g3">
         <button class="primary" onclick="act('open')">OPEN / FOCUS</button>
-        <button onclick="act('move')">MOVE SCREEN</button>
-        <button class="danger" onclick="act('close')">CLOSE OBS</button>
+        <button id="btnMove" onclick="act('move')" title="Move OBS window to next monitor">MOVE SCREEN</button>
+        <button id="btnClose" class="danger" onclick="act('close')" title="Close OBS">CLOSE OBS</button>
       </div>
       <div class="btngrid" style="margin-top:6px">
-        <button onclick="act('size',{preset:'small'})" title="Instant resize: small (key 1)">SIZE S</button>
-        <button onclick="act('size',{preset:'medium'})" title="Instant resize: medium (key 2)">SIZE M</button>
-        <button onclick="act('size',{preset:'large'})" title="Instant resize: large (key 3)">SIZE L</button>
-        <button onclick="act('size',{preset:'full'})" title="Instant resize: full (key 4)">FULL</button>
+        <button id="btnSizeS" class="sizebtn" onclick="act('size',{preset:'small'})" title="Instant resize: small (key 1)">SIZE S</button>
+        <button id="btnSizeM" class="sizebtn" onclick="act('size',{preset:'medium'})" title="Instant resize: medium (key 2)">SIZE M</button>
+        <button id="btnSizeL" class="sizebtn" onclick="act('size',{preset:'large'})" title="Instant resize: large (key 3)">SIZE L</button>
+        <button id="btnSizeFull" class="sizebtn" onclick="act('size',{preset:'full'})" title="Instant resize: full (key 4)">FULL</button>
       </div>
 
       <div class="subhead">OBS UI Text Scale (restarts OBS)</div>
       <div class="btngrid g3">
-        <button onclick="act('zoom',{arg:'-'})">A− SMALLER</button>
-        <button onclick="act('zoom',{arg:'0'})" id="obsFontBtn">100%</button>
-        <button onclick="act('zoom',{arg:'+'})">A+ LARGER</button>
+        <button id="btnZoomMinus" class="zoombtn" onclick="act('zoom',{arg:'-'})" title="Shrink OBS UI text scale (restarts OBS)">A− SMALLER</button>
+        <button id="btnZoomReset" class="zoombtn" onclick="act('zoom',{arg:'0'})" title="Reset OBS UI text scale to 100% (restarts OBS)">100%</button>
+        <button id="btnZoomPlus" class="zoombtn" onclick="act('zoom',{arg:'+'})" title="Enlarge OBS UI text scale (restarts OBS)">A+ LARGER</button>
       </div>
 
       <div class="subhead">Scenes</div>
       <div id="sceneRow" class="row"><span class="hint">loading…</span></div>
+
+      <div class="subhead">Audio Mixer</div>
+      <div id="audioRow" class="row"><span class="hint">OBS offline</span></div>
 
       <div class="subhead">Live Telemetry</div>
       <div class="kvgrid">
@@ -308,6 +334,20 @@ let uiScale=parseFloat(localStorage.getItem('obsStudio.uiScale')||'1')||1;
 let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
+let stateBusy=false;
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false};
+
+const ORIG_TITLE=new WeakMap();
+document.querySelectorAll('button').forEach(b=>ORIG_TITLE.set(b,b.title||''));
+function setBtn(el,disabled,disabledTitle,enabledTitle){
+  if(!el) return;
+  el.disabled=!!disabled;
+  if(disabled){
+    el.title=disabledTitle||'Launch OBS first';
+  }else{
+    el.title=enabledTitle!==undefined?enabledTitle:(ORIG_TITLE.get(el)||'');
+  }
+}
 
 function toast(msg,bad=false){
   const el=document.getElementById('toast');
@@ -315,6 +355,43 @@ function toast(msg,bad=false){
   el.className=bad?'show bad':'show';
   clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>el.className='',2600);
+}
+function looksLikeJson(s){
+  if(typeof s!=='string') return false;
+  const t=s.trim();
+  return t.startsWith('{')||t.startsWith('[');
+}
+function extractHuman(obj,fallback){
+  if(!obj||typeof obj!=='object') return fallback;
+  for(const k of ['detail','message','error']){
+    const v=obj[k];
+    if(typeof v==='string'){
+      const t=v.trim();
+      if(!t) continue;
+      if(!looksLikeJson(t)) return t;
+      try{
+        const inner=extractHuman(JSON.parse(t),fallback);
+        if(inner) return inner;
+      }catch(_){}
+    }
+  }
+  if(typeof obj.action==='string'&&obj.action.trim()){
+    return obj.action.trim().replace(/_/g,' ')+' ok';
+  }
+  return fallback;
+}
+function cleanDetail(detail,fallback){
+  const fb=fallback||'done';
+  if(detail==null) return fb;
+  if(typeof detail==='object') return extractHuman(detail,fb);
+  const s=String(detail).trim();
+  if(!s) return fb;
+  if(!looksLikeJson(s)) return s;
+  try{
+    return extractHuman(JSON.parse(s),fb);
+  }catch(_){
+    return fb;
+  }
 }
 function applyScale(v){
   uiScale=Math.max(0.8,Math.min(1.3,Math.round(v*10)/10));
@@ -361,20 +438,30 @@ async function apiAction(payload){ return await requireIpc()('run_action',{paylo
 async function act(action,extra={}){
   try{
     const j=await apiAction({action,...extra});
-    if(j.ok===false){
-      toast(j.error||j.detail||('Action failed: '+action),true);
+    if(j&&j.ok===false){
+      toast(cleanDetail(j.error||j.detail, action+' failed'),true);
     }else{
-      toast(j.detail||(action+' ok'));
+      toast(cleanDetail(j&&j.detail, action+' ok'));
       setTimeout(refreshState,350);
       if(action==='clip'||action==='record') setTimeout(refreshClips,1200);
     }
     return j;
   }catch(e){
-    toast('Request error: '+(e.message||e),true);
+    toast('Request error: '+cleanDetail(e&&e.message?e.message:String(e), action+' failed'),true);
     return null;
   }
 }
+function launchObs(){
+  act('open');
+  setTimeout(refreshState,600);
+  setTimeout(refreshState,1500);
+  setTimeout(refreshClips,2200);
+}
 function toggleRecord(){
+  if(!lastState.reachable){
+    toast('OBS offline — launch OBS first',true);
+    return;
+  }
   const dnd=document.getElementById('demoDnd')?.checked||false;
   act('record',{mode:'toggle',demo:dnd});
 }
@@ -390,10 +477,10 @@ async function runClip(btn,payload,label){
   toast(label+' running (GPU)…');
   try{
     const j=await apiAction({action:'clip',...payload});
-    if(j&&j.ok===false) toast(j.error||j.detail||('Clip failed: '+label),true);
-    else toast((j&&j.detail)||(label.toLowerCase()+' ok'));
+    if(!j||j.ok===false) toast(cleanDetail((j&&(j.error||j.detail))||'', label+' failed'),true);
+    else toast(cleanDetail(j.detail, label.toLowerCase()+' ok'));
   }catch(e){
-    toast('Request error: '+(e.message||e),true);
+    toast('Request error: '+cleanDetail(e&&e.message?e.message:String(e), label+' failed'),true);
   }finally{
     clipBusy=false;
     btn.classList.remove('working');
@@ -403,57 +490,175 @@ async function runClip(btn,payload,label){
     setTimeout(refreshClips,600);
   }
 }
-function promptTrim(path,btn){
-  const start=window.prompt('Trim start (SS, MM:SS, or HH:MM:SS):','00:00');
-  if(!start) return;
-  const end=window.prompt('Trim end (SS, MM:SS, or HH:MM:SS):','00:30');
-  if(!end) return;
-  runClip(btn,{op:'trim',path,start:start.trim(),end:end.trim()},'TRIM');
-}
 function addChapter(){
+  if(!lastState.recording){
+    toast('Start recording to drop chapter markers',true);
+    return;
+  }
   const inp=document.getElementById('chapInput');
   const label=(inp.value||'').trim()||'Chapter';
   inp.value='';
   act('chapter',{label});
 }
 async function copyText(id){
+  const node=document.getElementById(id);
+  const text=node?node.textContent:'';
+  let ok=false;
   try{
-    await navigator.clipboard.writeText(document.getElementById(id).textContent);
-    toast('Copied to clipboard');
-  }catch(_){toast('Copy failed',true);}
+    if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
+      await navigator.clipboard.writeText(text);
+      ok=true;
+    }
+  }catch(_){ok=false;}
+  if(!ok){
+    let ta=null;
+    try{
+      ta=document.createElement('textarea');
+      ta.value=text;
+      ta.setAttribute('readonly','');
+      ta.style.position='fixed';
+      ta.style.top='-1000px';
+      ta.style.left='-1000px';
+      ta.style.opacity='0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0,ta.value.length);
+      ok=document.execCommand('copy');
+    }catch(_){ok=false;}
+    if(ta&&ta.parentNode) ta.parentNode.removeChild(ta);
+  }
+  toast(ok?'Copied to clipboard':'Copy failed',!ok);
 }
 async function refreshPreview(hasStream){
-  if(document.hidden||previewBusy) return;
-  if(!hasStream) return;
+  if(document.hidden||previewBusy||!hasStream) return;
   previewBusy=true;
   try{
     const img=document.getElementById('previewImg');
     const dataUrl=await requireIpc()('get_preview_data_url');
-    if(dataUrl) img.src=dataUrl;
+    if(dataUrl&&lastState.hasStream&&lastState.reachable) img.src=dataUrl;
   }catch(_){}finally{previewBusy=false;}
 }
+function applyControls(st){
+  const offline=!st.reachable;
+  const rec=st.recording;
+  const paused=st.paused;
+
+  const btnRec=document.getElementById('btnRec');
+  if(btnRec){
+    if(offline){
+      btnRec.disabled=true;
+      btnRec.textContent='● RECORD';
+      btnRec.className=st.diskLow?'rec disk-low':'rec';
+      btnRec.title='Launch OBS first';
+    }else if(rec){
+      btnRec.disabled=false;
+      btnRec.textContent='■ STOP';
+      btnRec.className='rec live';
+      btnRec.title='Stop recording (key R)';
+    }else{
+      btnRec.disabled=false;
+      btnRec.textContent='● RECORD';
+      btnRec.className=st.diskLow?'rec disk-low':'rec';
+      btnRec.title=st.diskLow?'Disk space low — free space before recording':'Start recording (key R)';
+    }
+  }
+
+  const btnPause=document.getElementById('btnPause');
+  if(btnPause){
+    if(offline){
+      btnPause.disabled=true;
+      btnPause.textContent='⏸ PAUSE';
+      btnPause.className='';
+      btnPause.title='Launch OBS first';
+    }else if(rec){
+      btnPause.disabled=false;
+      btnPause.textContent=paused?'▶ RESUME':'⏸ PAUSE';
+      btnPause.className=paused?'warn active':'';
+      btnPause.title=paused?'Resume recording (key P)':'Pause recording (key P)';
+    }else{
+      btnPause.disabled=true;
+      btnPause.textContent='⏸ PAUSE';
+      btnPause.className='';
+      btnPause.title='Start recording to pause/resume';
+    }
+  }
+
+  setBtn(document.getElementById('btnChapter'), offline||!rec,
+    offline?'Launch OBS first':'Start recording to drop chapter markers',
+    'Drop a chapter marker at the current time');
+  setBtn(document.getElementById('btnRetake'), offline||!rec,
+    offline?'Launch OBS first':'Start recording to drop chapter markers',
+    'Mark RETAKE at the current time');
+
+  ['btnCloseHdr','btnClose','btnMove','btnProps','btnFixPreview'].forEach(id=>{
+    setBtn(document.getElementById(id), offline, 'Launch OBS first');
+  });
+  document.querySelectorAll('.sizebtn').forEach(b=>setBtn(b, offline, 'Launch OBS first'));
+
+  const zoomDisabled=offline||rec;
+  const zoomTip=offline?'Launch OBS first':'Stop recording before changing OBS text scale — restarts OBS';
+  document.querySelectorAll('.zoombtn').forEach(b=>setBtn(b, zoomDisabled, zoomTip));
+}
+
 async function refreshState(){
-  if(document.hidden) return;
+  if(document.hidden||stateBusy) return;
+  stateBusy=true;
   try{
     const d=await apiState();
     const rec=d.record||{};
     const st=d.stats||{};
     const active=!!rec.outputActive;
     const paused=!!rec.outputPaused;
+    const cap=d.capture||{};
+    const w=Math.round(cap.width||0), h=Math.round(cap.height||0);
+    const hasStream=!!d.reachable && w>0 && h>0;
+
+    lastState.reachable=!!d.reachable;
+    lastState.recording=active;
+    lastState.paused=paused;
+    lastState.hasStream=hasStream;
+    lastState.diskLow=!!d.disk_low;
+    applyControls(lastState);
+
     const led=document.getElementById('recLed');
     led.className='led '+(active?(paused?'warn':'rec'):(d.reachable?'ok':''));
     document.getElementById('recState').textContent=active?(paused?'PAUSED':'REC'):(d.reachable?'IDLE':'OFFLINE');
-    const btnRec=document.getElementById('btnRec');
-    btnRec.textContent=active?'■ STOP':'● RECORD';
-    btnRec.className=active?'rec live':'rec';
+
     document.getElementById('hdrFps').textContent=st.activeFps!=null?Number(st.activeFps).toFixed(1):'—';
-    document.getElementById('hdrTctl').textContent=d.tctl_c!=null?d.tctl_c.toFixed(1)+'°C':'—';
+    const dEl=document.getElementById('hdrDisk');
+    const dChip=document.getElementById('hdrDiskChip');
+    if(dEl&&dChip){
+      if(d.disk_free_gb!=null){
+        dEl.textContent=Number(d.disk_free_gb).toFixed(0)+' GB';
+        dEl.style.color=d.disk_low?'var(--red)':'var(--ink)';
+        dChip.style.borderColor=d.disk_low?'var(--red)':'var(--line)';
+      }else{
+        dEl.textContent='—';
+      }
+    }
+    document.getElementById('hdrTctl').textContent=d.tctl_c!=null?Number(d.tctl_c).toFixed(1)+'°C':'—';
     document.getElementById('kvDur').textContent=fmtDur(rec.outputDuration);
     document.getElementById('kvBytes').textContent=fmtBytes(rec.outputBytes);
     document.getElementById('kvRender').textContent=st.averageFrameRenderTime!=null?Number(st.averageFrameRenderTime).toFixed(2)+' ms':'—';
     document.getElementById('kvSkip').textContent=st.skippedFrames!=null?String(st.skippedFrames):'—';
-    document.getElementById('wsAddr').textContent=d.ws_address||'127.0.0.1:4455';
-    document.getElementById('obsFontBtn').textContent=((d.font_scale||10)*10)+'%';
+
+    const wsEl=document.getElementById('wsAddr');
+    const enc=d.encoder!=null?String(d.encoder).trim():'';
+    const prof=(typeof d.profile==='string'&&d.profile.trim())
+      ? d.profile.trim()
+      : ((d.profile&&typeof d.profile.name==='string'&&d.profile.name.trim())?d.profile.name.trim():'OBS');
+    if(enc){
+      wsEl.textContent=prof+' · '+enc;
+      const encLow=enc.toLowerCase();
+      wsEl.style.color=(encLow==='none'||encLow==='obs_x264')?'var(--amber)':'';
+      wsEl.title='OBS profile · active encoder';
+    }else{
+      wsEl.textContent=d.ws_address||'127.0.0.1:4455';
+      wsEl.style.color='';
+      wsEl.title='';
+    }
+    document.getElementById('btnZoomReset').textContent=((d.font_scale||10)*10)+'%';
 
     const wLed=document.getElementById('whisperLed');
     const wState=document.getElementById('whisperState');
@@ -464,26 +669,37 @@ async function refreshState(){
       wState.textContent=!known?'—':(ready?'READY':'MISSING');
     }
 
-    const cap=d.capture||{};
-    const w=Math.round(cap.width||0), h=Math.round(cap.height||0);
-    const hasStream=d.reachable && w>0 && h>0;
     const meta=document.getElementById('captureMeta');
     meta.textContent=!d.reachable?'OBS offline':(hasStream?`${cap.name||'Display'} · ${w}×${h}`:`${cap.name||'Display'} · 0×0 (black)`);
 
     const ov=document.getElementById('previewOverlay');
+    const btnLaunch=document.getElementById('btnLaunch');
+    const btnRepair=document.getElementById('btnRepair');
+    const btnProps=document.getElementById('btnProps');
+    const btnFocus=document.getElementById('btnFocus');
+    const previewImg=document.getElementById('previewImg');
     if(hasStream){
       ov.classList.add('hidden');
+      btnLaunch.hidden=true;
+      btnRepair.hidden=false; btnProps.hidden=false; btnFocus.hidden=false;
       refreshPreview(true);
     }else{
       ov.classList.remove('hidden');
+      previewImg.removeAttribute('src');
+      const offline=!d.reachable;
+      btnLaunch.hidden=!offline;
+      btnRepair.hidden=offline; btnProps.hidden=offline; btnFocus.hidden=offline;
       document.getElementById('overlayTitle').textContent=
-        !d.reachable?'OBS-STUDIO-RUST IS NOT RUNNING':
+        offline?'OBS-STUDIO-RUST IS NOT RUNNING':
         d.portal_stale?'PORTAL STALE AFTER PIPEWIRE RESTART':
         'NO LIVE DISPLAY STREAM (0×0)';
       document.getElementById('overlayDesc').textContent=
-        !d.reachable?'Click FOCUS OBS to launch OBS-Studio-Rust in obs.slice.':
+        offline?'Click ▶ LAUNCH OBS to start OBS-Studio-Rust in obs.slice.':
         d.portal_stale?'xdg-desktop-portal-hyprland has a stale PipeWire handle so picks time out after 5 s. Click REPAIR PORTAL + PICK DISPLAY to reconnect it instantly.':
         'OBS has no active Wayland ScreenCast stream yet. Click REPAIR PORTAL + PICK DISPLAY to fit the canvas and open the monitor chooser.';
+      document.getElementById('overlaySteps').innerHTML=
+        offline?'OBS is not running. Click <b>▶ LAUNCH OBS</b> above, then pick your display in the portal picker.':
+        'Click <b>REPAIR + PICK DISPLAY</b> below → in OBS click <b>Open Selector</b> → <b>Outputs</b> tab → click your display → press <b>Share</b> → <b>OK</b>.';
     }
 
     const row=document.getElementById('sceneRow');
@@ -498,11 +714,43 @@ async function refreshState(){
         row.appendChild(b);
       });
     }else{
-      row.innerHTML='<span class="hint">no scenes</span>';
+      row.innerHTML='<span class="hint">'+(d.reachable?'no scenes':'OBS offline')+'</span>';
+    }
+
+    const aRow=document.getElementById('audioRow');
+    if(aRow){
+      const inputs=d.audio||[];
+      if(inputs.length){
+        aRow.innerHTML='';
+        inputs.forEach(a=>{
+          const b=document.createElement('button');
+          b.textContent=(a.muted?'MUTED · ':'LIVE · ')+a.name;
+          b.className=a.muted?'danger':'ok';
+          b.title='Click to toggle mute for '+a.name;
+          b.onclick=()=>act('mute',{input:a.name});
+          aRow.appendChild(b);
+        });
+      }else{
+        aRow.innerHTML='<span class="hint">'+(d.reachable?'no audio inputs':'OBS offline')+'</span>';
+      }
     }
   }catch(_){
+    lastState.reachable=false;
+    lastState.recording=false;
+    lastState.paused=false;
+    lastState.hasStream=false;
+    lastState.diskLow=false;
     document.getElementById('recState').textContent='OFFLINE';
+    document.getElementById('recLed').className='led';
+    document.getElementById('previewImg').removeAttribute('src');
+    applyControls(lastState);
+  }finally{
+    stateBusy=false;
   }
+}
+function toggleDrawer(drawer,other){
+  if(other) other.classList.add('hidden');
+  drawer.classList.toggle('hidden');
 }
 async function refreshClips(){
   if(clipBusy) return;
@@ -517,6 +765,8 @@ async function refreshClips(){
     }
     list.innerHTML='';
     clips.forEach(c=>{
+      const item=document.createElement('div');
+      item.className='clipitem';
       const r=document.createElement('div');
       r.className='cliprow';
       r.innerHTML=`<div class="meta"><div class="name"></div><div class="sub"></div></div><div class="row"></div>`;
@@ -539,13 +789,77 @@ async function refreshClips(){
         b.onclick=()=>runClip(b,{op,path:c.path,...extra},lbl);
         btns.appendChild(b);
       });
+
+      const trimDrawer=document.createElement('div');
+      trimDrawer.className='clipdrawer hidden';
+      trimDrawer.innerHTML=`<div class="dlabel">TRIM · LOSSLESS RANGE</div>
+        <div class="row">
+          <label>Start <input type="text" class="trim-start" value="00:00" placeholder="00:00"></label>
+          <label>End <input type="text" class="trim-end" value="00:30" placeholder="00:30"></label>
+          <label><input type="checkbox" class="trim-web"> VAAPI 1080p</label>
+        </div>
+        <div class="row">
+          <button class="primary trim-run">RUN TRIM</button>
+          <button class="trim-cancel">CANCEL</button>
+        </div>`;
+
+      const blurDrawer=document.createElement('div');
+      blurDrawer.className='clipdrawer hidden';
+      blurDrawer.innerHTML=`<div class="dlabel">PRIVACY BLUR · VAAPI 1080p</div>
+        <div class="row">
+          <label>Region (x:y:w:h) <input type="text" class="blur-region" value="0:80:320:900" placeholder="0:80:320:900"></label>
+        </div>
+        <div class="row">
+          <button class="primary blur-run">RUN BLUR</button>
+          <button class="blur-cancel">CANCEL</button>
+        </div>`;
+
       const tb=document.createElement('button');
       tb.textContent='TRIM';
       tb.className='clipact';
       tb.title='Lossless trim between two timestamps';
-      tb.onclick=()=>promptTrim(c.path,tb);
+      tb.onclick=()=>toggleDrawer(trimDrawer,blurDrawer);
       btns.appendChild(tb);
-      list.appendChild(r);
+
+      const bb=document.createElement('button');
+      bb.textContent='BLUR';
+      bb.className='clipact';
+      bb.title='Privacy blur over an x:y:w:h region (VAAPI 1080p)';
+      bb.onclick=()=>toggleDrawer(blurDrawer,trimDrawer);
+      btns.appendChild(bb);
+
+      const trimRun=trimDrawer.querySelector('.trim-run');
+      trimRun.onclick=()=>{
+        const sEl=trimDrawer.querySelector('.trim-start');
+        const eEl=trimDrawer.querySelector('.trim-end');
+        const start=(sEl.value||'').trim()||'00:00';
+        const end=(eEl.value||'').trim()||'00:30';
+        if(!start||!end){
+          toast('Trim needs both start and end timestamps',true);
+          return;
+        }
+        const web=!!trimDrawer.querySelector('.trim-web').checked;
+        trimDrawer.classList.add('hidden');
+        runClip(trimRun,{op:'trim',path:c.path,start,end,web},'TRIM');
+      };
+      trimDrawer.querySelector('.trim-cancel').onclick=()=>trimDrawer.classList.add('hidden');
+
+      const blurRun=blurDrawer.querySelector('.blur-run');
+      blurRun.onclick=()=>{
+        const region=(blurDrawer.querySelector('.blur-region').value||'').trim();
+        if(!/^\d+:\d+:\d+:\d+$/.test(region)){
+          toast('Region must be x:y:w:h (e.g. 0:80:320:900)',true);
+          return;
+        }
+        blurDrawer.classList.add('hidden');
+        runClip(blurRun,{op:'blur',path:c.path,region},'BLUR');
+      };
+      blurDrawer.querySelector('.blur-cancel').onclick=()=>blurDrawer.classList.add('hidden');
+
+      item.appendChild(r);
+      item.appendChild(trimDrawer);
+      item.appendChild(blurDrawer);
+      list.appendChild(item);
     });
   }catch(_){}
 }
@@ -561,6 +875,21 @@ setPreviewSize(localStorage.getItem('obsStudio.previewSz')||'m');
 refreshState();
 refreshClips();
 stateTimer=setInterval(refreshState,2000);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){
+    refreshState();
+    refreshClips();
+  }
+});
+document.getElementById('chapInput').addEventListener('keydown',e=>{
+  if(e.key!=='Enter') return;
+  e.preventDefault();
+  if(!lastState.recording){
+    toast('Start recording to drop chapter markers',true);
+    return;
+  }
+  addChapter();
+});
 document.addEventListener('keydown',e=>{
   if(e.metaKey||e.ctrlKey||e.altKey||e.repeat) return;
   if(isTypingTarget(document.activeElement)) return;
@@ -568,12 +897,38 @@ document.addEventListener('keydown',e=>{
   if(k==='+'||e.key==='='||e.key===']') applyScale(uiScale+0.1);
   else if(e.key==='-'||e.key==='[') applyScale(uiScale-0.1);
   else if(e.key==='0') applyScale(1);
-  else if(k==='r'){e.preventDefault(); toggleRecord();}
-  else if(k==='p'){e.preventDefault(); act('pause');}
-  else if(e.key==='1'){e.preventDefault(); act('size',{preset:'small'});}
-  else if(e.key==='2'){e.preventDefault(); act('size',{preset:'medium'});}
-  else if(e.key==='3'){e.preventDefault(); act('size',{preset:'large'});}
-  else if(e.key==='4'){e.preventDefault(); act('size',{preset:'full'});}
+  else if(k==='r'){
+    e.preventDefault();
+    if(!lastState.reachable){
+      toast('OBS offline — launch OBS first',true);
+      return;
+    }
+    toggleRecord();
+  }
+  else if(k==='p'){
+    if(!lastState.recording){
+      toast('Start recording before pausing',true);
+      return;
+    }
+    e.preventDefault();
+    act('pause');
+  }
+  else if(e.key==='1'){
+    if(!lastState.reachable) return;
+    e.preventDefault(); act('size',{preset:'small'});
+  }
+  else if(e.key==='2'){
+    if(!lastState.reachable) return;
+    e.preventDefault(); act('size',{preset:'medium'});
+  }
+  else if(e.key==='3'){
+    if(!lastState.reachable) return;
+    e.preventDefault(); act('size',{preset:'large'});
+  }
+  else if(e.key==='4'){
+    if(!lastState.reachable) return;
+    e.preventDefault(); act('size',{preset:'full'});
+  }
 });
 </script>
 </body>
