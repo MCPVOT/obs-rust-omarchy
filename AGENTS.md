@@ -64,7 +64,7 @@ lead the fork upstream.
 | diagnostics & portal repair | `obs-ws doctor` / `obs-ws repair` |
 | lean 2-tool Rust MCP server | `obs-ws mcp` (`--full` for 8 tools) |
 | instant window size / move | `obs-size small\|medium\|large\|full\|+\|-` / `obs-move` |
-| bigger/smaller UI text | `obs-zoom +` / `-` / `0` (SUPER+ALT+= / - / 0) |
+| bigger/smaller UI text | `obs-zoom +` / `-` / `0` (SUPER+ALT+= / - / 0) — live: upserts `--font_base_value` inside `@OBSThemeVars` of `themes/CyanHUD.ovt` (needs `[Appearance] AutoReload=true`, set by `obs-rust setup`), instant, works while recording; `--restart` falls back to FontScale + OBS restart |
 | showcase post-production | `obs-clip bundle\|autocut\|trim\|web\|vertical\|blur\|captions\|sheet` |
 
 See `docs/ARCHITECTURE.md` (system map + capture/encode flowgraph) and `docs/ROADMAP.md`
