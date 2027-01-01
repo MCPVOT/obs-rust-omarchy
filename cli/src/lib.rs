@@ -38,6 +38,12 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Alias for [`base64`] (standard alphabet, `=` padded) used by the HUD image
+/// lightbox IPC (`get_image_data_url`).
+pub fn base64_encode(data: &[u8]) -> String {
+    base64(data)
+}
+
 /// Decode standard base64 input (ASCII whitespace ignored, `=` padding optional).
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
@@ -1093,6 +1099,52 @@ pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Set `key=value` inside `[section]` of `text`, preserving every other line.
+/// Replaces the key in place, or appends it to the end of the section; when the
+/// section itself is missing it is appended (preceded by a blank line).
+pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
+    let trailing_nl = text.is_empty() || text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = format!("[{section}]");
+    let entry = format!("{key}={value}");
+    let is_header = |l: &str| {
+        let t = l.trim();
+        t.starts_with('[') && t.ends_with(']')
+    };
+    let has_key = |l: &str| {
+        l.trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    if let Some(h) = lines.iter().position(|l| l.trim() == header) {
+        let end = lines[h + 1..]
+            .iter()
+            .position(|l| is_header(l))
+            .map(|i| h + 1 + i)
+            .unwrap_or(lines.len());
+        if let Some(k) = (h + 1..end).find(|&i| has_key(&lines[i])) {
+            lines[k] = entry;
+        } else {
+            let mut at = end;
+            while at > h + 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            lines.insert(at, entry);
+        }
+    } else {
+        if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(entry);
+    }
+    let mut out = lines.join("\n");
+    if trailing_nl && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn obs_font_scale() -> i64 {
     let ini = std::fs::read_to_string(obs_config_dir().join("user.ini")).unwrap_or_default();
     ini_get(&ini, "Appearance", "FontScale")
@@ -1151,6 +1203,276 @@ pub fn profile_encoder_telemetry() -> (String, String) {
     (profile, encoder)
 }
 
+/* ---------------- encoder profile presets (apply-profile) ---------------- */
+
+/// Preset names accepted by `apply-profile` / the HUD / `obs_ctl`.
+pub const PROFILE_PRESETS: [&str; 3] = ["vaapi-hevc", "vaapi-h264", "nvenc"];
+pub const DEFAULT_PROFILE_PRESET: &str = "vaapi-hevc";
+/// Profile directory created when `user.ini` has no `[Basic] ProfileDir`.
+pub const DEFAULT_PROFILE_NAME: &str = "HUD_Game";
+/// Hard guard message while an OBS process is alive.
+pub const OBS_RUNNING_APPLY_ERR: &str = "Close OBS before applying encoder profile";
+/// Fallback DRM render node when `/dev/dri/by-path` has no `*-render` entry.
+pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+
+/// Canonical preset name: trimmed, lowercased, empty → `vaapi-hevc`.
+pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
+    let low = preset.trim().to_ascii_lowercase();
+    let name = if low.is_empty() {
+        DEFAULT_PROFILE_PRESET
+    } else {
+        low.as_str()
+    };
+    PROFILE_PRESETS
+        .iter()
+        .copied()
+        .find(|p| *p == name)
+        .ok_or_else(|| format!("unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc)"))
+}
+
+/// First `*-render` DRM device under `/dev/dri/by-path`, else
+/// [`DEFAULT_VAAPI_DEVICE`]. Machine-specific paths are discovered, never
+/// hardcoded.
+pub fn vaapi_device() -> String {
+    let Ok(rd) = std::fs::read_dir("/dev/dri/by-path") else {
+        return DEFAULT_VAAPI_DEVICE.to_string();
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with("-render"))
+        .collect();
+    names.sort();
+    match names.first() {
+        Some(n) => format!("/dev/dri/by-path/{n}"),
+        None => DEFAULT_VAAPI_DEVICE.to_string(),
+    }
+}
+
+/// `recordEncoder.json` body for `preset`. VAAPI HEVC carries `"profile": 1`
+/// (Main) as an **integer** — string names parse to 0 and fail with
+/// "No usable encoding profile found".
+pub fn record_encoder_settings(preset: &str, device: Option<&str>) -> serde_json::Value {
+    let dev = device.unwrap_or(DEFAULT_VAAPI_DEVICE);
+    match preset {
+        "vaapi-h264" => serde_json::json!({
+            "vaapi_device": dev,
+            "rate_control": "CBR",
+            "bitrate": 30000,
+            "maxrate": 30000,
+            "keyint_sec": 2,
+            "bframes": 0,
+        }),
+        "nvenc" => serde_json::json!({
+            "rate_control": "CQP",
+            "cqp": 18,
+            "keyint_sec": 2,
+            "bf": 0,
+            "preset": "p5",
+        }),
+        _ => serde_json::json!({
+            "vaapi_device": dev,
+            "profile": 1,
+            "rate_control": "CBR",
+            "bitrate": 40000,
+            "maxrate": 40000,
+            "keyint_sec": 2,
+            "bframes": 0,
+        }),
+    }
+}
+
+/// `(stream Encoder, read Encoder)` for `[AdvOut]` in `basic.ini`.
+fn preset_encoders(preset: &str) -> (&'static str, &'static str) {
+    match preset {
+        "vaapi-h264" => ("ffmpeg_vaapi_tex", "ffmpeg_vaapi_tex"),
+        "nvenc" => ("jim_nvenc", "jim_nvenc"),
+        _ => ("ffmpeg_vaapi_tex", "hevc_ffmpeg_vaapi_tex"),
+    }
+}
+
+/// `basic.ini` after applying `preset`: Advanced output, hardware Read encoder,
+/// MKV container and `$HOME/Videos/OBS-Rust` (or the configured videos dir).
+fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> String {
+    let (stream_encoder, rec_encoder) = preset_encoders(preset);
+    let dir = videos_dir.display().to_string();
+    let mut out = existing.to_string();
+    out = ini_set(&out, "Output", "Mode", "Advanced");
+    out = ini_set(&out, "AdvOut", "Encoder", stream_encoder);
+    out = ini_set(&out, "AdvOut", "RecEncoder", rec_encoder);
+    out = ini_set(&out, "AdvOut", "RecFormat2", "mkv");
+    out = ini_set(&out, "AdvOut", "RecFilePath", &dir);
+    out = ini_set(&out, "SimpleOutput", "FilePath", &dir);
+    out = ini_set(&out, "SimpleOutput", "RecFormat2", "mkv");
+    out
+}
+
+/// Profile name from a `user.ini` body: `[Basic] ProfileDir`, rejecting values
+/// that could escape `basic/profiles` (slashes, `..`).
+fn profile_dir_name_from_ini(user_ini: &str) -> Option<String> {
+    ini_get(user_ini, "Basic", "ProfileDir")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".."))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `<path>.bak-<ts>` (with `-1`, `-2`, … appended when that name is taken).
+fn backup_path_for(path: &Path, ts: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".bak-{ts}"));
+    let mut cand = PathBuf::from(name);
+    let mut n = 1u32;
+    while cand.exists() {
+        let mut alt = path.as_os_str().to_os_string();
+        alt.push(format!(".bak-{ts}-{n}"));
+        cand = PathBuf::from(alt);
+        n += 1;
+    }
+    cand
+}
+
+/// Write `content` to `<path>.tmp-<pid>` then rename over `path`.
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
+}
+
+/// Apply an encoder preset to the active OBS profile under `config_dir`
+/// (`~/.config/obs-studio-rust`), writing `basic.ini` + `recordEncoder.json`
+/// (and `user.ini` when `ProfileDir` was unset and `HUD_Game` had to be
+/// created) with timestamped backups. `dry_run` plans everything and writes
+/// nothing; `obs_running` refuses a real write with [`OBS_RUNNING_APPLY_ERR`]
+/// but is reported as `"obs_running": true` by a dry run.
+pub fn apply_profile_in(
+    config_dir: &Path,
+    videos_dir: &Path,
+    preset: &str,
+    dry_run: bool,
+    obs_running: bool,
+    now_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let preset = normalize_preset(preset)?;
+    if obs_running && !dry_run {
+        return Err(OBS_RUNNING_APPLY_ERR.to_string());
+    }
+
+    let user_ini_path = config_dir.join("user.ini");
+    let user_ini_existing = std::fs::read_to_string(&user_ini_path).unwrap_or_default();
+    let (profile_name, user_ini_new) = match profile_dir_name_from_ini(&user_ini_existing) {
+        Some(n) => (n, None),
+        None => (
+            DEFAULT_PROFILE_NAME.to_string(),
+            Some(ini_set(
+                &user_ini_existing,
+                "Basic",
+                "ProfileDir",
+                DEFAULT_PROFILE_NAME,
+            )),
+        ),
+    };
+    let profile_dir = config_dir.join("basic/profiles").join(&profile_name);
+
+    // Desired file contents, in write order.
+    let basic_path = profile_dir.join("basic.ini");
+    let recorder_path = profile_dir.join("recordEncoder.json");
+    let basic_existing = std::fs::read_to_string(&basic_path).unwrap_or_default();
+    let basic_new = basic_ini_for_preset(&basic_existing, preset, videos_dir);
+    let recorder_new = format!(
+        "{}\n",
+        record_encoder_settings(preset, Some(&vaapi_device()))
+    );
+    let recorder_existing = std::fs::read_to_string(&recorder_path).ok();
+
+    let mut planned: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(ini_new) = &user_ini_new {
+        if *ini_new != user_ini_existing {
+            planned.push((user_ini_path.clone(), ini_new.clone()));
+        }
+    }
+    if basic_new != basic_existing {
+        planned.push((basic_path.clone(), basic_new));
+    }
+    if recorder_existing.as_deref() != Some(recorder_new.as_str()) {
+        planned.push((recorder_path.clone(), recorder_new));
+    }
+
+    let mut backups: Vec<String> = Vec::new();
+    let mut backup_plans: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (path, _) in &planned {
+        if path.exists() {
+            let bak = backup_path_for(path, now_secs);
+            backups.push(bak.display().to_string());
+            backup_plans.push((path.clone(), bak));
+        }
+    }
+    let planned_paths: Vec<String> = planned
+        .iter()
+        .map(|(p, _)| p.display().to_string())
+        .collect();
+
+    if dry_run {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "preset": preset,
+            "profile_dir": profile_dir.display().to_string(),
+            "obs_running": obs_running,
+            "backups": backups,
+            "updated_files": planned_paths,
+        }));
+    }
+
+    std::fs::create_dir_all(&profile_dir)
+        .map_err(|e| format!("mkdir {}: {e}", profile_dir.display()))?;
+    for (path, bak) in &backup_plans {
+        std::fs::copy(path, bak).map_err(|e| format!("backup {}: {e}", path.display()))?;
+    }
+    let mut updated_files: Vec<String> = Vec::new();
+    for (path, content) in &planned {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        write_text_atomic(path, content)?;
+        updated_files.push(path.display().to_string());
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "dry_run": false,
+        "preset": preset,
+        "profile_dir": profile_dir.display().to_string(),
+        "obs_running": obs_running,
+        "backups": backups,
+        "updated_files": updated_files,
+    }))
+}
+
+/// Apply an encoder preset to the live OBS config (`obs_config_dir()`,
+/// `videos_dir()`, real `obs_pids()` guard, wall-clock timestamp).
+pub fn apply_profile(preset: &str, dry_run: bool) -> Result<serde_json::Value, String> {
+    apply_profile_in(
+        &obs_config_dir(),
+        &videos_dir(),
+        preset,
+        dry_run,
+        !obs_pids().is_empty(),
+        unix_now_secs(),
+    )
+}
+
 /* ---------------- recordings directory / clip listing ---------------- */
 
 /// Expand a leading `~` / `~/` against `$HOME`.
@@ -1170,6 +1492,65 @@ pub fn videos_dir() -> PathBuf {
         Some(v) => expand_tilde(&v),
         None => PathBuf::from(home()).join("Videos/OBS-Rust"),
     }
+}
+
+/* ---------------- path confinement (HUD IPC hardening) ---------------- */
+
+/// Canonicalize `root` and `path`, then require `path` to resolve to a regular
+/// file inside `root` whose extension is listed in `allowed_exts`
+/// (case-insensitive, with or without a leading dot). Rejects `..` traversal,
+/// symlinks escaping `root`, absolute paths elsewhere (`/etc/passwd`) and
+/// missing files. Returns the canonical path.
+pub fn confine_to_videos_dir_in(
+    root: &Path,
+    path: &str,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, String> {
+    let root_canon = std::fs::canonicalize(root)
+        .map_err(|e| format!("videos dir unavailable ({}): {e}", root.display()))?;
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("path is empty".into());
+    }
+    let candidate = expand_tilde(raw);
+    let canon = std::fs::canonicalize(&candidate)
+        .map_err(|_| format!("file not found: {}", candidate.display()))?;
+    if !canon.starts_with(&root_canon) {
+        return Err(format!(
+            "path outside videos dir ({}): {}",
+            root_canon.display(),
+            canon.display()
+        ));
+    }
+    if !canon.is_file() {
+        return Err(format!("not a file: {}", canon.display()));
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = !ext.is_empty()
+        && allowed_exts
+            .iter()
+            .any(|a| a.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext));
+    if !allowed {
+        let shown = if ext.is_empty() {
+            "(none)".to_string()
+        } else {
+            format!(".{ext}")
+        };
+        return Err(format!(
+            "extension not allowed for {}: {shown}",
+            canon.display()
+        ));
+    }
+    Ok(canon)
+}
+
+/// [`confine_to_videos_dir_in`] against the live [`videos_dir`] root.
+pub fn confine_to_videos_dir(path: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
+    confine_to_videos_dir_in(&videos_dir(), path, allowed_exts)
 }
 
 /* ---------------- disk-space guard ---------------- */
@@ -2900,7 +3281,7 @@ pub fn clip_action_args(v: &serde_json::Value) -> Result<Vec<String>, String> {
 
 /// Spawn a command fully detached (stdio to /dev/null) and reap it in the
 /// background so callers return immediately without leaving zombies.
-fn spawn_detached(cmd: &mut Command) -> Result<u32, String> {
+pub fn spawn_detached(cmd: &mut Command) -> Result<u32, String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3810,5 +4191,473 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             Some(root.join("basic/profiles/Untitled"))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confine_to_videos_dir_guards_traversal_outside_and_extensions() {
+        let base = std::env::temp_dir().join(format!("obs-confine-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("videos");
+        std::fs::create_dir_all(videos.join("sub")).unwrap();
+        std::fs::write(videos.join("clip.png"), b"png").unwrap();
+        std::fs::write(videos.join("PHOTO.PNG"), b"png").unwrap();
+        std::fs::write(videos.join("notes.txt"), b"txt").unwrap();
+        std::fs::write(videos.join("sub/deep.jpg"), b"jpg").unwrap();
+        std::fs::write(base.join("escape.png"), b"png").unwrap();
+        let exts = ["png", "jpg", "jpeg", "webp"];
+
+        // Valid file in the temp videos dir returns its canonical path.
+        let ok = confine_to_videos_dir_in(
+            &videos,
+            &videos.join("clip.png").display().to_string(),
+            &exts,
+        )
+        .unwrap();
+        assert_eq!(ok, std::fs::canonicalize(videos.join("clip.png")).unwrap());
+        // Extension matching is case-insensitive.
+        assert!(confine_to_videos_dir_in(
+            &videos,
+            &videos.join("PHOTO.PNG").display().to_string(),
+            &exts
+        )
+        .is_ok());
+        // A file in a subdirectory of the videos dir is allowed.
+        assert!(confine_to_videos_dir_in(
+            &videos,
+            &videos.join("sub/deep.jpg").display().to_string(),
+            &exts
+        )
+        .is_ok());
+        // Leading dots in allowed_exts are tolerated.
+        assert!(confine_to_videos_dir_in(
+            &videos,
+            &videos.join("clip.png").display().to_string(),
+            &[".png"]
+        )
+        .is_ok());
+
+        // `..` traversal out of the videos dir is rejected.
+        let err = confine_to_videos_dir_in(
+            &videos,
+            &format!("{}/../escape.png", videos.display()),
+            &exts,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let trav = videos.join("sub/../../escape.png").display().to_string();
+        let err = confine_to_videos_dir_in(&videos, &trav, &exts).unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+
+        // An outside absolute path (even with an allowed extension) is rejected.
+        let err = confine_to_videos_dir_in(
+            &videos,
+            &base.join("escape.png").display().to_string(),
+            &exts,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let err = confine_to_videos_dir_in(&videos, "/etc/passwd", &exts).unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+
+        // Disallowed extension and missing files are rejected.
+        let err = confine_to_videos_dir_in(
+            &videos,
+            &videos.join("notes.txt").display().to_string(),
+            &exts,
+        )
+        .unwrap_err();
+        assert!(err.contains("extension not allowed"), "{err}");
+        let miss = videos.join("missing.png").display().to_string();
+        let err = confine_to_videos_dir_in(&videos, &miss, &exts).unwrap_err();
+        assert!(err.contains("file not found"), "{err}");
+        assert!(confine_to_videos_dir_in(&videos, "   ", &exts).is_err());
+        // A directory never passes the extension check.
+        assert!(confine_to_videos_dir_in(&videos, &videos.display().to_string(), &exts).is_err());
+
+        // A symlink inside videos_dir pointing outside is rejected.
+        #[cfg(unix)]
+        {
+            let link = videos.join("link.png");
+            std::os::unix::fs::symlink(base.join("escape.png"), &link).unwrap();
+            let err =
+                confine_to_videos_dir_in(&videos, &link.display().to_string(), &exts).unwrap_err();
+            assert!(err.contains("outside videos dir"), "{err}");
+        }
+
+        // The public wrapper applies the same guard against the live videos_dir().
+        assert!(confine_to_videos_dir("/etc/passwd", &exts).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ini_set_updates_keys_without_disturbing_other_lines() {
+        let ini = "[General]\nName=HUD Game\n\n[AdvOut]\nRecEncoder=none\nRecFormat2=mp4\n\n[Video]\nBaseCX=2560\n";
+        let out = ini_set(ini, "AdvOut", "RecEncoder", "hevc_ffmpeg_vaapi_tex");
+        assert!(out.contains("RecEncoder=hevc_ffmpeg_vaapi_tex\n"));
+        assert!(!out.contains("RecEncoder=none"));
+        assert_eq!(
+            ini_get(&out, "AdvOut", "RecEncoder").as_deref(),
+            Some("hevc_ffmpeg_vaapi_tex")
+        );
+        assert!(out.contains("[Video]\nBaseCX=2560\n"));
+
+        // An existing key keeps its position in the section.
+        let out = ini_set(&out, "AdvOut", "RecFormat2", "mkv");
+        assert!(out.find("RecEncoder=").unwrap() < out.find("RecFormat2=mkv").unwrap());
+
+        // A new key is appended to its section, not to the file tail.
+        let out = ini_set(&out, "AdvOut", "RecFilePath", "/v");
+        assert!(out.contains("RecFormat2=mkv\nRecFilePath=/v\n\n[Video]"));
+
+        // A missing section is appended at the end.
+        let out = ini_set(&out, "Output", "Mode", "Advanced");
+        assert!(out.ends_with("\n[Output]\nMode=Advanced\n"));
+
+        // Empty text creates the section.
+        assert_eq!(
+            ini_set("", "Basic", "ProfileDir", "HUD_Game"),
+            "[Basic]\nProfileDir=HUD_Game\n"
+        );
+
+        // Keys that merely share a prefix are left alone.
+        let out = ini_set("[AdvOut]\nEncoder=obs_x264\n", "AdvOut", "Rec", "x");
+        assert!(out.contains("Encoder=obs_x264"));
+        assert!(out.contains("Rec=x"));
+    }
+
+    fn apply_profile_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("obs-apply-profile-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("obs-config");
+        let videos = root.join("videos");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(
+            cfg.join("user.ini"),
+            "[General]\nFirstRun=true\n\n[Basic]\nProfileDir=HUD_Game\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("basic.ini"),
+            "[General]\nName=HUD Game\n\n[Output]\nMode=Simple\n\n[SimpleOutput]\nFilePath=/old\nRecFormat2=hybrid_mp4\nRecEncoder=x264\n\n[AdvOut]\nEncoder=obs_x264\nRecFormat2=hybrid_mp4\nRecFilePath=/old\nRecEncoder=none\n\n[Video]\nBaseCX=2560\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("recordEncoder.json"),
+            "{\"vaapi_device\":\"/dev/dri/renderD128\",\"profile\":\"main\",\"bitrate\":6000}",
+        )
+        .unwrap();
+        (cfg, videos, root)
+    }
+
+    fn json_strings(v: &serde_json::Value, key: &str) -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn apply_profile_dry_run_plans_without_writing() {
+        let (cfg, videos, root) = apply_profile_fixture("dry");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic_path = pdir.join("basic.ini");
+        let rec_path = pdir.join("recordEncoder.json");
+        let before_basic = std::fs::read_to_string(&basic_path).unwrap();
+        let before_rec = std::fs::read_to_string(&rec_path).unwrap();
+
+        // Empty preset defaults to vaapi-hevc.
+        let v = apply_profile_in(&cfg, &videos, "", true, false, 1_700_000_000).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["preset"], "vaapi-hevc");
+        assert_eq!(v["obs_running"], false);
+        assert_eq!(v["profile_dir"], pdir.display().to_string());
+        assert_eq!(
+            json_strings(&v, "updated_files"),
+            vec![
+                basic_path.display().to_string(),
+                rec_path.display().to_string()
+            ]
+        );
+        let backups = json_strings(&v, "backups");
+        assert_eq!(
+            backups,
+            vec![
+                pdir.join("basic.ini.bak-1700000000").display().to_string(),
+                pdir.join("recordEncoder.json.bak-1700000000")
+                    .display()
+                    .to_string()
+            ]
+        );
+
+        // Nothing was written and no backup file appeared.
+        assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), before_basic);
+        assert_eq!(std::fs::read_to_string(&rec_path).unwrap(), before_rec);
+        assert!(!pdir.join("basic.ini.bak-1700000000").exists());
+        assert!(!pdir.join("recordEncoder.json.bak-1700000000").exists());
+
+        // A dry run never fails while OBS is running: it reports the flag.
+        let busy =
+            apply_profile_in(&cfg, &videos, "vaapi-hevc", true, true, 1_700_000_000).unwrap();
+        assert_eq!(busy["ok"], true);
+        assert_eq!(busy["dry_run"], true);
+        assert_eq!(busy["obs_running"], true);
+        assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), before_basic);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_refuses_while_obs_is_running() {
+        let (cfg, videos, root) = apply_profile_fixture("guard");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic_path = pdir.join("basic.ini");
+        let rec_path = pdir.join("recordEncoder.json");
+        let before_basic = std::fs::read_to_string(&basic_path).unwrap();
+        let before_rec = std::fs::read_to_string(&rec_path).unwrap();
+
+        let err =
+            apply_profile_in(&cfg, &videos, "vaapi-hevc", false, true, 1_700_000_000).unwrap_err();
+        assert_eq!(err, "Close OBS before applying encoder profile");
+        assert_eq!(err, OBS_RUNNING_APPLY_ERR);
+        assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), before_basic);
+        assert_eq!(std::fs::read_to_string(&rec_path).unwrap(), before_rec);
+        assert!(!pdir.join("basic.ini.bak-1700000000").exists());
+        assert!(!pdir.join("recordEncoder.json.bak-1700000000").exists());
+
+        // Unknown presets are rejected before any filesystem work.
+        let err = apply_profile_in(
+            Path::new("/nonexistent-obs-config"),
+            Path::new("/nonexistent-videos"),
+            "bogus",
+            false,
+            false,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown preset"), "{err}");
+        assert_eq!(normalize_preset("").unwrap(), "vaapi-hevc");
+        assert_eq!(normalize_preset(" VAAPI-HEVC ").unwrap(), "vaapi-hevc");
+        assert_eq!(normalize_preset("vaapi-h264").unwrap(), "vaapi-h264");
+        assert_eq!(normalize_preset("nvenc").unwrap(), "nvenc");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_writes_backups_and_integer_hevc_profile() {
+        let (cfg, videos, root) = apply_profile_fixture("write");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic_path = pdir.join("basic.ini");
+        let rec_path = pdir.join("recordEncoder.json");
+        let before_basic = std::fs::read_to_string(&basic_path).unwrap();
+        let before_rec = std::fs::read_to_string(&rec_path).unwrap();
+
+        let v = apply_profile_in(&cfg, &videos, "vaapi-hevc", false, false, 1_700_000_000).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["dry_run"], false);
+        assert_eq!(v["preset"], "vaapi-hevc");
+        assert_eq!(v["profile_dir"], pdir.display().to_string());
+        assert_eq!(v["obs_running"], false);
+        assert_eq!(
+            json_strings(&v, "updated_files"),
+            vec![
+                basic_path.display().to_string(),
+                rec_path.display().to_string()
+            ]
+        );
+        assert_eq!(
+            json_strings(&v, "backups"),
+            vec![
+                pdir.join("basic.ini.bak-1700000000").display().to_string(),
+                pdir.join("recordEncoder.json.bak-1700000000")
+                    .display()
+                    .to_string()
+            ]
+        );
+
+        // Backups hold the exact pre-write contents.
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("basic.ini.bak-1700000000")).unwrap(),
+            before_basic
+        );
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("recordEncoder.json.bak-1700000000")).unwrap(),
+            before_rec
+        );
+
+        // basic.ini: Advanced output, VAAPI HEVC read encoder, MKV, videos dir.
+        let basic = std::fs::read_to_string(&basic_path).unwrap();
+        assert_eq!(
+            ini_get(&basic, "Output", "Mode").as_deref(),
+            Some("Advanced")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "Encoder").as_deref(),
+            Some("ffmpeg_vaapi_tex")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecEncoder").as_deref(),
+            Some("hevc_ffmpeg_vaapi_tex")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFormat2").as_deref(),
+            Some("mkv")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFilePath").map(PathBuf::from),
+            Some(videos.clone())
+        );
+        assert_eq!(
+            ini_get(&basic, "SimpleOutput", "RecFormat2").as_deref(),
+            Some("mkv")
+        );
+        assert!(basic.contains("[Video]\nBaseCX=2560"));
+
+        // recordEncoder.json: integer "profile": 1 (Main), CBR 40 Mbps, 2 s
+        // keyint, 0 B-frames, MKV path is in basic.ini.
+        let raw = std::fs::read_to_string(&rec_path).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            rec["profile"].is_i64(),
+            "profile must be an integer, got {}",
+            rec["profile"]
+        );
+        assert_eq!(rec["profile"], 1);
+        assert_eq!(rec["rate_control"], "CBR");
+        assert_eq!(rec["bitrate"], 40000);
+        assert_eq!(rec["maxrate"], 40000);
+        assert_eq!(rec["keyint_sec"], 2);
+        assert_eq!(rec["bframes"], 0);
+        assert!(rec["vaapi_device"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(raw.contains("\"profile\":1"), "{raw}");
+        assert!(!raw.contains("\"profile\":\""), "{raw}");
+
+        // A second run is a no-op: nothing updated, no extra backups.
+        let again =
+            apply_profile_in(&cfg, &videos, "vaapi-hevc", false, false, 1_700_000_001).unwrap();
+        assert_eq!(again["ok"], true);
+        assert!(json_strings(&again, "updated_files").is_empty());
+        assert!(json_strings(&again, "backups").is_empty());
+        assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), basic);
+        assert!(!pdir.join("basic.ini.bak-1700000001").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_presets_cover_vaapi_h264_and_nvenc() {
+        for (preset, encoder) in [("vaapi-h264", "ffmpeg_vaapi_tex"), ("nvenc", "jim_nvenc")] {
+            let (cfg, videos, root) = apply_profile_fixture(preset);
+            let v = apply_profile_in(&cfg, &videos, preset, false, false, 1_700_000_000).unwrap();
+            assert_eq!(v["preset"], preset);
+            let pdir = cfg.join("basic/profiles/HUD_Game");
+            let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+            assert_eq!(
+                ini_get(&basic, "AdvOut", "RecEncoder").as_deref(),
+                Some(encoder)
+            );
+            assert_eq!(
+                ini_get(&basic, "Output", "Mode").as_deref(),
+                Some("Advanced")
+            );
+            assert_eq!(
+                ini_get(&basic, "AdvOut", "RecFormat2").as_deref(),
+                Some("mkv")
+            );
+            let rec: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),
+            )
+            .unwrap();
+            if preset == "vaapi-h264" {
+                assert_eq!(rec["rate_control"], "CBR");
+                assert_eq!(rec["bitrate"], 30000);
+                assert_eq!(rec["maxrate"], 30000);
+                assert_eq!(rec["keyint_sec"], 2);
+                assert_eq!(rec["bframes"], 0);
+                assert!(
+                    rec.get("profile").is_none(),
+                    "H.264 preset must not pin the HEVC profile enum"
+                );
+            } else {
+                assert_eq!(rec["rate_control"], "CQP");
+                assert_eq!(rec["cqp"], 18);
+                assert_eq!(rec["keyint_sec"], 2);
+                assert!(rec["vaapi_device"].is_null());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn apply_profile_creates_hud_game_when_profile_dir_is_unset() {
+        let root = std::env::temp_dir().join(format!("obs-apply-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("obs-config");
+        let videos = root.join("videos");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(cfg.join("user.ini"), "[General]\nFirstRun=true\n").unwrap();
+
+        let v = apply_profile_in(&cfg, &videos, "vaapi-hevc", false, false, 1_700_000_000).unwrap();
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        assert_eq!(v["profile_dir"], pdir.display().to_string());
+        assert!(pdir.is_dir());
+        let user_ini = std::fs::read_to_string(cfg.join("user.ini")).unwrap();
+        assert_eq!(
+            ini_get(&user_ini, "Basic", "ProfileDir").as_deref(),
+            Some("HUD_Game")
+        );
+        assert!(user_ini.contains("[General]\nFirstRun=true"));
+        assert!(pdir.join("basic.ini").is_file());
+        assert!(pdir.join("recordEncoder.json").is_file());
+        // user.ini existed, so it was backed up before the ProfileDir write.
+        assert_eq!(
+            std::fs::read_to_string(cfg.join("user.ini.bak-1700000000")).unwrap(),
+            "[General]\nFirstRun=true\n"
+        );
+        assert!(json_strings(&v, "backups")
+            .iter()
+            .any(|b| b.ends_with("user.ini.bak-1700000000")));
+
+        // ProfileDir values that could escape basic/profiles are ignored.
+        assert_eq!(
+            profile_dir_name_from_ini("[Basic]\nProfileDir=../evil\n"),
+            None
+        );
+        assert_eq!(profile_dir_name_from_ini("[Basic]\nProfileDir=a/b\n"), None);
+        assert_eq!(profile_dir_name_from_ini("[Basic]\nProfileDir=\n"), None);
+        assert_eq!(
+            profile_dir_name_from_ini("[Basic]\nProfileDir=HUD_Game\n").as_deref(),
+            Some("HUD_Game")
+        );
+
+        // A dry run on a bare config plans HUD_Game but creates nothing.
+        let root2 = std::env::temp_dir().join(format!("obs-apply-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root2);
+        let cfg2 = root2.join("obs-config");
+        std::fs::create_dir_all(&cfg2).unwrap();
+        let plan = apply_profile_in(&cfg2, &videos, "nvenc", true, false, 1_700_000_000).unwrap();
+        let pdir2 = cfg2.join("basic/profiles/HUD_Game");
+        assert_eq!(plan["profile_dir"], pdir2.display().to_string());
+        assert_eq!(
+            json_strings(&plan, "updated_files"),
+            vec![
+                cfg2.join("user.ini").display().to_string(),
+                pdir2.join("basic.ini").display().to_string(),
+                pdir2.join("recordEncoder.json").display().to_string()
+            ]
+        );
+        assert!(json_strings(&plan, "backups").is_empty());
+        assert!(!cfg2.join("basic").exists());
+        assert!(!cfg2.join("user.ini").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

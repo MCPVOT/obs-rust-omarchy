@@ -2,12 +2,13 @@
 //!
 //! Loads the shared `studio/index.html` HUD and serves it entirely in-process:
 //! no local HTTP server, no listening TCP ports. The HUD detects
-//! `window.__TAURI__.core.invoke` and calls these four commands:
+//! `window.__TAURI__.core.invoke` and calls these five commands:
 //!
 //!   get_state             -> {reachable, ws_address, portal_stale, tctl_c, font_scale,
 //!                             record, stats, current_scene, scenes, capture, audio,
 //!                             disk_free_gb, disk_low, whisper_ready}
 //!   get_preview_data_url  -> "data:image/png;base64,..." (empty string when offline/0x0)
+//!   get_image_data_url    -> "data:image/<mime>;base64,..." for a confined image in videos_dir
 //!   get_clips             -> {dir, clips:[{name, path, size, modified}]}
 //!   run_action(payload)   -> {ok, detail, error?}
 //!
@@ -19,23 +20,38 @@
 //! obs-websocket connection and a 5-second `tctl_c`/`portal_stale`/
 //! `disk_free_gb` telemetry cache live in managed state so 2-second HUD polling
 //! stays cheap.
+#[cfg(test)]
+use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
-    audio_inputs, base64, chapter_action_with, clip_action_args, demo_dnd_enabled, disk_free_gb,
-    disk_low, ensure_portal_fresh, grab_preview_png, is_transport_error, list_clips, mako_dnd,
-    obs_req, open_capture_properties, open_videos_folder, portal_status, profile_encoder_telemetry,
-    record_action_with, repair_offline_message, repair_session_with, resize_obs_window,
-    run_sibling, scene_action_with, state_snapshot_offline, state_snapshot_with_env, tctl_c,
-    toggle_input_mute, truthy_value, update_demo_dnd_state, whisper_ready, window_close,
-    window_move, window_open, zoom_blocked_while_recording, zoom_obs_font, WsPool,
+    apply_profile, audio_inputs, base64, base64_encode, chapter_action_with, clip_action_args,
+    confine_to_videos_dir, demo_dnd_enabled, disk_free_gb, disk_low, ensure_portal_fresh,
+    grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
+    open_videos_folder, portal_status, profile_encoder_telemetry, record_action_with,
+    repair_offline_message, repair_session_with, resize_obs_window, run_sibling, scene_action_with,
+    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
+    truthy_value, update_demo_dnd_state, whisper_ready, window_close, window_move, window_open,
+    zoom_blocked_while_recording, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::State;
 
 const ENV_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Image lightbox: extensions accepted by `get_image_data_url`.
+const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+/// Image lightbox: hard cap on the file size (12 MiB).
+const IMAGE_MAX_BYTES: u64 = 12 * 1024 * 1024;
+/// Files the HUD may hand to `xdg-open` via the `open_path` action.
+const OPEN_PATH_EXTS: [&str; 11] = [
+    "mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg", "webp", "md", "srt", "json",
+];
+/// Primary artifact paths carried in `data` after a successful `clip` action.
+const CLIP_OUTPUT_KEYS: [&str; 4] = ["output", "sheet_png", "web_mp4", "chapters_md"];
 
 #[derive(Clone, Debug, PartialEq)]
 struct EnvTelemetry {
@@ -113,6 +129,59 @@ fn env_cache(state: &AppState) -> EnvTelemetry {
 
 fn preview_data_url(png: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64(png))
+}
+
+/// MIME type for a confined image path (`png`, `jpg`/`jpeg`, `webp`).
+fn image_mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Read a confined image and return `data:image/<mime>;base64,...`. Refuses
+/// files above [`IMAGE_MAX_BYTES`] before reading them.
+fn image_data_url_from_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.len() > IMAGE_MAX_BYTES {
+        return Err(format!(
+            "image too large: {} bytes (max 12 MiB)",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > IMAGE_MAX_BYTES {
+        return Err(format!(
+            "image too large: {} bytes (max 12 MiB)",
+            bytes.len()
+        ));
+    }
+    Ok(format!(
+        "data:{};base64,{}",
+        image_mime_for(path),
+        base64_encode(&bytes)
+    ))
+}
+
+/// `get_image_data_url` core: confine `path` to the videos dir, then encode it
+/// as a data URL.
+fn image_data_url(path: &str) -> Result<String, String> {
+    let canon = confine_to_videos_dir(path, &IMAGE_EXTS)?;
+    image_data_url_from_file(&canon)
+}
+
+/// Test seam: the same confinement against an injectable videos-dir root.
+#[cfg(test)]
+fn image_data_url_in(root: &Path, path: &str) -> Result<String, String> {
+    let canon = confine_to_videos_dir_in(root, path, &IMAGE_EXTS)?;
+    image_data_url_from_file(&canon)
 }
 
 /// Attach the captions readiness flag to a state snapshot payload.
@@ -209,6 +278,13 @@ async fn get_preview_data_url(state: State<'_, AppState>) -> Result<String, Stri
 }
 
 #[tauri::command]
+async fn get_image_data_url(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || image_data_url(&path))
+        .await
+        .map_err(|e| format!("get_image_data_url task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn get_clips() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(list_clips)
         .await
@@ -284,6 +360,81 @@ fn basename_of(path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// `Opened <filename>` detail for the `open_path` action.
+fn open_path_detail(v: &Value) -> String {
+    if let Some(d) = explicit_detail(v) {
+        return d;
+    }
+    match value_str(v, "path")
+        .map(basename_of)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => format!("Opened {name}"),
+        None => "Opened file".into(),
+    }
+}
+
+/// Spawn `opener` detached on a canonical confined file and report it.
+fn open_canonical(canon: &Path, opener: &str) -> Result<Value, String> {
+    let name = basename_of(&canon.to_string_lossy());
+    if name.is_empty() {
+        return Err(format!("not a file: {}", canon.display()));
+    }
+    let mut cmd = Command::new(opener);
+    cmd.arg(canon);
+    spawn_detached(&mut cmd).map_err(|e| format!("{opener} {}: {e}", canon.display()))?;
+    Ok(json!({
+        "ok": true,
+        "action": "open_path",
+        "path": canon.display().to_string(),
+        "name": name,
+        "detail": format!("Opened {name}"),
+    }))
+}
+
+/// `open_path` action: confine `path` to the videos dir, then hand the
+/// canonical path to a detached `xdg-open`.
+fn open_path_action(path: &str) -> Result<Value, String> {
+    let canon = confine_to_videos_dir(path, &OPEN_PATH_EXTS)?;
+    open_canonical(&canon, "xdg-open")
+}
+
+/// Test seam: the same guard with an injectable videos-dir root and opener
+/// command so the action can be unit-tested without touching the desktop.
+#[cfg(test)]
+fn open_path_in(root: &Path, path: &str, opener: &str) -> Result<Value, String> {
+    let canon = confine_to_videos_dir_in(root, path, &OPEN_PATH_EXTS)?;
+    open_canonical(&canon, opener)
+}
+
+/// Lenient boolean flag from a payload (`true`, `"true"`, `1`).
+fn parse_bool_flag(v: &Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => truthy_value(s),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+/// Human detail for an `apply_profile` result.
+fn apply_profile_detail(v: &Value) -> String {
+    let preset = value_str(v, "preset").unwrap_or("encoder");
+    let dry = v.get("dry_run").and_then(|x| x.as_bool()).unwrap_or(false);
+    let n = v
+        .get("updated_files")
+        .and_then(|x| x.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    if dry {
+        format!("Dry run: {preset} would update {n} file(s)")
+    } else if n == 0 {
+        format!("Encoder preset {preset} already applied")
+    } else {
+        format!("Applied encoder preset {preset} ({n} file(s))")
+    }
 }
 
 fn record_detail(mode: &str, v: &Value) -> String {
@@ -411,6 +562,13 @@ fn simple_detail(action: &str, v: &Value) -> String {
         "move" => "Moved OBS to the next monitor".into(),
         "open_folder" => "Opened recordings folder".into(),
         "zoom" => "OBS font scale updated".into(),
+        "open_path" => match value_str(v, "path")
+            .map(basename_of)
+            .filter(|n| !n.is_empty())
+        {
+            Some(name) => format!("Opened {name}"),
+            None => "Opened file".into(),
+        },
         other => format!("{other} ok"),
     }
 }
@@ -478,6 +636,8 @@ fn action_detail(action: &str, payload: &Value, v: &Value) -> String {
         "props" => props_detail(v),
         "zoom" => zoom_detail("", v),
         "clip" => clip_detail(&s("op"), v),
+        "open_path" => open_path_detail(v),
+        "apply_profile" => apply_profile_detail(v),
         "open" | "close" | "move" | "open_folder" => simple_detail(action, v),
         _ => explicit_detail(v).unwrap_or_else(|| format!("{action} ok")),
     }
@@ -526,6 +686,24 @@ fn failure_detail(text: &str, fallback: &str) -> String {
     }
 }
 
+/// Extract the primary artifact paths (`output`, `sheet_png`, `web_mp4`,
+/// `chapters_md`) into a clip receipt's `data` so the HUD can offer
+/// VIEW SHEET / OPEN OUTPUT. Missing paths are carried as `null`.
+fn with_clip_outputs(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        for key in CLIP_OUTPUT_KEYS {
+            let path = obj
+                .get(key)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            obj.insert(key.to_string(), json!(path));
+        }
+    }
+    v
+}
+
 fn run_clip_outcome(args: &[String]) -> ActionOutcome {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let op = args.first().map(String::as_str).unwrap_or("").to_string();
@@ -534,6 +712,7 @@ fn run_clip_outcome(args: &[String]) -> ActionOutcome {
             let trimmed = text.trim();
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => {
+                    let v = with_clip_outputs(v);
                     let detail = clip_detail(&op, &v);
                     ActionOutcome::ok_data(detail, v)
                 }
@@ -543,7 +722,7 @@ fn run_clip_outcome(args: &[String]) -> ActionOutcome {
                     } else {
                         trimmed.lines().next().unwrap_or("").trim().to_string()
                     };
-                    ActionOutcome::ok_data(detail, json!({"stdout": text}))
+                    ActionOutcome::ok_data(detail, with_clip_outputs(json!({"stdout": text})))
                 }
             }
         }
@@ -701,6 +880,27 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
             };
             run_clip_outcome(&args)
         }
+        "open_path" => match s("path").filter(|p| !p.trim().is_empty()) {
+            Some(path) => match open_path_action(path.trim()) {
+                Ok(val) => {
+                    let detail = open_path_detail(&val);
+                    ActionOutcome::ok_data(detail, val)
+                }
+                Err(e) => ActionOutcome::BadRequest(e),
+            },
+            None => ActionOutcome::BadRequest("open_path requires a non-empty `path`".into()),
+        },
+        "apply_profile" => {
+            let preset = s("preset").unwrap_or_default();
+            let dry_run = parse_bool_flag(v, "dry_run");
+            match apply_profile(preset.trim(), dry_run) {
+                Ok(val) => {
+                    let detail = apply_profile_detail(&val);
+                    ActionOutcome::ok_data(detail, val)
+                }
+                Err(e) => ActionOutcome::Failed(e),
+            }
+        }
         "open_folder" => outcome_from_value("open_folder", v, open_videos_folder()),
         "" => ActionOutcome::BadRequest("missing action".into()),
         other => ActionOutcome::BadRequest(format!("unknown action: {other}")),
@@ -714,6 +914,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             get_preview_data_url,
+            get_image_data_url,
             get_clips,
             run_action
         ])
@@ -1222,5 +1423,293 @@ mod tests {
             "ffmpeg exited 1: oops"
         );
         assert_eq!(failure_detail("   ", "fallback"), "fallback");
+    }
+
+    fn temp_videos(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("obs-hud-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let videos = root.join("OBS-Rust");
+        std::fs::create_dir_all(&videos).unwrap();
+        (root, videos)
+    }
+
+    #[test]
+    fn image_data_url_confines_to_videos_dir_and_encodes_mime() {
+        let (root, videos) = temp_videos("image");
+        std::fs::write(videos.join("sheet.png"), b"foo").unwrap();
+        std::fs::write(videos.join("frame.JPG"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(videos.join("poster.webp"), b"webp").unwrap();
+        std::fs::write(videos.join("notes.txt"), b"nope").unwrap();
+        std::fs::write(root.join("outside.png"), b"out").unwrap();
+
+        // Valid images inside the videos dir become data URLs with the right MIME.
+        let png =
+            image_data_url_in(&videos, &videos.join("sheet.png").display().to_string()).unwrap();
+        assert_eq!(png, "data:image/png;base64,Zm9v");
+        let jpg =
+            image_data_url_in(&videos, &videos.join("frame.JPG").display().to_string()).unwrap();
+        assert_eq!(jpg, "data:image/jpeg;base64,iVBORw==");
+        let webp =
+            image_data_url_in(&videos, &videos.join("poster.webp").display().to_string()).unwrap();
+        assert_eq!(webp, "data:image/webp;base64,d2VicA==");
+
+        assert_eq!(image_mime_for(Path::new("/v/a.jpeg")), "image/jpeg");
+        assert_eq!(image_mime_for(Path::new("/v/a.PNG")), "image/png");
+        assert_eq!(image_mime_for(Path::new("/v/a.webp")), "image/webp");
+        assert_eq!(
+            image_mime_for(Path::new("/v/a")),
+            "application/octet-stream"
+        );
+
+        // Outside the videos dir, `..` traversal and `/etc/passwd` are rejected.
+        let err = image_data_url_in(&videos, &root.join("outside.png").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let trav = format!("{}/../outside.png", videos.display());
+        let err = image_data_url_in(&videos, &trav).unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let err = image_data_url_in(&videos, "/etc/passwd").unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+
+        // Disallowed extension and missing file are rejected.
+        let err = image_data_url_in(&videos, &videos.join("notes.txt").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("extension not allowed"), "{err}");
+        let err = image_data_url_in(&videos, &videos.join("missing.png").display().to_string())
+            .unwrap_err();
+        assert!(err.contains("file not found"), "{err}");
+
+        // A symlink inside the videos dir that escapes it is rejected too.
+        #[cfg(unix)]
+        {
+            let link = videos.join("link.png");
+            std::os::unix::fs::symlink(root.join("outside.png"), &link).unwrap();
+            let err = image_data_url_in(&videos, &link.display().to_string()).unwrap_err();
+            assert!(err.contains("outside videos dir"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_data_url_rejects_files_over_twelve_mib() {
+        let (root, videos) = temp_videos("big");
+        let big = videos.join("huge.png");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(IMAGE_MAX_BYTES + 1).unwrap();
+        drop(f);
+        let err = image_data_url_from_file(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(err.contains("max 12 MiB"), "{err}");
+        assert_eq!(IMAGE_MAX_BYTES, 12 * 1024 * 1024);
+        // The same cap applies through the confined entry point.
+        let err = image_data_url_in(&videos, &big.display().to_string()).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        // A small image still encodes.
+        std::fs::write(videos.join("ok.png"), b"x").unwrap();
+        assert!(image_data_url_in(&videos, &videos.join("ok.png").display().to_string()).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_path_validates_and_opens_only_confined_files() {
+        let (root, videos) = temp_videos("open");
+        for name in [
+            "clip.mp4",
+            "sheet.png",
+            "chapters.md",
+            "subs.srt",
+            "manifest.json",
+        ] {
+            std::fs::write(videos.join(name), b"x").unwrap();
+        }
+        std::fs::write(videos.join("notes.txt"), b"x").unwrap();
+        std::fs::write(root.join("escape.mp4"), b"x").unwrap();
+
+        // Allowed files pass the guard and reach the (test) detached opener.
+        let val = open_path_in(
+            &videos,
+            &videos.join("sheet.png").display().to_string(),
+            "true",
+        )
+        .unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["action"], "open_path");
+        assert_eq!(val["name"], "sheet.png");
+        assert_eq!(val["detail"], "Opened sheet.png");
+        assert_eq!(
+            val["path"],
+            std::fs::canonicalize(videos.join("sheet.png"))
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        for name in ["clip.mp4", "chapters.md", "subs.srt", "manifest.json"] {
+            assert!(
+                open_path_in(&videos, &videos.join(name).display().to_string(), "true").is_ok(),
+                "{name} should be openable"
+            );
+        }
+
+        // Outside paths, `..` traversal, symlink escapes and disallowed or
+        // missing extensions are rejected before any opener runs.
+        let err = open_path_in(
+            &videos,
+            &root.join("escape.mp4").display().to_string(),
+            "true",
+        )
+        .unwrap_err();
+        assert!(err.contains("outside videos dir"), "{err}");
+        let trav = format!("{}/../escape.mp4", videos.display());
+        assert!(open_path_in(&videos, &trav, "true")
+            .unwrap_err()
+            .contains("outside videos dir"));
+        assert!(open_path_in(&videos, "/etc/passwd", "true")
+            .unwrap_err()
+            .contains("outside videos dir"));
+        let err = open_path_in(
+            &videos,
+            &videos.join("notes.txt").display().to_string(),
+            "true",
+        )
+        .unwrap_err();
+        assert!(err.contains("extension not allowed"), "{err}");
+        assert!(open_path_in(
+            &videos,
+            &videos.join("missing.mp4").display().to_string(),
+            "true"
+        )
+        .unwrap_err()
+        .contains("file not found"));
+        #[cfg(unix)]
+        {
+            let link = videos.join("link.mp4");
+            std::os::unix::fs::symlink(root.join("escape.mp4"), &link).unwrap();
+            let err = open_path_in(&videos, &link.display().to_string(), "true").unwrap_err();
+            assert!(err.contains("outside videos dir"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Dispatch validation never reaches the desktop.
+        let state = AppState::default();
+        let bad = |payload: Value, needle: &str| match dispatch_action(&state, &payload) {
+            ActionOutcome::BadRequest(e) => {
+                assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+            }
+            _ => panic!("expected bad request for {payload}"),
+        };
+        bad(json!({"action": "open_path"}), "open_path requires");
+        bad(
+            json!({"action": "open_path", "path": "  "}),
+            "open_path requires",
+        );
+        bad(
+            json!({"action": "open_path", "path": "/etc/passwd"}),
+            "videos dir",
+        );
+
+        assert_eq!(
+            open_path_detail(&json!({"path": "/videos/clip.mp4"})),
+            "Opened clip.mp4"
+        );
+        assert_eq!(
+            open_path_detail(&json!({"path": "/videos/clip.mp4", "detail": "Opened clip.mp4"})),
+            "Opened clip.mp4"
+        );
+        assert_eq!(open_path_detail(&json!({"path": ""})), "Opened file");
+        assert_eq!(
+            action_detail(
+                "open_path",
+                &json!({"action": "open_path", "path": "/v/clip.mp4"}),
+                &json!({"name": "clip.mp4", "path": "/v/clip.mp4"})
+            ),
+            "Opened clip.mp4"
+        );
+    }
+
+    #[test]
+    fn clip_outputs_are_extracted_into_data() {
+        let bundle = with_clip_outputs(json!({
+            "ok": true,
+            "op": "bundle",
+            "input": "/v/clip.mkv",
+            "web_mp4": "/v/clip-web.mp4",
+            "sheet_png": "/v/clip-sheet.png",
+            "chapters_md": "/v/clip-chapters.md",
+            "probe": {"duration_s": 12.5}
+        }));
+        assert_eq!(bundle["sheet_png"], "/v/clip-sheet.png");
+        assert_eq!(bundle["web_mp4"], "/v/clip-web.mp4");
+        assert_eq!(bundle["chapters_md"], "/v/clip-chapters.md");
+        assert_eq!(bundle["output"], Value::Null);
+        assert_eq!(bundle["input"], "/v/clip.mkv");
+        assert_eq!(bundle["probe"]["duration_s"], 12.5);
+
+        // Single-output ops carry `output`; absent artifacts are explicit nulls.
+        let web = with_clip_outputs(json!({"ok": true, "op": "web", "output": "/v/clip-web.mp4"}));
+        assert_eq!(web["output"], "/v/clip-web.mp4");
+        assert_eq!(web["sheet_png"], Value::Null);
+        for key in ["output", "sheet_png", "web_mp4", "chapters_md"] {
+            assert!(web.get(key).is_some(), "data missing {key}");
+        }
+
+        // Null / blank values normalise to null.
+        let blank = with_clip_outputs(
+            json!({"ok": true, "op": "autocut", "output": null, "web_mp4": "  "}),
+        );
+        assert_eq!(blank["output"], Value::Null);
+        assert_eq!(blank["web_mp4"], Value::Null);
+        assert_eq!(blank["sheet_png"], Value::Null);
+
+        // Non-object payloads pass through unchanged.
+        assert_eq!(with_clip_outputs(json!("raw")), json!("raw"));
+    }
+
+    #[test]
+    fn apply_profile_action_validates_and_reports_detail() {
+        let state = AppState::default();
+        // Unknown presets fail before any config file is touched.
+        match dispatch_action(
+            &state,
+            &json!({"action": "apply_profile", "preset": "bogus"}),
+        ) {
+            ActionOutcome::Failed(e) => assert!(e.contains("unknown preset"), "{e}"),
+            _ => panic!("expected failure for unknown preset"),
+        }
+        assert!(parse_bool_flag(&json!({"dry_run": true}), "dry_run"));
+        assert!(parse_bool_flag(&json!({"dry_run": "1"}), "dry_run"));
+        assert!(parse_bool_flag(&json!({"dry_run": 1}), "dry_run"));
+        assert!(!parse_bool_flag(&json!({"dry_run": false}), "dry_run"));
+        assert!(!parse_bool_flag(&json!({}), "dry_run"));
+
+        assert_eq!(
+            apply_profile_detail(
+                &json!({"ok": true, "dry_run": true, "preset": "vaapi-hevc", "updated_files": ["a", "b"]})
+            ),
+            "Dry run: vaapi-hevc would update 2 file(s)"
+        );
+        assert_eq!(
+            apply_profile_detail(
+                &json!({"ok": true, "dry_run": false, "preset": "nvenc", "updated_files": ["a", "b", "c"]})
+            ),
+            "Applied encoder preset nvenc (3 file(s))"
+        );
+        assert_eq!(
+            apply_profile_detail(
+                &json!({"ok": true, "dry_run": false, "preset": "vaapi-hevc", "updated_files": []})
+            ),
+            "Encoder preset vaapi-hevc already applied"
+        );
+        assert_eq!(
+            apply_profile_detail(&json!({"ok": true})),
+            "Encoder preset encoder already applied"
+        );
+        assert_eq!(
+            action_detail(
+                "apply_profile",
+                &json!({"action": "apply_profile", "preset": "nvenc", "dry_run": true}),
+                &json!({"ok": true, "dry_run": true, "preset": "nvenc", "updated_files": []})
+            ),
+            "Dry run: nvenc would update 0 file(s)"
+        );
     }
 }

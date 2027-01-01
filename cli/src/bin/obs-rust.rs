@@ -26,12 +26,24 @@ const HUD_DESKTOP: &str = include_str!("../../../desktop/obs-studio-hud.desktop"
 
 const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
        obs-rust setup [--dry-run]\n\
+       obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]\n\
   launches the newest ~/Applications/OBS-Studio-Rust-*.AppImage in obs.slice\n\
   overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
   --print  resolve and print the launch plan (JSON) without starting OBS\n\
   setup    install config template, obs.slice, portal drop-in and HUD desktop entry\n\
            into the XDG dirs (config.toml is only created when absent)\n\
-  setup --dry-run  print the JSON install plan without writing anything";
+  setup --dry-run  print the JSON install plan without writing anything\n\
+  apply-profile    write an encoder preset into the active OBS profile (backups first,\n\
+                   refuses while OBS is running); --dry-run only reports the plan";
+
+const APPLY_PROFILE_USAGE: &str =
+    "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]\n\
+  Applies a hardware encoder preset to the active OBS profile (user.ini ProfileDir,\n\
+  else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
+  recordEncoder.json (vaapi-hevc: integer \"profile\": 1, CBR 40000, keyint 2, 0 B-frames;\n\
+  vaapi-h264: CBR 30000; nvenc: CQP 18). Existing files are backed up to *.bak-<unix_ts>\n\
+  before an atomic write. Refuses to write while OBS is running; --dry-run reports\n\
+  obs_running without failing and prints the plan as compact JSON.";
 
 fn apps_dir() -> PathBuf {
     PathBuf::from(home()).join(APP_DIR)
@@ -337,11 +349,77 @@ fn run_setup(dry_run: bool) -> i32 {
     }
 }
 
+/* ---------------- apply-profile (encoder presets) ---------------- */
+
+/// Parse `apply-profile` flags into `(preset, dry_run)`; `Err` is a usage error.
+fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool), String> {
+    let mut dry_run = false;
+    let mut preset = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--dry-run" | "-n" => dry_run = true,
+            "--preset" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => preset = v.clone(),
+                    None => {
+                        return Err("--preset requires a value (vaapi-hevc|vaapi-h264|nvenc)".into())
+                    }
+                }
+            }
+            other if other.starts_with("--preset=") => {
+                preset = other["--preset=".len()..].to_string();
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+        i += 1;
+    }
+    Ok((preset, dry_run))
+}
+
+fn run_apply_profile(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{APPLY_PROFILE_USAGE}");
+        return 0;
+    }
+    let (preset, dry_run) = match parse_apply_profile_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("obs-rust apply-profile: {e}");
+            return 2;
+        }
+    };
+    match obs_rust_cli::apply_profile(&preset, dry_run) {
+        Ok(v) => {
+            print_compact(&v);
+            0
+        }
+        Err(e) => {
+            let shown = match preset.trim() {
+                "" => obs_rust_cli::DEFAULT_PROFILE_PRESET,
+                p => p,
+            };
+            print_compact(&serde_json::json!({
+                "ok": false,
+                "dry_run": dry_run,
+                "preset": shown,
+                "error": e,
+            }));
+            1
+        }
+    }
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("setup") {
         let dry_run = raw.iter().skip(1).any(|a| a == "--dry-run" || a == "-n");
         std::process::exit(run_setup(dry_run));
+    }
+    if raw.first().map(String::as_str) == Some("apply-profile") {
+        std::process::exit(run_apply_profile(&raw[1..]));
     }
     if raw.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
@@ -718,5 +796,38 @@ mod tests {
             OBS_SLICE_UNIT
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_args_parse_preset_and_dry_run() {
+        let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            parse_apply_profile_args(&args(&[])).unwrap(),
+            (String::new(), false)
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--dry-run"])).unwrap(),
+            (String::new(), true)
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["-n"])).unwrap(),
+            (String::new(), true)
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--preset", "nvenc", "--dry-run"])).unwrap(),
+            ("nvenc".to_string(), true)
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--preset=vaapi-h264"])).unwrap(),
+            ("vaapi-h264".to_string(), false)
+        );
+        assert!(parse_apply_profile_args(&args(&["--preset"])).is_err());
+        assert!(parse_apply_profile_args(&args(&["--bogus"])).is_err());
+
+        // Empty preset resolves to the vaapi-hevc default in the shared lib.
+        assert_eq!(
+            obs_rust_cli::normalize_preset("").unwrap(),
+            obs_rust_cli::DEFAULT_PROFILE_PRESET
+        );
     }
 }

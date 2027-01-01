@@ -6,14 +6,15 @@
 //! Every subcommand prints the full JSON response and exits non-zero when the
 //! request fails (`requestStatus.result == false`, transport error, bad JSON).
 use obs_rust_cli::{
-    audio_inputs, base64, chapter_action_with, clip_action_args, config_get, config_path,
-    demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty, expand_tilde, grab_preview_png,
-    hypr_env, hypr_json, ini_get, is_transport_error, launcher_path, obs_config_dir, obs_ok as ok,
-    obs_pids, obs_req as req, obs_running, obs_window, obs_window_address, obs_ws_addr,
-    obs_ws_config_path, obs_ws_public_config, portal_status, record_action_with_demo,
-    repair_session, repair_session_with, resize_obs_window, resolve_capture_input, run_sibling,
-    scene_action_with, spawn_hud, state_dir, state_snapshot_with, toggle_input_mute,
-    truncate_chars, window_close, window_move, window_open, zoom_obs_font, Ws,
+    apply_profile, audio_inputs, base64, chapter_action_with, clip_action_args, config_get,
+    config_path, demo_dnd_enabled, disk_free_gb, disk_low, env_nonempty, expand_tilde,
+    grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error, launcher_path,
+    obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running, obs_window,
+    obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
+    record_action_with_demo, repair_session, repair_session_with, resize_obs_window,
+    resolve_capture_input, run_sibling, scene_action_with, spawn_hud, state_dir,
+    state_snapshot_with, toggle_input_mute, truncate_chars, truthy_value, window_close,
+    window_move, window_open, zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -1007,6 +1008,8 @@ ops:
                              args: {op, path?, region? (x:y:w:h for blur), res? (web 720|1080|1440|2160),
                                     start?, end? (trim SS|MM:SS|HH:MM:SS), web? (autocut/trim bool),
                                     vertical? (bundle bool), burn? (captions bool), model? (captions path)}
+  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc (default vaapi-hevc)
+                             into the active profile; args {preset?, dry_run?}; refuses while OBS runs
 examples:
   {op:\"status\"}
   {op:\"audio\"}
@@ -1022,6 +1025,7 @@ examples:
   {op:\"clip\", args:{op:\"bundle\", path:\"clip.mkv\", vertical:true}}
   {op:\"clip\", args:{op:\"captions\", path:\"clip.mkv\", burn:true}}
   {op:\"clip\", args:{op:\"trim\", path:\"clip.mkv\", start:\"00:05\", end:\"01:10\"}}
+  {op:\"apply_profile\", args:{preset:\"vaapi-hevc\", dry_run:true}}
 --full exposes individual tools: obs_doctor, obs_repair, obs_status, obs_record, obs_scene, obs_chapter, obs_window, obs_clip.
 ";
 
@@ -1045,6 +1049,16 @@ fn parse_mute_arg(v: &Value, key: &str) -> Result<Option<bool>, String> {
         ))),
         Some(Value::Number(n)) => Ok(Some(n.as_i64() == Some(1))),
         Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+/// Lenient boolean flag (`true`/`"true"`/`1`), false when absent.
+fn arg_bool(args: &Value, key: &str) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => truthy_value(s),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
     }
 }
 
@@ -1108,6 +1122,7 @@ enum CtlOp {
     Preview,
     Window,
     Clip,
+    ApplyProfile,
 }
 
 fn ctl_op(op: &str) -> Option<CtlOp> {
@@ -1123,6 +1138,7 @@ fn ctl_op(op: &str) -> Option<CtlOp> {
         "preview" => Some(CtlOp::Preview),
         "window" => Some(CtlOp::Window),
         "clip" => Some(CtlOp::Clip),
+        "apply_profile" | "apply-profile" => Some(CtlOp::ApplyProfile),
         _ => None,
     }
 }
@@ -1216,7 +1232,7 @@ fn mcp_tools(full: bool) -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "scene", "chapter", "preview", "window", "clip"]
+                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "scene", "chapter", "preview", "window", "clip", "apply_profile"]
                     },
                     "arg": {"type": "string"},
                     "args": {"type": "object"}
@@ -1408,6 +1424,14 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
         CtlOp::Clip => {
             let cargs = parse_clip_args(arg.as_deref(), &sub)?;
             run_clip(&cargs)
+        }
+        CtlOp::ApplyProfile => {
+            let preset = arg_str(&sub, "preset")
+                .or_else(|| arg_str(args, "preset"))
+                .or(arg)
+                .unwrap_or_default();
+            let dry_run = arg_bool(&sub, "dry_run") || arg_bool(args, "dry_run");
+            apply_profile(preset.trim(), dry_run).map(|v| v.to_string())
         }
     }
 }
@@ -1713,11 +1737,15 @@ mod tests {
         }
         let ctl = &tools[0];
         let props = &ctl["inputSchema"]["properties"];
-        assert!(props["op"]["enum"].as_array().unwrap().len() == 11);
+        assert!(props["op"]["enum"].as_array().unwrap().len() == 12);
         assert!(props["op"]["enum"]
             .as_array()
             .unwrap()
             .contains(&json!("audio")));
+        assert!(props["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("apply_profile")));
         assert!(props["arg"].is_object());
         assert!(props["args"].is_object());
 
@@ -1791,8 +1819,32 @@ mod tests {
         assert_eq!(ctl_op("preview"), Some(CtlOp::Preview));
         assert_eq!(ctl_op("window"), Some(CtlOp::Window));
         assert_eq!(ctl_op("clip"), Some(CtlOp::Clip));
+        assert_eq!(ctl_op("apply_profile"), Some(CtlOp::ApplyProfile));
+        assert_eq!(ctl_op("apply-profile"), Some(CtlOp::ApplyProfile));
+        assert_eq!(ctl_op(" APPLY_PROFILE "), Some(CtlOp::ApplyProfile));
         assert_eq!(ctl_op(" STATUS "), Some(CtlOp::Status));
         assert_eq!(ctl_op("bogus"), None);
+
+        // apply_profile is wired: unknown presets fail validation before any
+        // filesystem work; boolean flags parse leniently.
+        let mut apply_session = McpSession::new();
+        let err = mcp_ctl(
+            &mut apply_session,
+            &json!({"op": "apply_profile", "args": {"preset": "bogus", "dry_run": true}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown preset"), "{err}");
+        let err = mcp_ctl(
+            &mut apply_session,
+            &json!({"op": "apply-profile", "arg": "nope"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown preset"), "{err}");
+        assert!(arg_bool(&json!({"dry_run": true}), "dry_run"));
+        assert!(arg_bool(&json!({"dry_run": "true"}), "dry_run"));
+        assert!(arg_bool(&json!({"dry_run": 1}), "dry_run"));
+        assert!(!arg_bool(&json!({"dry_run": false}), "dry_run"));
+        assert!(!arg_bool(&json!({}), "dry_run"));
 
         let mut session = McpSession::new();
         let err = mcp_ctl(&mut session, &json!({"op": "bogus"})).unwrap_err();
