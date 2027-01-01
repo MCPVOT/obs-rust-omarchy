@@ -22,6 +22,8 @@
   --amber:#f6c453;
   --red:#ff6157;
   --mono:ui-monospace,"JetBrainsMono NF","JetBrains Mono",Menlo,Consolas,monospace;
+  --field:#071016;
+  color-scheme:dark;
 }
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -34,15 +36,22 @@ body{
 }
 #app{padding:14px 16px 24px;max-width:1680px;margin:0 auto}
 header{
-  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
-  padding:10px 14px;margin-bottom:12px;
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:8px 12px;margin-bottom:12px;
   background:var(--panel);border:1px solid var(--line);border-radius:14px;
 }
+header .brand .t{font-size:17px}
+header .brand .s{font-size:9.5px;letter-spacing:.15em}
+header .hud-right{gap:6px}
+header .chip{padding:4px 8px;gap:5px;font-size:10.5px}
+header .chip .k{font-size:9px;letter-spacing:.12em}
+header .uictl button{min-height:26px;padding:4px 8px;font-size:10.5px}
+#btnCloseHdr{min-height:26px;padding:4px 9px;font-size:10.5px}
 .brand{display:flex;flex-direction:column;gap:1px}
 .brand .t{font-size:18px;font-weight:700;letter-spacing:.12em;color:var(--ink)}
 .brand .t b{color:var(--cyan)}
 .brand .s{font-size:10px;letter-spacing:.2em;color:var(--faint);text-transform:uppercase}
-.hud-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+.hud-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
 .chip{
   display:inline-flex;align-items:center;gap:6px;
   padding:5px 10px;border-radius:999px;border:1px solid var(--line);
@@ -50,10 +59,21 @@ header{
 }
 .chip .k{font-size:9.5px;letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
 .chip.subtle{background:transparent;border-style:dashed;border-color:var(--line);opacity:.85}
-.chip select{border:none;background:transparent;padding:0 2px;font-size:11px;color:var(--ink)}
-.chip select:focus{outline:none;color:var(--cyan)}
-select{font-family:var(--mono);font-size:11px;color:var(--ink);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
-select:focus{outline:none;border-color:var(--cyan)}
+select{
+  font-family:var(--mono);font-size:11.5px;color:var(--ink);font-variant-numeric:tabular-nums;
+  background-color:var(--field);
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%2338e8f2' stroke-width='1.4' stroke-linecap='round'/></svg>");
+  background-repeat:no-repeat;background-position:right 8px center;background-size:10px 6px;
+  border:1px solid var(--line2);border-radius:8px;padding:5px 24px 5px 9px;min-height:30px;
+  appearance:none;-webkit-appearance:none;cursor:pointer;
+  transition:border-color .15s,background-color .15s;
+}
+select:hover{border-color:var(--cyan);background-color:rgba(56,232,242,.10)}
+select:focus{outline:1px solid var(--cyan);outline-offset:1px;border-color:var(--cyan)}
+select option{background-color:var(--field);color:var(--ink)}
+select:disabled{opacity:.45;cursor:not-allowed}
+.chip select{font-size:11px;padding:2px 22px 2px 8px;min-height:24px;border-radius:6px;background-position:right 6px center}
+.chip select:focus{color:var(--ink)}
 .badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid rgba(246,196,83,.5);background:rgba(246,196,83,.12);color:var(--amber);font-size:10px;font-variant-numeric:tabular-nums;letter-spacing:.04em}
 button.off{color:var(--faint);border-color:var(--line);opacity:.9}
 .led{width:8px;height:8px;border-radius:50%;background:var(--faint)}
@@ -62,9 +82,10 @@ button.off{color:var(--faint);border-color:var(--line);opacity:.9}
 .led.rec{background:var(--red);box-shadow:0 0 10px rgba(255,97,87,.8)}
 .uictl{display:inline-flex;align-items:center;gap:4px}
 button{
-  font-family:var(--mono);font-size:11px;color:var(--ink);
+  font-family:var(--mono);font-size:11px;color:var(--ink);letter-spacing:.04em;line-height:1.2;
   background:var(--panel2);border:1px solid var(--line);border-radius:8px;
-  padding:6px 10px;cursor:pointer;transition:border-color .15s,background .15s,color .15s;
+  padding:6px 10px;min-height:30px;cursor:pointer;white-space:nowrap;
+  transition:border-color .15s,background .15s,color .15s;
 }
 button:hover{border-color:var(--line2);background:rgba(56,232,242,.08)}
 button:focus-visible{outline:1px solid var(--cyan);outline-offset:1px}
@@ -81,7 +102,7 @@ button.danger{border-color:rgba(255,97,87,.45);color:var(--red)}
 button.active{border-color:var(--cyan);color:var(--cyan);background:rgba(56,232,242,.14)}
 button.warn.active{border-color:var(--amber);color:var(--amber);background:rgba(246,196,83,.18)}
 
-main.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
+main.grid{display:grid;grid-template-columns:minmax(0,1fr) clamp(336px,33%,412px);gap:12px;align-items:start}
 section.panel{
   position:relative;background:var(--panel);border:1px solid var(--line);
   border-radius:14px;padding:13px 15px 14px;overflow:hidden;
@@ -91,12 +112,13 @@ section.panel::before,section.panel::after{
 }
 section.panel::before{top:6px;left:6px;border-top:1px solid var(--line2);border-left:1px solid var(--line2);border-top-left-radius:4px}
 section.panel::after{bottom:6px;right:6px;border-bottom:1px solid var(--line2);border-right:1px solid var(--line2);border-bottom-right-radius:4px}
-.c8{grid-column:span 8}.c4{grid-column:span 4}.c12{grid-column:span 12}
+.c8{grid-column:1;min-width:0}.c4{grid-column:2;min-width:0}.c12{grid-column:1/-1;min-width:0}
 section.panel h2{
   display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
   margin:0 0 10px;font-size:10.5px;font-weight:600;letter-spacing:.2em;
   text-transform:uppercase;color:var(--dim);
 }
+.hint{font-size:10.5px;letter-spacing:.04em;color:var(--faint);text-transform:none;font-weight:400}
 section.panel h2 .hint{font-size:10px;letter-spacing:.08em;color:var(--faint);text-transform:none;font-weight:400}
 
 .preview-wrap{
@@ -104,14 +126,14 @@ section.panel h2 .hint{font-size:10px;letter-spacing:.08em;color:var(--faint);te
   border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;
   transition:height .2s ease;
 }
-.preview-wrap.sz-s{height:240px}
-.preview-wrap.sz-m{height:380px}
-.preview-wrap.sz-l{height:540px}
-.preview-wrap.sz-w{height:70vh}
+.preview-wrap.sz-s{height:clamp(160px,22vh,240px)}
+.preview-wrap.sz-m{height:clamp(200px,33vh,380px)}
+.preview-wrap.sz-l{height:clamp(260px,44vh,500px)}
+.preview-wrap.sz-w{height:60vh}
 .preview-wrap img{width:100%;height:100%;object-fit:contain;display:block}
 .preview-overlay{
   position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
-  gap:10px;padding:18px;text-align:center;background:rgba(4,8,12,.86);
+  gap:8px;padding:14px;text-align:center;background:rgba(4,8,12,.86);overflow:auto;
 }
 .preview-overlay.hidden{display:none}
 .preview-overlay .title{font-size:13px;font-weight:700;color:var(--amber);letter-spacing:.08em;text-transform:uppercase}
@@ -122,11 +144,28 @@ section.panel h2 .hint{font-size:10px;letter-spacing:.08em;color:var(--faint);te
 .row.mt{margin-top:10px}
 .grow{flex:1 1 auto}
 input[type=text]{
-  font-family:var(--mono);font-size:11.5px;color:var(--ink);
+  font-family:var(--mono);font-size:12px;color:var(--ink);
   background:var(--panel2);border:1px solid var(--line);border-radius:8px;
-  padding:6px 10px;min-width:160px;flex:1 1 180px;
+  padding:6px 10px;min-height:30px;min-width:120px;flex:1 1 180px;
+  transition:border-color .15s,background .15s;
 }
-input[type=text]:focus{outline:none;border-color:var(--cyan)}
+input[type=text]::placeholder{color:var(--faint);opacity:1}
+input[type=text]:hover{border-color:var(--line2)}
+input[type=text]:focus{outline:1px solid var(--cyan);outline-offset:1px;border-color:var(--cyan);background:var(--field)}
+input[type=checkbox]{
+  appearance:none;-webkit-appearance:none;
+  width:15px;height:15px;margin:0;flex:0 0 auto;cursor:pointer;vertical-align:middle;
+  border:1px solid var(--line2);border-radius:4px;background-color:var(--field);
+  background-repeat:no-repeat;background-position:center;background-size:11px 11px;
+  transition:border-color .15s,background-color .15s;
+}
+input[type=checkbox]:hover{border-color:var(--cyan)}
+input[type=checkbox]:checked{
+  border-color:var(--cyan);background-color:rgba(56,232,242,.18);
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M1.6 6.6l3 3 5.8-7' fill='none' stroke='%2338e8f2' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+}
+input[type=checkbox]:focus-visible{outline:1px solid var(--cyan);outline-offset:2px}
+input[type=checkbox]:disabled{opacity:.4;cursor:not-allowed}
 
 .kvgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-top:8px}
 .kv{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
@@ -134,15 +173,38 @@ input[type=text]:focus{outline:none;border-color:var(--cyan)}
 .kv .v{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--ink);margin-top:2px}
 .kv .v.cyan{color:var(--cyan)}.kv .v.green{color:var(--green)}.kv .v.amber{color:var(--amber)}.kv .v.red{color:var(--red)}
 
-.subhead{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:12px 0 6px}
+.subhead{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:10px 0 5px}
 .subhead:first-of-type{margin-top:2px}
+.sublabel{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  margin:8px 0 4px;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
 .btngrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
 .btngrid.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .btngrid.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.btngrid button{font-size:10.5px;letter-spacing:.06em;padding:6px 5px}
+#sceneRow,#sourceRow,#audioRow{max-height:68px;overflow-y:auto;overflow-x:hidden;gap:6px}
+#sceneRow button,#sourceRow button,#audioRow button{font-size:10.5px;padding:5px 8px;min-height:28px}
+#wsAddr{max-width:152px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--cyan);
+  border:1px solid var(--line);border-radius:5px;padding:2px 6px;background:rgba(56,232,242,.06);white-space:nowrap}
+.kbd{font-size:9px;letter-spacing:.12em;color:var(--faint);border:1px solid var(--line);border-radius:5px;padding:1px 5px;white-space:nowrap}
+.szbtn{min-height:28px;padding:3px 9px;font-size:10px;letter-spacing:.1em;color:var(--dim)}
+.szbtn.active{color:var(--cyan);border-color:var(--cyan);background:rgba(56,232,242,.14)}
+.transport{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.trow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.trow input[type=text]{flex:1 1 200px;min-width:120px}
+.chip.ctl{cursor:pointer;padding:4px 9px;gap:7px}
+.chip.ctl:hover{border-color:var(--line2)}
+.chip.ctl.disabled{opacity:.45;cursor:not-allowed;border-style:dashed}
+.chip.warn{border-color:rgba(246,196,83,.55);background:rgba(246,196,83,.14);color:var(--amber);
+  font-size:10px;letter-spacing:.1em;cursor:default}
+.kbdhint{margin-top:8px;font-size:9.5px;letter-spacing:.1em;color:var(--faint);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kv{min-width:0}
+.kv .v{font-size:13px}
 
 .tabs{display:flex;gap:6px}
 .tabpane.hidden{display:none}
-.cliplist{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto;margin-top:8px}
+.cliplist{display:flex;flex-direction:column;gap:6px;max-height:184px;overflow:auto;margin-top:8px;padding-right:2px}
 .clipitem{display:flex;flex-direction:column;gap:6px}
 .cliprow{
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
@@ -164,10 +226,10 @@ input[type=text]:focus{outline:none;border-color:var(--cyan)}
   font-variant-numeric:tabular-nums;
 }
 .clipdrawer input[type=text]{
-  min-width:78px;flex:0 1 96px;padding:4px 7px;font-size:10.5px;
+  min-width:78px;flex:0 1 96px;padding:4px 7px;min-height:26px;font-size:10.5px;
 }
 .clipdrawer input.blur-region{min-width:112px;flex:0 1 132px}
-.clipdrawer input[type=checkbox]{width:13px;height:13px;margin:0;accent-color:var(--cyan)}
+.clipdrawer input[type=checkbox]{width:14px;height:14px;margin:0}
 pre.code{
   margin:6px 0 0;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);
   border-radius:8px;color:var(--dim);font-size:11px;overflow:auto;white-space:pre-wrap;
@@ -214,13 +276,14 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
 }
 #toast.show{opacity:1}
 #toast.bad{border-color:var(--red);color:var(--red)}
-@media (max-width:1120px){
-  main.grid{grid-template-columns:repeat(6,minmax(0,1fr))}
-  .c8,.c4,.c12{grid-column:span 6}
+/* keep preview + controls side-by-side down to 980px; only then stack */
+@media (max-width:980px){
+  main.grid{grid-template-columns:minmax(0,1fr)}
+  .c8,.c4,.c12{grid-column:1}
 }
 @media (max-width:720px){
-  main.grid{grid-template-columns:1fr}
-  .c8,.c4,.c12{grid-column:span 1}
+  main.grid{grid-template-columns:minmax(0,1fr)}
+  .c8,.c4,.c12{grid-column:1}
 }
 </style>
 </head>
@@ -235,6 +298,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
       <span class="chip"><span id="recLed" class="led"></span><span class="k">STATE</span><span id="recState">—</span><span id="autoStopBadge" class="badge" hidden></span></span>
       <span class="chip"><span class="k">FPS</span><span id="hdrFps">—</span></span>
       <span class="chip" id="hdrDiskChip" title="Free space in recording folder"><span class="k">DISK</span><span id="hdrDisk">—</span></span>
+      <span class="chip warn" id="recDirWarn" hidden>REC DIR !</span>
       <span class="chip"><span class="k">TCTL</span><span id="hdrTctl">—</span></span>
       <div class="uictl" aria-label="Studio page zoom">
         <button id="uiMinus" title="Zoom out (-)">−</button>
@@ -251,10 +315,11 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         <span>Live Preview &amp; Director</span>
         <span class="row">
           <span class="hint" id="captureMeta">checking capture…</span>
-          <button class="szbtn" data-sz="s" onclick="setPreviewSize('s')">S</button>
-          <button class="szbtn active" data-sz="m" onclick="setPreviewSize('m')">M</button>
-          <button class="szbtn" data-sz="l" onclick="setPreviewSize('l')">L</button>
-          <button class="szbtn" data-sz="w" onclick="setPreviewSize('w')">WIDE</button>
+          <span class="tag">PREVIEW</span>
+          <button class="szbtn" data-sz="s" onclick="setPreviewSize('s')" title="Small preview size">S</button>
+          <button class="szbtn active" data-sz="m" onclick="setPreviewSize('m')" title="Medium preview size">M</button>
+          <button class="szbtn" data-sz="l" onclick="setPreviewSize('l')" title="Large preview size">L</button>
+          <button class="szbtn" data-sz="w" onclick="setPreviewSize('w')" title="Wide preview (60vh)">WIDE</button>
         </span>
       </h2>
 
@@ -273,27 +338,34 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         </div>
       </div>
 
-      <div class="row mt">
-        <button id="btnRec" class="rec" onclick="toggleRecord()" title="Start/stop recording (key R)">● RECORD</button>
-        <button id="btnPause" onclick="act('pause')" title="Pause/resume recording (key P)">⏸ PAUSE</button>
-        <label class="chip" style="cursor:pointer" title="Demo Safe Mode: pause notifications (makoctl DND) while recording">
-          <input id="demoDnd" type="checkbox" style="margin:0;accent-color:var(--cyan)">
-          <span class="k">DEMO DND</span>
-        </label>
-        <label class="chip" style="cursor:pointer" title="Optional auto-stop: stop recording after N minutes (Off = disabled)">
-          <span class="k">AUTO-STOP</span>
-          <select id="autoStopMin" title="Auto-stop after N minutes">
-            <option value="0">Off</option>
-            <option value="15">15m</option>
-            <option value="30">30m</option>
-            <option value="60">60m</option>
-          </select>
-        </label>
-        <input id="chapInput" type="text" placeholder="Chapter marker (e.g. CRM pipeline demo)">
-        <button id="btnChapter" class="primary" onclick="addChapter()">+ CHAPTER</button>
-        <button id="btnRetake" onclick="act('chapter',{label:'RETAKE'})">MARK RETAKE</button>
-        <button id="btnFixPreview" onclick="act('repair')" title="Reconnect stale portal, fit capture to canvas, open picker if 0x0">FIX PREVIEW</button>
+      <div class="transport">
+        <div class="trow" role="group" aria-label="Recording transport">
+          <button id="btnRec" class="rec" onclick="toggleRecord()" title="Start/stop recording (key R)">● RECORD</button>
+          <button id="btnPause" onclick="act('pause')" title="Pause/resume recording (key P)">⏸ PAUSE</button>
+          <label class="chip ctl" title="Optional auto-stop: stop recording after N minutes (Off = disabled)">
+            <span class="k">AUTO-STOP</span>
+            <select id="autoStopMin" title="Auto-stop after N minutes">
+              <option value="0">Off</option>
+              <option value="15">15m</option>
+              <option value="30">30m</option>
+              <option value="60">60m</option>
+            </select>
+          </label>
+          <label class="chip ctl" id="dndWrap" title="Pause desktop notifications (Omarchy DND) while recording">
+            <input id="demoDnd" type="checkbox">
+            <span class="k">DEMO DND</span>
+          </label>
+          <span class="badge" id="dndChip" hidden title="Desktop notifications are paused by Demo DND">DND ON</span>
+          <span class="grow"></span>
+          <button id="btnFixPreview" onclick="act('repair')" title="Reconnect stale portal, fit capture to canvas, open picker if 0x0">FIX PREVIEW</button>
+        </div>
+        <div class="trow" role="group" aria-label="Chapter markers">
+          <input id="chapInput" type="text" placeholder="Chapter label…" aria-label="Chapter label" autocomplete="off">
+          <button id="btnChapter" class="primary" onclick="addChapter()" title="Drop a chapter marker at the current time">+ CHAPTER</button>
+          <button id="btnRetake" onclick="act('chapter',{label:'RETAKE'})" title="Mark RETAKE at the current time">MARK RETAKE</button>
+        </div>
       </div>
+      <div class="kbdhint">R record · P pause · 1–4 window size · +/− zoom · 0 reset</div>
     </section>
 
     <section class="panel c4">
@@ -305,20 +377,21 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         </span>
       </h2>
 
-      <div class="subhead">OBS Window (instant — no restart)</div>
+      <div class="subhead">OBS Window — instant, no restart</div>
       <div class="btngrid g3">
-        <button class="primary" onclick="act('open')">OPEN / FOCUS</button>
+        <button class="primary" onclick="act('open')" title="Open OBS or focus its window">OPEN / FOCUS</button>
         <button id="btnMove" onclick="act('move')" title="Move OBS window to next monitor">MOVE SCREEN</button>
         <button id="btnClose" class="danger" onclick="act('close')" title="Close OBS">CLOSE OBS</button>
       </div>
-      <div class="btngrid" style="margin-top:6px">
+      <div class="sublabel"><span>OBS Window Size</span><span class="kbd">KEYS 1–4</span></div>
+      <div class="btngrid">
         <button id="btnSizeS" class="sizebtn" onclick="act('size',{preset:'small'})" title="Instant resize: small (key 1)">SIZE S</button>
         <button id="btnSizeM" class="sizebtn" onclick="act('size',{preset:'medium'})" title="Instant resize: medium (key 2)">SIZE M</button>
         <button id="btnSizeL" class="sizebtn" onclick="act('size',{preset:'large'})" title="Instant resize: large (key 3)">SIZE L</button>
-        <button id="btnSizeFull" class="sizebtn" onclick="act('size',{preset:'full'})" title="Instant resize: full (key 4)">FULL</button>
+        <button id="btnSizeFull" class="sizebtn" onclick="act('size',{preset:'full'})" title="Instant resize: fullscreen (key 4)">FULL</button>
       </div>
 
-      <div class="subhead">OBS UI Text Scale (restarts OBS)</div>
+      <div class="sublabel"><span>OBS UI Text Scale</span><span class="kbd">RESTARTS OBS</span></div>
       <div class="btngrid g3">
         <button id="btnZoomMinus" class="zoombtn" onclick="act('zoom',{arg:'-'})" title="Shrink OBS UI text scale (restarts OBS)">A− SMALLER</button>
         <button id="btnZoomReset" class="zoombtn" onclick="act('zoom',{arg:'0'})" title="Reset OBS UI text scale to 100% (restarts OBS)">100%</button>
@@ -415,7 +488,7 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:''};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',dndSupported:true,dndActive:false};
 const lastOut={sheet:'',output:'',label:''};
 let lbPath='';
 const actionLog=[];
@@ -840,6 +913,30 @@ function applyControls(st){
       'Close OBS first, then apply VAAPI HEVC profile',
       'Apply VAAPI HEVC profile (OBS closed)');
   }
+
+  // Demo-DND capability + live indicator (optional backend fields; undefined = legacy backend = supported)
+  const dndInput=document.getElementById('demoDnd');
+  const dndWrap=document.getElementById('dndWrap');
+  const dndChip=document.getElementById('dndChip');
+  const dndOk=st.dndSupported!==false;
+  if(dndWrap){
+    dndWrap.classList.toggle('disabled',!dndOk);
+    dndWrap.title=dndOk
+      ?'Pause desktop notifications (Omarchy DND) while recording'
+      :'No notification DND backend found (needs omarchy-shell notifications or makoctl)';
+  }
+  if(dndInput){
+    dndInput.disabled=!dndOk;
+    dndInput.title=dndWrap?dndWrap.title:(dndOk
+      ?'Pause desktop notifications (Omarchy DND) while recording'
+      :'No notification DND backend found (needs omarchy-shell notifications or makoctl)');
+    if(!dndOk) dndInput.checked=false;
+  }
+  if(dndChip){
+    const on=st.dndActive===true;
+    dndChip.hidden=!on;
+    dndChip.title=on?'Desktop notifications are paused by Demo DND':'';
+  }
 }
 
 async function refreshState(){
@@ -861,6 +958,8 @@ async function refreshState(){
     lastState.hasStream=hasStream;
     lastState.diskLow=!!d.disk_low;
     lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
+    lastState.dndSupported=d.dnd_supported!==false;
+    lastState.dndActive=d.dnd_active===true;
     applyControls(lastState);
 
     const led=document.getElementById('recLed');
@@ -889,6 +988,17 @@ async function refreshState(){
         dChip.style.borderColor=d.disk_low?'var(--red)':'var(--line)';
       }else{
         dEl.textContent='—';
+      }
+    }
+    const rdWarn=document.getElementById('recDirWarn');
+    if(rdWarn){
+      const bad=d.record_dir_ok===false;
+      rdWarn.hidden=!bad;
+      if(bad){
+        const dir=(typeof d.record_dir==='string'&&d.record_dir.trim())?d.record_dir.trim():'—';
+        rdWarn.title='Recordings save to '+dir+' (outside clips folder). Run: obs-rust apply-profile';
+      }else{
+        rdWarn.removeAttribute('title');
       }
     }
     document.getElementById('hdrTctl').textContent=d.tctl_c!=null?Number(d.tctl_c).toFixed(1)+'°C':'—';
@@ -1012,6 +1122,10 @@ async function refreshState(){
     lastState.paused=false;
     lastState.hasStream=false;
     lastState.diskLow=false;
+    lastState.dndSupported=true;
+    lastState.dndActive=false;
+    const rdWarnOff=document.getElementById('recDirWarn');
+    if(rdWarnOff){ rdWarnOff.hidden=true; rdWarnOff.removeAttribute('title'); }
     document.getElementById('recState').textContent='OFFLINE';
     document.getElementById('recLed').className='led';
     document.getElementById('previewImg').removeAttribute('src');
@@ -1178,6 +1292,7 @@ setPreviewSize(localStorage.getItem('obsStudio.previewSz')||'m');
   el.addEventListener('change',()=>localStorage.setItem('obsStudio.autoStopMin',el.value));
 })();
 renderActionLog();
+window.scrollTo(0,0);
 refreshState();
 refreshClips();
 stateTimer=setInterval(refreshState,2000);

@@ -9,14 +9,23 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 
 1. Run `obs-ws doctor` — a **read-only** JSON probe: confirm OBS is running, capture
    dimensions are non-zero (not `0×0`), the portal is not stale, the audio input state
-   matches the take and `disk_free_gb` is healthy. `doctor` never repairs anything; if it
-   reports `portal_stale_after_pipewire_restart` or `0×0`, run `obs-ws repair` and complete
-   the picker (see `docs/WORKFLOWS.md` B).
+   matches the take, `record_dir_ok` is true (actual OBS recording dir == `videos_dir`),
+   `disk_free_gb` is healthy, and `dnd` reports the notification backend. `doctor` never
+   repairs anything; if it reports `portal_stale_after_pipewire_restart` or `0×0`, run
+   `obs-ws repair` and complete the picker (see `docs/WORKFLOWS.md` B). If
+   `record_dir_ok` is false or `encoders.profile_dir` ends in `HUD_Game`, OBS reset your
+   profile — see step 2b / `docs/WORKFLOWS.md` G.
 2. Confirm the hardware encoder is active: `obs-ws doctor` reports the configured encoder; if
    it is `obs_x264`/`none`, close OBS and run
    `obs-rust apply-profile --preset vaapi-hevc` (or `vaapi-h264` / `nvenc`; backs up the
    active profile files, refuses while OBS runs). The HUD also shows the active
-   profile/encoder badge with a 1-click **FIX VAAPI** button that does the same.
+   profile/encoder badge with a 1-click **FIX VAAPI** button that does the same. The profile
+   must be `Mode=Advanced` + MKV + VAAPI HEVC for **PAUSE** to work (see §2).
+2b. If `doctor` showed the wrong profile dir (`.../profiles/HUD_Game`) or `record_dir_ok:
+   false`, run the apply-profile repair *before* recording: close OBS → `obs-rust
+   apply-profile --preset vaapi-hevc --dry-run` → run for real → reopen → `doctor` shows
+   `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`. Never write `$HOME/...` into
+   `basic.ini` — OBS does not expand it.
 3. `obs-ws selftest` proves the stack end to end: `obs-rust setup --dry-run`, the 2-tool MCP
    byte budget, `obs-clip list`, disk space and zero HUD listening sockets.
 4. Switch to your clean showcase scene:
@@ -26,10 +35,13 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 5. Optional: size OBS instantly with `obs-size medium` (no restart), and launch
    `obs-studio-hud` for the live preview, telemetry and clip export dashboard.
 6. Enable Demo DND / close private tabs and notifications so nothing leaks into the recording.
-   `obs-rec --demo` (or the HUD **DEMO DND** toggle) arms `makoctl` do-not-disturb on start,
-   writes the shared `demo-dnd.active` marker, and pulls DND on stop only when that marker
-   exists — user-enabled DND is never clobbered. Mute microphone/other inputs live with
-   `obs-ws mute` (list), `obs-ws mute Mic/Aux --on`, or the HUD **Audio Mixer** buttons.
+   `obs-rec --demo` (or the HUD **DEMO DND** toggle) arms do-not-disturb on start through
+   `omarchy-shell notifications setDnd on` (falling back to `makoctl`, then `dunstctl`), writes
+   the shared `demo-dnd.active` marker, and pulls DND on stop only when that marker exists —
+   user-enabled DND is never clobbered. On Omarchy 4.6 only `omarchy-shell` is present
+   (`makoctl` is not installed); the HUD disables the checkbox when `dnd_supported` is false.
+   Mute microphone/other inputs live with `obs-ws mute` (list), `obs-ws mute Mic/Aux --on`, or
+   the HUD **Audio Mixer** buttons.
 
 ## 2. Live recording with chapter markers
 
@@ -48,9 +60,16 @@ obs-ws chapter "RETAKE — bad take"     # removed automatically by autocut/bund
 obs-ws pause
 ```
 
+PAUSE works **only** on the tuned profile (`Mode=Advanced`, `RecFormat2=mkv`, VAAPI HEVC).
+With a default Simple/hybrid profile `ToggleRecordPause` reports success but `GetRecordStatus`
+keeps `outputPaused=false` and `outputBytes` keeps growing (an OBS limitation) — Wave 12
+`obs-ws pause` returns an error in that case. Verify a real pause with
+`obs-ws req GetRecordStatus` (`outputPaused:true` and `outputBytes` frozen).
+
 Live markers are appended to `<state_dir>/active-chapters.json` (reset on record start).
 Stop with `SUPER+ALT+O` or `obs_ctl {op:"record", arg:"stop"}`. Recordings save as
-crash-safe `.mkv` (so even a hard crash never corrupts the file); `obs-rec` / the record stop
+crash-safe `.mkv` (so even a hard crash never corrupts the file) into `~/Videos/OBS-Rust`
+(check `record_dir` / `record_dir_ok` in `doctor`); `obs-rec` / the record stop
 path finalizes `<stem>.chapters.json` next to the recording and removes the active sidecar.
 Every record start/stop path (`record_action_with`: `obs-rec`, `obs-ws`, MCP and the HUD)
 writes `<state_dir>/obs-rec.state` for the Omarchy bar widget, so the widget dot stays in
@@ -125,8 +144,11 @@ one-click `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERT
 **VIEW SHEET** opens the contact-sheet QA lightbox (filename label, `OPEN FILE`, `× CLOSE`,
 `Esc`) and **OPEN OUTPUT** hands the exported file to `xdg-open`. The HUD also shows the
 **Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`, which also refuses
-`StartRecord` under 10 GiB free unless forced), and blocks font-zoom
+`StartRecord` under 10 GiB free unless forced), the amber **`REC DIR !`** chip when
+`record_dir_ok` is false (recording not landing in `videos_dir`), and blocks font-zoom
 changes while recording because `obs-zoom` restarts OBS. The HUD also prepares the Wave 11
 controls — scene **Sources** visibility toggles, an optional **AUTO-STOP** minute limit, and
 a collapsible **Recent Log** with 1-click **OPEN** — and gracefully ignores those fields when
-the backend is older.
+the backend is older. Its compact layout fits 1100×863 (styled select/checkbox, 2 transport
+rows, PREVIEW S/M/L/WIDE tags, shortcut hint `R record · P pause · 1–4 window size · +/−
+zoom`); `get_state` exposes `record_dir`, `record_dir_ok`, `dnd_supported`, `dnd_active`.

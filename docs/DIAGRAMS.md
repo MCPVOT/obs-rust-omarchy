@@ -101,9 +101,11 @@ stateDiagram-v2
     Audio --> MKV: adv_file_output + active-chapters.json
   }
   note right of Recording
-    Demo DND: arms makoctl DND + demo-dnd.active marker on start; stop pulls DND only when the marker exists (user DND never clobbered)
+    Demo DND: omarchy-shell notifications setDnd (fallback makoctl/dunstctl) + demo-dnd.active marker on start; stop pulls DND only when the marker exists (user DND never clobbered)
     Audio Mixer: obs-ws mute / HUD mute toggles SetInputMute
     Disk guard: disk_low (< 10 GiB free) warns in the HUD header and refuses StartRecord unless forced (--force / force: true)
+    Profile check: record_dir_ok false (e.g. fresh default profile, $HOME not expanded by OBS) → HUD REC DIR ! chip; fix with obs-rust apply-profile while OBS is closed
+    Pause: only works in the tuned Advanced/MKV profile; obs-ws pause verifies outputPaused and errors otherwise
     obs-rec.state: record_action_with writes it on every start/stop path (CLI, MCP, HUD)
     Chapters: active-chapters.json lives in the state dir until stop
   end note

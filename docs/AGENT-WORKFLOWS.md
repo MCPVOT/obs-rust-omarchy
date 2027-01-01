@@ -46,12 +46,15 @@ localhost obs-websocket session with single-line JSON responses:
   - `audio [name]` — list audio inputs + mute states (omit `arg`), or mute/unmute the named
     input with `args {muted:true|false}` (omit `muted` to toggle).
   - `doctor` — **read-only** JSON health probe (OBS WS, capture dimensions, stale portal
-    detection, GPU/encoders, paths, disk; redacts secrets/tokens). It changes nothing.
+    detection, GPU/encoders incl. `encoders.profile_dir`/`record_encoder`, `record_dir` /
+    `record_dir_ok`, `dnd`, paths, disk; redacts secrets/tokens). It changes nothing.
   - `repair` — restarts a stale `xdg-desktop-portal-hyprland` (only when older than
     PipeWire), fits the capture source to canvas (`OBS_BOUNDS_SCALE_INNER`), opens the picker
     and focuses OBS. Offline, it still reconnects a stale portal before reporting OBS offline.
-  - `record [start|stop|toggle]` (`args {demo:true}` arms `makoctl` DND with the recording),
-    `pause`, `scene [name]`, `chapter <label>`, `preview [out.png]`.
+  - `record [start|stop|toggle]` (`args {demo:true}` arms notification DND with the
+    recording via `omarchy-shell notifications setDnd on` → `makoctl` → `dunstctl`),
+    `pause` (errors on non-Advanced/MKV profiles), `scene [name]`, `chapter <label>`,
+    `preview [out.png]`.
   - `window` — `open | close | move | hud`, `size small|medium|large|full|+|-`,
     `zoom +|-|0|N` (zoom is refused while a recording is active — it restarts OBS).
   - `clip <op> [path]` — `list | probe | remux | web | vertical | blur | sheet | autocut |
@@ -93,8 +96,9 @@ separately) — see `docs/WORKFLOWS.md` A.
 
 ### 1. Fix black preview & prepare display (CLI + Computer-Use handoff)
 1. Agent runs `obs_ctl {op:"doctor"}` (or `obs-ws doctor`) — read-only JSON: it reports
-   reachability, capture size, `portal_stale_after_pipewire_restart` and disk, but changes
-   nothing.
+   reachability, capture size, `portal_stale_after_pipewire_restart`, disk,
+   `encoders.profile_dir`/`record_encoder`, `record_dir`/`record_dir_ok` and `dnd`, but
+   changes nothing.
 2. If `portal_stale_after_pipewire_restart: true` or capture is `0×0`, agent runs
    `obs_ctl {op:"repair"}` (or `obs-ws repair`) — reconnects `xdg-desktop-portal-hyprland`,
    fits source bounds to canvas, opens OBS Properties dialog and focuses OBS. (Offline, it
@@ -104,19 +108,34 @@ separately) — see `docs/WORKFLOWS.md` A.
    **OK**. (Wayland ScreenCast requires explicit picker confirmation.)
 4. Agent re-runs `doctor` and verifies non-zero dimensions (e.g. `2560×1440`) and grabs a live
    preview via `obs_ctl {op:"preview"}` or the native zero-port Studio HUD (`obs-studio-hud`).
+   If `record_dir_ok` is false or `encoders.profile_dir` ends in `HUD_Game`, run recipe 5
+   (apply-profile repair) before recording.
 5. Optional health proof: `obs-ws selftest` → JSON scorecard (`setup_dry_run`, `mcp_stdio`,
    `clip_list`, `disk_free`, `hud_port_free`).
 
 ### 2. Record a product / CRM showcase demo
 > *"Call `obs_ctl doctor`, resize OBS to compact (`window` size `small`), switch to my Demo
-> scene, start recording, drop chapter markers when I call out sections, stop when I say done,
-> then run `obs_ctl clip bundle` to export a clean 1080p VAAPI H.264 MP4, contact sheet, and
-> rebased `chapters.md`, plus `obs_ctl clip captions` for local subtitles."*
+> scene, start recording, drop chapter markers when I call out sections, pause when I ask,
+> stop when I say done, then run `obs_ctl clip bundle` to export a clean 1080p VAAPI H.264
+> MP4, contact sheet, and rebased `chapters.md`, plus `obs_ctl clip captions` for local
+> subtitles."*
+
+1. `obs_ctl doctor` → confirm `record_dir_ok: true`, VAAPI HEVC encoder, `disk_low: false`.
+2. `obs_ctl {op:"window", arg:"size", args:{size:"small"}}` (or `obs-size small`),
+   `obs_ctl {op:"scene", arg:"Demo"}`.
+3. `obs_ctl {op:"record", arg:"start"}` (or HUD `R`, `obs-rec --demo`). Demo DND arms
+   `omarchy-shell` (then `makoctl`/`dunstctl`) when requested.
+4. `obs_ctl {op:"chapter", arg:"..."}` markers; `obs_ctl {op:"pause"}` **only works on the
+   tuned profile** (`Mode=Advanced`, MKV, VAAPI HEVC) — verify with
+   `obs-ws req GetRecordStatus` (`outputPaused:true`, `outputBytes` frozen). On a default
+   Simple/hybrid profile pause is a silent no-op; `obs-ws pause` / `obs_ctl pause` errors
+   (Wave 12).
+5. Stop → file lands in `~/Videos/OBS-Rust` (`obs-clip list`). If clips land in `~`, see
+   recipe 5. Then `obs_ctl {op:"clip", args:{op:"bundle", path:"<clip.mkv>"}}`.
 
 Live chapter markers accumulate in `<state_dir>/active-chapters.json` while recording and are
-finalized to `<stem>.chapters.json` on stop. `obs-rec` writes `obs-rec.state` for the Omarchy
-bar widget — HUD/MCP toggles do not update that file, so the widget can lag until the next
-`obs-rec` toggle.
+finalized to `<stem>.chapters.json` on stop. `obs-rec` and every record start/stop path
+(`record_action_with`) writes `obs-rec.state` for the Omarchy bar widget.
 
 ### 3. Redact sensitive info & create social clips
 > *"Blur the sidebar region (`obs_ctl clip` → `{op:'blur', path, region:'0:80:320:900'}`),
@@ -131,11 +150,13 @@ bar widget) to launch the native Rust Tauri v2 app (zero HTTP server, zero Node/
 in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
 - Live display preview with **S / M / L / WIDE** sizing right on the main page
 - One-click **REPAIR PORTAL + PICK DISPLAY** (offline repair still reconnects a stale
-  portal), **RECORD / PAUSE / CHAPTER / RETAKE**, **DEMO DND** (always restored on stop),
-  **SIZE S/M/L/FULL**, **CLOSE OBS**, and **CLIPS & GPU EXPORT**
-- **Audio Mixer** mute buttons, a **Disk** chip with a low-disk REC guard, and an active
-  **Profile · Encoder** badge with a 1-click amber **FIX VAAPI** button (enabled only while
-  OBS is closed; tooltip explains why when OBS is running)
+  portal), **RECORD / PAUSE / CHAPTER / RETAKE**, **DEMO DND** (disabled when
+  `dnd_supported` is false; always restored on stop), **SIZE S/M/L/FULL**, **CLOSE OBS**,
+  and **CLIPS & GPU EXPORT**
+- **Audio Mixer** mute buttons, a **Disk** chip with a low-disk REC guard, an amber
+  **`REC DIR !`** chip when `record_dir_ok` is false (wrong/reset profile output path), and
+  an active **Profile · Encoder** badge with a 1-click amber **FIX VAAPI** button (enabled
+  only while OBS is closed; tooltip explains why when OBS is running)
 - Clip rows with `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
   `SHEET QA`, plus inline **TRIM** and **BLUR** drawers inside the card (no `window.prompt`),
   busy/disabled feedback while long GPU actions run, an `OPEN FOLDER` button and a subtle
@@ -145,6 +166,38 @@ in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
   `× CLOSE`, `Esc` closes) and **OPEN OUTPUT** (`open_path` via `xdg-open`, confined to the
   recordings folder); `.png` clips in the list open straight into the lightbox
 - Keyboard shortcuts when not typing in an input: `R` record, `P` pause, `1/2/3/4` OBS window
-  Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the lightbox. Font-zoom buttons
-  are blocked while recording (`obs-zoom` restarts OBS).
+  Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the lightbox (shown as the hint
+  `R record · P pause · 1–4 window size · +/− zoom`). Font-zoom buttons are blocked while
+  recording (`obs-zoom` restarts OBS).
+- Compact layout fits 1100×863: styled select/checkbox, 2 compact transport rows, PREVIEW
+  S/M/L/WIDE tags, `get_state` exposes `record_dir`, `record_dir_ok`, `dnd_supported`,
+  `dnd_active`.
 - The `HERMES / MCP AGENTS` tab with a copy-ready `obs-ws mcp` config and demo prompt
+
+### 5. Apply-profile repair (profile reset / clips landing in `~`)
+Symptom: `obs-ws doctor` shows `encoders.profile_dir` ending in `HUD_Game` with a non-VAAPI
+`record_encoder` / `record_dir` = `/home/<user>`, recording saves to `~` (`obs-clip list`
+stays empty), and pause silently stops working. OBS created a fresh default profile because
+`user.ini` `ProfileDir=HUD_Game` did not match the tuned `HUD Game/` folder. Fix:
+1. `obs-close` (OBS rewrites `user.ini`/profile on exit; `apply-profile` refuses while OBS
+   runs).
+2. `obs-rust apply-profile --preset vaapi-hevc --dry-run` → then run for real (backups to
+   `*.bak-<ts>`). It writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
+   `videos_dir`) + `recordEncoder.json` (`"profile": 1` integer).
+3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into the live
+   `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your
+   absolute path.
+4. Reopen OBS (`obs-open`/`obs-studio-hud`) → `obs-ws doctor`: `profile_dir` correct,
+   `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`, VAAPI HEVC encoder.
+5. Verify pause: start a take, `obs-ws pause`, `obs-ws req GetRecordStatus` →
+   `outputPaused:true` and `outputBytes` frozen.
+
+### 6. HUD operator quick reference
+`obs-studio-hud` is the native zero-port Tauri v2 cockpit (`obs_ctl {op:"window", arg:"hud"}`
+launches it). Operator loop: check REC DIR/Profile/Encoder/Disk chips → Repair if preview is
+black → pick scene + `R` to record → `P` to pause (tuned profile only) → `+ CHAPTER` /
+`MARK RETAKE` → stop → `AUTO-CUT` / `BUNDLE` / `CAPTIONS` / `SHEET QA` → `OPEN OUTPUT` (via
+`open_path`, which looks up `xdg-open` on `PATH`, `/usr/bin`, `/usr/sbin`, `/bin`, then
+`gio`). Demo DND checkbox is greyed out when no notification backend is present
+(`dnd_supported: false`; on Omarchy 4.6 notifications are Quickshell: `omarchy-shell
+notifications setDnd on|off`).

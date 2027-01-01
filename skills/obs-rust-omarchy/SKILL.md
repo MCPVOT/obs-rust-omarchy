@@ -1,7 +1,7 @@
 ---
 name: obs-rust-omarchy
 description: Use when configuring, controlling, or customizing OBS-Studio-Rust on Omarchy/Linux.
-version: 1.2.0
+version: 1.3.0
 author: MCPVOT
 license: MIT
 platforms: [linux]
@@ -30,11 +30,14 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 ## Fast map
 
 - **Diagnostics first:** run `obs-ws doctor` — a **read-only** JSON probe of OBS WS, capture
-  source size, stale-portal detection, encoders/GPU, Hyprland monitors, disk and resolved
-  XDG paths (prints zero secrets). It never repairs; run `obs-ws repair` when it reports
-  `0×0` or `portal_stale_after_pipewire_restart`. `obs-ws selftest` is the second read-only
-  probe: JSON scorecard for `obs-rust setup --dry-run`, the 2-tool MCP byte budget,
-  `obs-clip list`, disk space and zero HUD listening sockets.
+  source size, stale-portal detection, encoders/GPU (`encoders.profile_dir`,
+  `encoders.record_encoder`, `encoders.record_format`), `record_dir` / `record_dir_ok`
+  (the real output dir resolved from the active profile), `dnd` (notification backend state),
+  Hyprland monitors, disk and resolved XDG paths (prints zero secrets). It never repairs; run
+  `obs-ws repair` when it reports `0×0` or `portal_stale_after_pipewire_restart`, and fix the
+  profile when `encoders.profile_dir` ends in `HUD_Game` (see Rules). `obs-ws selftest` is
+  the second read-only probe: JSON scorecard for `obs-rust setup --dry-run`, the 2-tool MCP
+  byte budget, `obs-clip list`, disk space and zero HUD listening sockets.
 - **Local config (untracked):** `~/.config/obs-rust-omarchy/config.toml` (copy from
   `config.example.toml`; `thermal_guard_c` is enforced by `obs-clip`, optional
   `whisper_bin`/`whisper_model`). Never commit personal paths, usernames, or private presets.
@@ -51,10 +54,14 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   scene/chapter/mute/repair/props/open/close/move/size/zoom/clip/open_path/apply_profile/
   open_folder). Features: live preview S/M/L/WIDE, Audio Mixer mute buttons, Disk chip +
   low-disk REC guard, Profile/Encoder badge + 1-click **FIX VAAPI** (only enabled while OBS
-  is closed), inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE`
-  / `× CLOSE`, `Esc`), last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND cleanup,
-  offline repair, zoom-while-recording guard, whisper readiness pill. Build:
-  `cargo build --release --manifest-path studio-app/Cargo.toml`.
+  is closed), amber **REC DIR !** chip when `record_dir_ok` is false, inline TRIM/BLUR
+  drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `× CLOSE`, `Esc`),
+  last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND checkbox (disabled when
+  `dnd_supported` is false), offline repair, zoom-while-recording guard, whisper readiness
+  pill. Layout fits 1100×863: styled select/checkbox, 2 compact transport rows, PREVIEW
+  S/M/L/WIDE tags and a shortcut hint (`R record · P pause · 1–4 window size · +/− zoom`).
+  `get_state` also exposes `record_dir`, `record_dir_ok`, `dnd_supported`, `dnd_active`.
+  Build: `cargo build --release --manifest-path studio-app/Cargo.toml`.
 - **Lean Rust MCP server (`obs-ws mcp`):** 2 compact tools by default (`obs_ctl` + `obs_help`,
   persistent localhost WebSocket, compact JSON) for minimal token overhead across Hermes,
   DeepSeek V4.1 Flash 1214, Gemini, Claude, or local LLMs (`--full` for 8 separate tools).
@@ -69,8 +76,64 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Guides:** `AGENTS.md`, `docs/AGENT-WORKFLOWS.md`, `docs/AI-CUSTOMIZATION.md`,
   `docs/STUDIO-WORKFLOW.md`, `docs/ARCHITECTURE.md`, `docs/DIAGRAMS.md`, `notes/pitfalls.md`.
 
+## Workflow recipes
+
+- **Fix black preview:** `obs-ws doctor` (read-only) → if `0×0` or
+  `portal_stale_after_pipewire_restart: true`, `obs-ws repair` → in the OBS Properties
+  dialog click **Open Selector → Outputs → display thumbnail → Share → OK** (human click) →
+  `obs-ws doctor` shows real dimensions → `obs-ws preview` or `obs-studio-hud` confirms live
+  frames.
+- **Record a demo end-to-end:** `obs-ws doctor` (check `record_dir_ok`, encoder, disk) →
+  `obs-ws scene "Demo"` → `obs-studio-hud` (or `obs-rec --demo`) → `R`/`obs-ws toggle-record`
+  → `obs-ws chapter "Intro"` markers → `obs-ws pause` (only works on the tuned
+  Advanced/MKV profile) → stop → `obs-clip list` shows the file in `~/Videos/OBS-Rust` →
+  `obs-clip bundle <clip.mkv>`.
+- **Post-production bundle:** `obs-clip bundle <clip.mkv>` → 1080p `-web.mp4`,
+  `-sheet.png` contact sheet, rebased `-chapters.md`, `--vertical` for 9:16; add
+  `obs-clip captions <clip.mkv> [--burn]` for subtitles; verify with `obs-clip probe`.
+- **Apply-profile repair:** when `doctor` shows the wrong profile dir/encoder or clips land
+  in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset vaapi-hevc --dry-run` →
+  run for real → confirm `profiles/<ProfileDir>/basic.ini` is `Mode=Advanced`, `RecFormat2=mkv`
+  and an absolute `RecFilePath`, and `recordEncoder.json` has `"profile": 1` → reopen OBS →
+  `obs-ws doctor` shows the tuned `profile_dir` and `record_dir_ok: true`.
+- **HUD operator:** run `obs-studio-hud` (or `obs-ws mcp` → `obs_ctl {op:"window",
+  arg:"hud"}`); shortcuts `R` record, `P` pause, `1–4` OBS window size, `+/−` HUD zoom,
+  `Esc` closes lightbox; check the amber `REC DIR !` chip, FIX VAAPI (enabled only while OBS
+  closed), Audio Mixer, DEMO DND (disabled when `dnd_supported` false), CLIPS & GPU EXPORT
+  (`AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `SHEET QA`, inline `TRIM`/`BLUR`, `OPEN OUTPUT`), and the
+  `HERMES / MCP AGENTS` tab for a copy-ready `obs-ws mcp` config.
+
 ## Rules that bite
 
+- **Profile silently reset to a fresh `HUD_Game` default** — OBS maps `[Basic] ProfileDir` to
+  `basic/profiles/<ProfileDir>/`. If `user.ini` has `Profile=HUD Game` + `ProfileDir=HUD_Game`
+  but only `HUD Game/` has the tuned files, OBS creates a fresh default `HUD_Game/`
+  (1920×1080@30, Simple mode, `RecFilePath=/home/<user>`, x264/none). Symptoms: RECORD works
+  but clips land in `~` (so `obs-clip list` / HUD clips stay empty) and PAUSE silently stops
+  working. `obs-ws doctor` shows it: `encoders.profile_dir` ends in `HUD_Game` with
+  `record_encoder` not VAAPI HEVC and `record_dir` not `~/Videos/OBS-Rust`. Fix while OBS is
+  closed: copy `profiles/HUD Game/basic.ini` (with your absolute Videos path) +
+  `recordEncoder.json` into the live `basic/profiles/<ProfileDir>/`, or run `obs-rust
+  apply-profile --preset vaapi-hevc --dry-run` then for real. Profile must be `Mode=Advanced`
+  + `MKV` for pause to work.
+- **PAUSE needs the tuned profile** (Advanced / MKV / VAAPI HEVC). With a Simple/hybrid
+  profile `ToggleRecordPause` reports success but `GetRecordStatus` stays
+  `outputPaused=false` and bytes keep growing (OBS limitation). Verify with
+  `obs-ws req GetRecordStatus` (`outputPaused:true`, `outputBytes` frozen). `obs-ws pause`
+  errors instead of lying in that case (Wave 12).
+- **OBS does not expand `$HOME` in output paths** — a profile with
+  `FilePath=$HOME/Videos/OBS-Rust` logs `Recording stopped because of bad output path` (or
+  saves to the wrong place). Always write an absolute path; use `obs-rust apply-profile`
+  which writes your real `videos_dir`. A profile from the repo ships a `/home/user/...`
+  placeholder that must be replaced locally.
+- **DND backend is Quickshell, not mako** — on Omarchy 4.6 `makoctl` is not installed.
+  Notifications: `omarchy-shell notifications isDnd` → on/off, `omarchy-shell notifications
+  setDnd on|off`, and `omarchy-toggle-notification-silencing` toggles. The CLI tries
+  omarchy-shell first, then `makoctl`, then `dunstctl`; `get_state` exposes `dnd_supported` /
+  `dnd_active`, `doctor` exposes `dnd`, and the HUD disables its DEMO DND checkbox when
+  unsupported.
+- **Open-folder lookup:** `open_folder` / `open_path` search `xdg-open` on `PATH`, then
+  `/usr/bin`, `/usr/sbin`, `/bin`, then fall back to `gio`.
 - **VAAPI HEVC needs `"profile": 1` (integer)** in `recordEncoder.json` — string names parse
   to `0` → `No usable encoding profile found`. Use `obs-rust apply-profile --preset
   vaapi-hevc` with OBS closed (backs up to `*.bak-<ts>`; refuses while OBS runs). Keep
@@ -82,6 +145,11 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   reports, it never repairs.
 - **Edit OBS configs only while closed** (OBS rewrites `user.ini` on exit). `apply-profile`
   and the HUD FIX VAAPI button enforce this; the HUD button is disabled while OBS runs.
+- **DND backend passes through omarchy-shell → makoctl → dunstctl** — on Omarchy 4.6 only
+  `omarchy-shell` exists; the HUD DEMO DND checkbox disables itself when neither backend is
+  available (`dnd_supported: false`).
+- **`$HOME` is never expanded by OBS** — output paths in `basic.ini` must be absolute; write
+  them via `obs-rust apply-profile`/config `videos_dir`, never hand-edit to `$HOME/...`.
 - **Zoom restarts OBS:** `obs-zoom` / HUD `A−/100%/A+` restarts OBS (~10 s) and is hard-blocked
   while recording (HUD + CLI/MCP) because it destroys a live take. Change text scale between takes.
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns

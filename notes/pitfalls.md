@@ -45,10 +45,16 @@
   `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/obs-rec.state` on every successful
   record start/stop from the CLI, MCP and the HUD, and the Omarchy bar widget watches that
   file. Still query `obs-ws req GetRecordStatus` for live truth if a request may have raced.
-- **Demo DND never clobbers user DND** — demo start arms `makoctl` DND and creates
+- **Demo DND never clobbers user DND** — demo start arms DND and creates
   `<state_dir>/demo-dnd.active`; a stop pulls DND only when that marker exists, so a
   user-enabled do-not-disturb survives a non-demo recording stop. `obs-rec`, `obs-ws`/MCP
   and the HUD share the same marker state machine.
+- **DND backend is Quickshell on Omarchy 4.6, not mako** — `makoctl` is NOT installed;
+  notifications live in `omarchy-shell` (`omarchy-shell notifications isDnd` → on/off,
+  `omarchy-shell notifications setDnd on|off`, `omarchy-toggle-notification-silencing` toggles).
+  The CLI tries `omarchy-shell` first, then `makoctl`, then `dunstctl`; `get_state` exposes
+  `dnd_supported` / `dnd_active`, `doctor` exposes `dnd`, and the HUD DEMO DND checkbox is
+  disabled when unsupported.
 - **Captions are always thermal-gated** — `obs-clip captions` checks `thermal_guard_c`
   (refuses within 2 °C) before spawning local whisper whether or not `--burn` is passed;
   only a `--burn` re-encode was gated in earlier waves.
@@ -76,4 +82,36 @@
 - **Wave 11 HUD fields are optional** — `get_state` may add `sources` and
   `auto_stop_remaining_s`; `run_action` may add `source_toggle` and `max_minutes` on
   `record`. The HUD must ignore absent fields and older backends must ignore extra keys.
+
+## Live pitfalls (Wave 12 diagnostics, 2026-12-31 evening)
+
+- **Profile silently reset to a fresh `HUD_Game` default** — OBS resolves `[Basic]
+  ProfileDir` to `basic/profiles/<ProfileDir>/`, not `Profile`. `user.ini` had
+  `Profile=HUD Game` + `ProfileDir=HUD_Game` while the tuned files sat in `HUD Game/`, so
+  OBS created a fresh default `HUD_Game/` (1920×1080@30, 1280×720 output, Simple mode,
+  `RecFilePath=/home/<user>`, encoder none/x264). Symptom: RECORD works but clips land in
+  `~` (HUD clips list empty) and PAUSE silently stops working. Detect via `obs-ws doctor`:
+  `encoders.profile_dir` ends in `HUD_Game`, `record_encoder` is not VAAPI HEVC,
+  `record_dir` is not `~/Videos/OBS-Rust`, `record_dir_ok: false`. Fix with OBS closed: copy
+  `profiles/HUD Game/basic.ini` (with the user's absolute Videos path) +
+  `recordEncoder.json` into the live `basic/profiles/<ProfileDir>/`, or run `obs-rust
+  apply-profile --preset vaapi-hevc --dry-run` then for real.
+- **OBS does not expand `$HOME` in output paths** — a profile with
+  `FilePath=$HOME/Videos/OBS-Rust` logs `Recording stopped because of bad output path`
+  (or saves to the wrong place). Repo `profiles/HUD Game/basic.ini` now carries a
+  `/home/user/...` placeholder; users must write their real absolute path (via `obs-rust
+  apply-profile`, which writes `videos_dir`).
+- **PAUSE works only on the tuned profile** (Advanced / MKV / VAAPI HEVC). Verified:
+  `outputPaused:true` and `outputBytes` frozen. With a default Simple/hybrid profile
+  `ToggleRecordPause` reports success but `GetRecordStatus` stays `outputPaused=false` and
+  bytes keep growing (OBS limitation). Wave 12 `obs-ws pause` returns an error in that case.
+- **New diagnostics fields (Wave 12)** — `get_state` adds `record_dir` (actual OBS recording
+  path) and `record_dir_ok` (bool; HUD shows amber `REC DIR !` chip when false), plus
+  `dnd_supported` / `dnd_active`; `doctor` adds `record_dir`, `record_dir_ok`, `dnd`.
+- **Open-folder executable lookup** — `open_folder` / `open_path` search `xdg-open` on `PATH`,
+  then `/usr/bin`, `/usr/sbin`, `/bin`, then `gio`.
+- **HUD UX overhaul (parallel Wave 12)** — layout fits 1100×863, styled select/checkbox,
+  2 compact transport rows with labels, shortcut hint `R record · P pause · 1–4 window size
+  · +/− zoom`, PREVIEW S/M/L/WIDE tags, and a disabled DEMO DND checkbox when
+  `dnd_supported` is false.
 
