@@ -7,17 +7,18 @@
 //! request fails (`requestStatus.result == false`, transport error, bad JSON).
 use obs_rust_cli::{
     apply_profile, audio_inputs, base64, chapter_action_with, clip_action_args, config_get,
-    config_path, current_scene_name, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, disk_low,
-    dnd_backend, dnd_is_on, dnd_supported, env_nonempty, expand_tilde, find_scene_source,
-    grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error, launcher_path, mako_dnd,
-    obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running, obs_window,
-    obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
-    record_action_with_demo_force, record_action_with_force, record_dir_ok, record_output_dir,
-    repair_offline_message, repair_portal, repair_session, repair_session_with_portal,
-    replay_action_with, resize_obs_window, resolve_capture_input, run_sibling, scene_action_with,
-    scene_sources, set_source_enabled, spawn_hud, state_dir, state_snapshot_status_offline,
-    state_snapshot_status_with, stream_action_with, toggle_input_mute, truncate_chars,
-    truthy_value, window_close, window_move, window_open, zoom_obs_font, Ws,
+    config_path, cover_action_with, current_scene_name, demo_dnd_apply, demo_dnd_enabled,
+    disk_free_gb, disk_low, dnd_backend, dnd_is_on, dnd_supported, env_nonempty, expand_tilde,
+    find_scene_source, grab_preview_png, hypr_env, hypr_json, ini_get, is_transport_error,
+    launcher_path, mako_dnd, obs_config_dir, obs_ok as ok, obs_pids, obs_req as req, obs_running,
+    obs_window, obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config,
+    parse_cover_mode, portal_status, record_action_with_demo_force, record_action_with_force,
+    record_dir_ok, record_output_dir, repair_offline_message, repair_portal, repair_session,
+    repair_session_with_portal, replay_action_with, resize_obs_window, resolve_capture_input,
+    run_sibling, scene_action_with, scene_sources, set_source_enabled, spawn_hud, state_dir,
+    state_snapshot_status_offline, state_snapshot_status_with, stream_action_with,
+    toggle_input_mute, truncate_chars, truthy_value, window_close, window_move, window_open,
+    zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -32,6 +33,26 @@ fn pretty(v: &Value) -> String {
 fn failed(ty: &str, r: &Value) {
     let st = r.get("requestStatus").cloned().unwrap_or(Value::Null);
     eprintln!("obs-ws: {ty} failed: {st}");
+}
+
+/// Parse `obs-ws cover [on|off|toggle|status] [--pause]`.
+fn parse_cover_cli(args: &[String]) -> Result<(String, bool), String> {
+    let mut mode: Option<String> = None;
+    let mut pause = false;
+    for a in args {
+        match a.as_str() {
+            "--pause" => pause = true,
+            other if other.starts_with('-') => return Err(format!("unknown cover flag {other}")),
+            other => {
+                if mode.is_some() {
+                    return Err(format!("unexpected cover argument {other:?}"));
+                }
+                mode = Some(other.to_string());
+            }
+        }
+    }
+    let mode = parse_cover_mode(mode.as_deref())?;
+    Ok((mode, pause))
 }
 
 fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
@@ -440,6 +461,27 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                     eprintln!("obs-ws: {e}");
                     Ok(1)
                 }
+            }
+        }
+        "cover" => {
+            let (mode, pause) = match parse_cover_cli(args.get(2..).unwrap_or(&[])) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("obs-ws: {e}");
+                    return Ok(2);
+                }
+            };
+            match cover_action_with(ws, &mode, pause) {
+                Ok(v) => {
+                    println!("{}", pretty(&v));
+                    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        Ok(0)
+                    } else {
+                        failed("cover", &v);
+                        Ok(1)
+                    }
+                }
+                Err(e) => Err(e),
             }
         }
         "req" => {
@@ -1159,7 +1201,7 @@ const MCP_PROTOCOL: &str = "2024-11-05";
 const MCP_SERVER_NAME: &str = "obs-rust-mcp";
 const MCP_SERVER_VERSION: &str = "0.2.0";
 
-const OBS_CTL_DESC: &str = "OBS control: status, audio, doctor, repair, record, pause, stream, replay, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
+const OBS_CTL_DESC: &str = "OBS control: status, audio, doctor, repair, record, pause, cover, stream, replay, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
 const OBS_HELP_DESC: &str = "Show terse obs_ctl usage and examples.";
 
 const OBS_HELP: &str = "\
@@ -1174,6 +1216,10 @@ ops:
                              args {demo:true} toggles mako DND + demo-dnd.active marker;
                              args {force:true} bypasses the <10 GiB low-disk guard)
   pause                      toggle record pause
+  cover [on|off|toggle|status] privacy cover: snapshot scene + audio mutes, switch to
+                             black Cover scene, mute all audio (recording keeps rolling;
+                             args {pause:true} also pauses an active recording); off/status
+                             restores the saved scene + exact mute states
   stream [start|stop|toggle|state] stream control (default state: outputActive,
                              outputReconnecting, outputTimecode, outputDuration,
                              outputCongestion, outputBytes, outputSkippedFrames, outputTotalFrames)
@@ -1199,6 +1245,9 @@ examples:
   {op:\"audio\"}
   {op:\"audio\", arg:\"Mic/Aux\", args:{muted:true}}
   {op:\"record\", arg:\"start\"}
+  {op:\"cover\", arg:\"toggle\"}
+  {op:\"cover\", arg:\"on\", args:{pause:true}}
+  {op:\"cover\", arg:\"status\"}
   {op:\"stream\", arg:\"state\"}
   {op:\"replay\", arg:\"save\"}
   {op:\"scene\", arg:\"Demo\"}
@@ -1305,6 +1354,7 @@ enum CtlOp {
     Repair,
     Record,
     Pause,
+    Cover,
     Stream,
     Replay,
     Scene,
@@ -1323,6 +1373,7 @@ fn ctl_op(op: &str) -> Option<CtlOp> {
         "repair" => Some(CtlOp::Repair),
         "record" => Some(CtlOp::Record),
         "pause" => Some(CtlOp::Pause),
+        "cover" => Some(CtlOp::Cover),
         "stream" => Some(CtlOp::Stream),
         "replay" => Some(CtlOp::Replay),
         "scene" => Some(CtlOp::Scene),
@@ -1424,7 +1475,7 @@ fn mcp_tools(full: bool) -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "stream", "replay", "scene", "chapter", "preview", "window", "clip", "apply_profile"]
+                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "cover", "stream", "replay", "scene", "chapter", "preview", "window", "clip", "apply_profile"]
                     },
                     "arg": {"type": "string"},
                     "args": {"type": "object"}
@@ -1698,6 +1749,18 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
         CtlOp::Pause => session
             .with_ws(|ws| record_action_with_demo_force(ws, "pause", false, false))
             .map(|v| v.to_string()),
+        CtlOp::Cover => {
+            let mode = arg_str(&sub, "action")
+                .or_else(|| arg_str(&sub, "mode"))
+                .or(arg)
+                .unwrap_or_else(|| "status".into());
+            let mode = mode.trim().to_string();
+            parse_cover_mode(Some(&mode))?;
+            let pause = arg_bool(&sub, "pause") || arg_bool(args, "pause");
+            session
+                .with_ws(|ws| cover_action_with(ws, &mode, pause))
+                .map(|v| v.to_string())
+        }
         CtlOp::Stream => {
             let mode = arg_str(&sub, "action")
                 .or_else(|| arg_str(&sub, "mode"))
@@ -1913,7 +1976,7 @@ fn mcp_main(full: bool) -> i32 {
 
 const USAGE: &str = "usage: obs-ws [info|list|settings [input]|props [input]|toggle-record|\n\
        start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|\n\
-       replay [start|stop|toggle|save|state|last]|scene [name]|sources [scene]|source-toggle <item_id> [--on|--off]|\n\
+       replay [start|stop|toggle|save|state|last]|cover [on|off|toggle|status] [--pause]|scene [name]|sources [scene]|source-toggle <item_id> [--on|--off]|\n\
        mute [input] [--on|--off]|req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]";
 
 fn main() {
@@ -1965,6 +2028,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_cli_arg_parsing() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_cover_cli(&s(&[])).unwrap(),
+            ("status".to_string(), false)
+        );
+        assert_eq!(
+            parse_cover_cli(&s(&["on"])).unwrap(),
+            ("on".to_string(), false)
+        );
+        assert_eq!(
+            parse_cover_cli(&s(&["toggle", "--pause"])).unwrap(),
+            ("toggle".to_string(), true)
+        );
+        assert_eq!(
+            parse_cover_cli(&s(&["--pause", "off"])).unwrap(),
+            ("off".to_string(), true)
+        );
+        assert_eq!(
+            parse_cover_cli(&s(&["status"])).unwrap(),
+            ("status".to_string(), false)
+        );
+        assert!(parse_cover_cli(&s(&["bogus"])).is_err());
+        assert!(parse_cover_cli(&s(&["on", "off"])).is_err());
+        assert!(parse_cover_cli(&s(&["--nope"])).is_err());
+        assert!(OBS_HELP.contains("cover"));
+    }
 
     #[test]
     fn ini_get_is_section_scoped() {
@@ -2082,7 +2174,11 @@ mod tests {
         }
         let ctl = &tools[0];
         let props = &ctl["inputSchema"]["properties"];
-        assert!(props["op"]["enum"].as_array().unwrap().len() == 14);
+        assert!(props["op"]["enum"].as_array().unwrap().len() == 15);
+        assert!(props["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cover")));
         assert!(props["op"]["enum"]
             .as_array()
             .unwrap()

@@ -41,7 +41,7 @@ By default `obs-ws mcp` exposes **only 2 tools** (~110 schema tokens total) over
 localhost obs-websocket session with single-line JSON responses:
 
 - `obs_ctl` — unified dispatcher: `{op, arg?, args?}` where `op` is one of
-  `status | audio | doctor | repair | record | pause | scene | chapter | preview | window | clip | apply_profile`.
+  `status | audio | doctor | repair | record | pause | cover | stream | replay | scene | chapter | preview | window | clip | apply_profile`.
   - `status` — JSON snapshot (reachable, record, stats, scene, capture, audio, disk).
   - `audio [name]` — list audio inputs + mute states (omit `arg`), or mute/unmute the named
     input with `args {muted:true|false}` (omit `muted` to toggle).
@@ -53,14 +53,19 @@ localhost obs-websocket session with single-line JSON responses:
     and focuses OBS. Offline, it still reconnects a stale portal before reporting OBS offline.
   - `record [start|stop|toggle]` (`args {demo:true}` arms notification DND with the
     recording via `omarchy-shell notifications setDnd on` → `makoctl` → `dunstctl`),
-    `pause` (errors on non-Advanced/MKV profiles), `scene [name]`, `chapter <label>`,
-    `preview [out.png]`.
+    `pause` (errors on non-Advanced/MKV profiles), `cover [on|off|toggle|status]`
+    (`args {pause:true}` also pauses an active recording; `on` snapshots the program scene +
+    every audio input's mute state to `<state_dir>/cover.state.json`, switches to the empty
+    `Cover` scene and mutes all audio; `off` restores scene + exact mute states; recording
+    keeps rolling while covered), `scene [name]`, `chapter <label>`, `preview [out.png]`.
   - `window` — `open | close | move | hud`, `size small|medium|large|full|+|-`,
     `zoom +|-|0|N` (live theme override — works while recording; only the legacy
     `--restart` fallback restarts OBS and is recording-guarded).
   - `clip <op> [path]` — `list | probe | remux | web | vertical | blur | sheet | autocut |
-    trim | bundle | captions` with args `{op, path?, region?, res?, start?, end?, web?,
-    vertical?, burn?, model?}` (`model` passes a `ggml-*.bin` path to `captions`).
+    trim | bundle | captions` with args `{op, path?, region?, boxes?, pick?, res?, start?,
+    end?, web?, vertical?, burn?, model?}` (`boxes` = repeatable `x:y:w:h[@start-end]` blur
+    boxes, `pick:true` = `slurp` region picker; `model` passes a `ggml-*.bin` path to
+    `captions`).
   - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc |
     x264-1080 | x264-1440` (default `x264-1080` = safe gameplay default on Strix Halo:
     `obs_x264` veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080; `x264-1440` = same x264
@@ -79,6 +84,9 @@ budget. Example 2-tool calls:
 {"name": "obs_ctl", "arguments": {"op": "doctor"}}
 {"name": "obs_ctl", "arguments": {"op": "audio", "arg": "Mic/Aux", "args": {"muted": true}}}
 {"name": "obs_ctl", "arguments": {"op": "window", "arg": "hud"}}
+{"name": "obs_ctl", "arguments": {"op": "cover", "arg": "toggle"}}
+{"name": "obs_ctl", "arguments": {"op": "cover", "arg": "status"}}
+{"name": "obs_ctl", "arguments": {"op": "clip", "args": {"op": "blur", "path": "clip.mkv", "boxes": ["10:20:300:400", "500:60:200:120@2-5"]}}}
 {"name": "obs_ctl", "arguments": {"op": "clip", "args": {"op": "bundle", "path": "clip.mkv", "vertical": true}}}
 {"name": "obs_ctl", "arguments": {"op": "clip", "args": {"op": "captions", "path": "clip.mkv", "burn": true}}}
 {"name": "obs_ctl", "arguments": {"op": "apply_profile", "args": {"preset": "vaapi-hevc", "dry_run": true}}}
@@ -247,9 +255,11 @@ Pre-flight (agent, read-only):
    OBS is running.
 5. **Privacy rule (non-negotiable):** never record a screen showing tokens, passwords, API
    keys, or customer data. Use a test profile / demo account, close secret windows and
-   tabs, or redact afterwards with `obs-clip blur <clip.mkv> x:y:w:h` (HUD `BLUR` drawer).
-   **Confirm with the owner before recording their screen** — if you cannot confirm, do not
-   record.
+   tabs, or redact afterwards with `obs-clip blur <clip.mkv> x:y:w:h` / repeatable `--box
+   x:y:w:h[@start-end]` (HUD `BLUR` drawer). If something sensitive pops up live, hit **F4**
+   (or `obs-ws cover toggle`, HUD **■ COVER**, `obs_ctl {op:"cover", arg:"toggle"}`) — see
+   §8. **Confirm with the owner before recording their screen** — if you cannot confirm, do
+   not record.
 
 Record → chapters → stop → probe → export:
 6. Optional scene/size: `obs_ctl {op:"scene", arg:"Demo"}`, `obs-size medium`.
@@ -264,3 +274,36 @@ Record → chapters → stop → probe → export:
 11. Export web: `obs-clip web <clip.mkv>` → 1080p H.264 MP4 for publishing, or
     `obs-clip bundle <clip.mkv>` → web MP4 + contact sheet + rebased `chapters.md`
     (`--vertical` for 9:16, `obs-clip captions <clip.mkv> [--burn]` for subtitles).
+
+### 8. Privacy cover panic (F4) + multi-box / timed blur
+
+Cover panic — hide the screen and audio instantly, then resume exactly where you were:
+1. **Trigger:** **F4** (global Hyprland bind → `obs-ws cover toggle`), HUD **■ COVER**
+   (amber **■ COVER ON** while active, shortcut `C`), `obs-ws cover toggle`, or
+   `obs_ctl {op:"cover", arg:"toggle"}`.
+2. **What ON does:** snapshots the current program scene + every audio input's mute state
+   into `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/cover.state.json` (no secrets:
+   scene name + input names/mute booleans only), ensures the **`Cover`** scene exists
+   (`CreateScene` when missing; empty scene = black), switches the program scene to `Cover`
+   and mutes every audio input. Recording **keeps rolling** — the sensitive moment is
+   black/silent in the clip; add `--pause` (`args {pause:true}`) only if you want the take
+   paused too.
+3. **Status:** `obs-ws cover status` / `obs_ctl {op:"cover", arg:"status"}` →
+   `{covered:true, scene:"Cover", muted:[...]}` or `{covered:false}`.
+4. **Trigger again / OFF:** restores the saved program scene and each input's **exact**
+   prior mute state (`GetCurrentProgramScene`/`SetCurrentProgramScene`,
+   `GetInputMute`/`SetInputMute`), then marks the state file `{covered:false, done:true}`.
+5. **Never** disable physical input devices (no `hl.device enabled=false` on mouse/keyboard)
+   in cover/test scripts — that locks the owner out.
+
+Post-hoc blur — multiple boxes and time windows:
+- `obs-clip blur <file> <x:y:w:h>` — legacy single positional box (still supported).
+- `obs-clip blur <file> --box 10:20:300:400 --box 500:60:200:120@2-5` — repeatable
+  `--box`; `@start-end` (seconds) adds `enable='between(t,start,end)'` to that overlay so
+  the blur only appears in that time window; boxes are compiled into one FFmpeg
+  `-filter_complex` (`split` → `crop`+`boxblur=16:2` per box → chained `overlay` →
+  `format=nv12,hwupload`). Thermal gate (`thermal_guard_c`) still applies.
+- `obs-clip blur <file> --pick` — runs `slurp -f "%x:%y:%w:%h"` on Hyprland to draw the box
+  interactively (clear error when `slurp` is missing or the pick is cancelled); can be
+  combined with `--box` flags.
+- MCP: `obs_ctl {op:"clip", args:{op:"blur", path, boxes:["x:y:w:h", "x:y:w:h@2-5"], pick:false}}`.

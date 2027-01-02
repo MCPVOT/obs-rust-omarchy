@@ -3216,6 +3216,411 @@ pub fn scene_action(scene: Option<&str>) -> Result<serde_json::Value, String> {
     scene_action_with(&mut ws, scene)
 }
 
+/* ---------------- privacy cover (panic scene + mute snapshot) ---------------- */
+
+/// Scene created/switched to while the privacy cover is active (empty scene = black).
+pub const COVER_SCENE: &str = "Cover";
+
+/// `${state_dir}/cover.state.json`.
+pub fn cover_state_path() -> PathBuf {
+    state_dir().join("cover.state.json")
+}
+
+/// `obs-ws cover` action: `on|off|toggle|status` (default `status`).
+pub fn parse_cover_mode(mode: Option<&str>) -> Result<String, String> {
+    let m = mode.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let m = if m.is_empty() {
+        "status".to_string()
+    } else {
+        m
+    };
+    match m.as_str() {
+        "on" | "off" | "toggle" | "status" => Ok(m),
+        other => Err(format!(
+            "unknown cover action {other:?} (use on|off|toggle|status)"
+        )),
+    }
+}
+
+/// Snapshot JSON for cover ON: current program scene + every audio input's
+/// mute state. Contains no secrets (scene and input names only).
+pub fn cover_snapshot(scene: &str, audio: &[serde_json::Value]) -> serde_json::Value {
+    let inputs: Vec<serde_json::Value> = audio
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str()).map(str::trim)?;
+            if name.is_empty() {
+                return None;
+            }
+            let muted = a.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
+            Some(serde_json::json!({"name": name, "muted": muted}))
+        })
+        .collect();
+    serde_json::json!({
+        "version": 1,
+        "covered": true,
+        "done": false,
+        "cover_scene": COVER_SCENE,
+        "saved_scene": scene.trim(),
+        "audio": inputs,
+    })
+}
+
+/// Read `cover.state.json` (`None` when missing or malformed).
+pub fn read_cover_state_in(path: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&raw).ok()
+}
+
+pub fn read_cover_state() -> Option<serde_json::Value> {
+    read_cover_state_in(&cover_state_path())
+}
+
+/// Write `cover.state.json`, creating the state dir when needed.
+pub fn write_cover_state_in(path: &Path, state: &serde_json::Value) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let body =
+        serde_json::to_string_pretty(state).map_err(|e| format!("encode cover state: {e}"))?;
+    std::fs::write(path, format!("{body}\n")).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Status JSON derived from the cover state file: covered →
+/// `{ok, covered:true, scene:"Cover", muted:[names]}`; otherwise `{ok, covered:false}`.
+pub fn cover_status_from_state(state: Option<&serde_json::Value>) -> serde_json::Value {
+    let covered = state
+        .and_then(|v| v.get("covered"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !covered {
+        return serde_json::json!({"ok": true, "covered": false});
+    }
+    let st = state.unwrap();
+    let scene = st
+        .get("cover_scene")
+        .and_then(|v| v.as_str())
+        .unwrap_or(COVER_SCENE);
+    let muted: Vec<String> = st
+        .get("audio")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({"ok": true, "covered": true, "scene": scene, "muted": muted})
+}
+
+type CoverReq<'a> = &'a mut dyn FnMut(&str, serde_json::Value) -> Result<serde_json::Value, String>;
+
+fn cover_scene_list(req: CoverReq) -> Result<(String, Vec<String>), String> {
+    let r = req("GetSceneList", serde_json::json!({}))?;
+    if !obs_ok(&r) {
+        return Err(format!("GetSceneList failed: {}", obs_request_status(&r)));
+    }
+    let current = r
+        .pointer("/responseData/currentProgramSceneName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let scenes = r
+        .pointer("/responseData/scenes")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    s.get("sceneName")
+                        .and_then(|n| n.as_str())
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((current, scenes))
+}
+
+fn cover_audio_snapshot(req: CoverReq) -> Result<Vec<serde_json::Value>, String> {
+    let list = req("GetInputList", serde_json::json!({}))?;
+    if !obs_ok(&list) {
+        return Err(format!(
+            "GetInputList failed: {}",
+            obs_request_status(&list)
+        ));
+    }
+    let mut out = Vec::new();
+    for (name, _kind) in audio_inputs_from_list(&list) {
+        let r = req("GetInputMute", serde_json::json!({"inputName": name}))?;
+        let muted = muted_from_response(&r)?;
+        out.push(serde_json::json!({"name": name, "muted": muted}));
+    }
+    Ok(out)
+}
+
+/// Optional `--pause`: pause an active recording, confirming `outputPaused`.
+/// Returns `false` when nothing is recording.
+fn cover_pause_recording(req: CoverReq) -> Result<bool, String> {
+    let st = req("GetRecordStatus", serde_json::json!({}))?;
+    if !obs_ok(&st) {
+        return Err(format!(
+            "GetRecordStatus failed: {}",
+            obs_request_status(&st)
+        ));
+    }
+    let active = st
+        .pointer("/responseData/outputActive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let paused = st
+        .pointer("/responseData/outputPaused")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !active {
+        return Ok(false);
+    }
+    if paused {
+        return Ok(true);
+    }
+    let r = req("ToggleRecordPause", serde_json::json!({}))?;
+    if !obs_ok(&r) {
+        return Err(format!(
+            "ToggleRecordPause failed: {}",
+            obs_request_status(&r)
+        ));
+    }
+    for _ in 0..3 {
+        let s = req("GetRecordStatus", serde_json::json!({}))?;
+        if s.pointer("/responseData/outputPaused")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Ok(false)
+}
+
+fn cover_on(req: CoverReq, state_path: &Path, pause: bool) -> Result<serde_json::Value, String> {
+    // Already covered: never overwrite the saved scene/mute snapshot with "Cover".
+    if let Some(st) = read_cover_state_in(state_path) {
+        if st.get("covered").and_then(|v| v.as_bool()) == Some(true) {
+            let mut out = cover_status_from_state(Some(&st));
+            if let Some(o) = out.as_object_mut() {
+                o.insert("already_covered".into(), serde_json::json!(true));
+                o.insert(
+                    "state_file".into(),
+                    serde_json::json!(state_path.display().to_string()),
+                );
+            }
+            return Ok(out);
+        }
+    }
+    let (current_scene, scenes) = cover_scene_list(&mut *req)?;
+    if current_scene.is_empty() {
+        return Err("no current program scene".into());
+    }
+    let audio = cover_audio_snapshot(&mut *req)?;
+    let state = cover_snapshot(&current_scene, &audio);
+    write_cover_state_in(state_path, &state)?;
+    let mut created = false;
+    if !scenes.iter().any(|s| s == COVER_SCENE) {
+        let r = req("CreateScene", serde_json::json!({"sceneName": COVER_SCENE}))?;
+        if !obs_ok(&r) {
+            return Err(format!("CreateScene failed: {}", obs_request_status(&r)));
+        }
+        created = true;
+    }
+    let r = req(
+        "SetCurrentProgramScene",
+        serde_json::json!({"sceneName": COVER_SCENE}),
+    )?;
+    if !obs_ok(&r) {
+        return Err(format!(
+            "SetCurrentProgramScene failed: {}",
+            obs_request_status(&r)
+        ));
+    }
+    let mut muted = Vec::new();
+    for a in &audio {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let r = req(
+            "SetInputMute",
+            serde_json::json!({"inputName": name, "inputMuted": true}),
+        )?;
+        if !obs_ok(&r) {
+            return Err(format!(
+                "SetInputMute {name} failed: {} (state saved; run `obs-ws cover off` to restore)",
+                obs_request_status(&r)
+            ));
+        }
+        muted.push(name.to_string());
+    }
+    let mut paused = false;
+    let mut pause_error: Option<String> = None;
+    if pause {
+        match cover_pause_recording(&mut *req) {
+            Ok(p) => paused = p,
+            Err(e) => pause_error = Some(e),
+        }
+    }
+    let mut out = serde_json::json!({
+        "ok": true,
+        "covered": true,
+        "scene": COVER_SCENE,
+        "muted": muted,
+        "saved_scene": current_scene,
+        "created_scene": created,
+        "paused": paused,
+        "state_file": state_path.display().to_string(),
+    });
+    if let Some(e) = pause_error {
+        out["pause_error"] = serde_json::json!(e);
+    }
+    Ok(out)
+}
+
+fn cover_off(req: CoverReq, state_path: &Path) -> Result<serde_json::Value, String> {
+    let Some(state) = read_cover_state_in(state_path) else {
+        return Ok(serde_json::json!({"ok": true, "covered": false, "noop": true}));
+    };
+    if state.get("covered").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(serde_json::json!({"ok": true, "covered": false, "noop": true}));
+    }
+    let saved_scene = state
+        .get("saved_scene")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let saved_audio: Vec<(String, bool)> = state
+        .get("audio")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| {
+                    let name = i.get("name").and_then(|n| n.as_str())?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let muted = i.get("muted").and_then(|m| m.as_bool()).unwrap_or(false);
+                    Some((name.to_string(), muted))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut restored_scene: Option<String> = None;
+    if !saved_scene.is_empty() && saved_scene != COVER_SCENE {
+        let r = req(
+            "SetCurrentProgramScene",
+            serde_json::json!({"sceneName": saved_scene}),
+        )?;
+        if !obs_ok(&r) {
+            return Err(format!(
+                "SetCurrentProgramScene {saved_scene} failed: {} (cover state kept; retry `obs-ws cover off`)",
+                obs_request_status(&r)
+            ));
+        }
+        restored_scene = Some(saved_scene);
+    }
+    let mut restored_audio = Vec::new();
+    let mut warnings = Vec::new();
+    for (name, muted) in &saved_audio {
+        let r = req(
+            "SetInputMute",
+            serde_json::json!({"inputName": name, "inputMuted": muted}),
+        )?;
+        if obs_ok(&r) {
+            restored_audio.push(serde_json::json!({"name": name, "muted": muted}));
+        } else {
+            warnings.push(format!("SetInputMute {name}: {}", obs_request_status(&r)));
+        }
+    }
+    // Mark the snapshot done (covered:false, done:true) instead of deleting it.
+    let mut done = state.clone();
+    if let Some(o) = done.as_object_mut() {
+        o.insert("covered".into(), serde_json::json!(false));
+        o.insert("done".into(), serde_json::json!(true));
+        o.insert("restored_scene".into(), serde_json::json!(restored_scene));
+        o.insert("restored_audio".into(), serde_json::json!(restored_audio));
+    }
+    if let Err(e) = write_cover_state_in(state_path, &done) {
+        warnings.push(e);
+    }
+    let mut out = serde_json::json!({
+        "ok": true,
+        "covered": false,
+        "restored_scene": restored_scene,
+        "restored_muted": restored_audio,
+        "state_file": state_path.display().to_string(),
+    });
+    if !warnings.is_empty() {
+        out["warnings"] = serde_json::json!(warnings);
+    }
+    Ok(out)
+}
+
+/// Core cover state machine with an injectable request function (unit-tested
+/// with mocked obs-websocket replies).
+pub fn cover_action_mock(
+    mode: &str,
+    pause: bool,
+    state_path: &Path,
+    req: CoverReq,
+) -> Result<serde_json::Value, String> {
+    let m = parse_cover_mode(Some(mode))?;
+    let covered = read_cover_state_in(state_path)
+        .and_then(|v| v.get("covered").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+    match m.as_str() {
+        "status" => Ok(cover_status_from_state(
+            read_cover_state_in(state_path).as_ref(),
+        )),
+        "on" => cover_on(req, state_path, pause),
+        "off" => cover_off(req, state_path),
+        "toggle" => {
+            if covered {
+                let mut out = cover_off(req, state_path)?;
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("action".into(), serde_json::json!("off"));
+                }
+                Ok(out)
+            } else {
+                let mut out = cover_on(req, state_path, pause)?;
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("action".into(), serde_json::json!("on"));
+                }
+                Ok(out)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Run a cover action against a live obs-websocket session.
+pub fn cover_action_with(
+    ws: &mut Ws,
+    mode: &str,
+    pause: bool,
+) -> Result<serde_json::Value, String> {
+    cover_action_with_path(ws, mode, pause, &cover_state_path())
+}
+
+pub fn cover_action_with_path(
+    ws: &mut Ws,
+    mode: &str,
+    pause: bool,
+    state_path: &Path,
+) -> Result<serde_json::Value, String> {
+    let mut req = |ty: &str, data: serde_json::Value| obs_req(ws, ty, data);
+    cover_action_mock(mode, pause, state_path, &mut req)
+}
+
 /* ---------------- scene item sources (per-scene visibility) ---------------- */
 
 /// Parse a `GetSceneItemList` response into `[{id, name, enabled}]`
@@ -4826,12 +5231,29 @@ pub fn clip_action_args(v: &serde_json::Value) -> Result<Vec<String>, String> {
     }
     match op.as_str() {
         "blur" => {
+            let mut had = false;
+            if let Some(arr) = v.get("boxes").and_then(|x| x.as_array()) {
+                for b in arr {
+                    let s = b.as_str().map(str::trim).unwrap_or("");
+                    if !s.is_empty() {
+                        args.push("--box".into());
+                        args.push(s.to_string());
+                        had = true;
+                    }
+                }
+            }
+            if json_bool(v, "pick") {
+                args.push("--pick".into());
+                had = true;
+            }
             let region = json_string(v, "region").unwrap_or_default();
             let region = region.trim().to_string();
-            if region.is_empty() {
-                return Err("clip blur requires `region` (x:y:w:h)".into());
+            if !had && region.is_empty() {
+                return Err("clip blur requires `region` (x:y:w:h), `boxes`, or `pick`".into());
             }
-            args.push(region);
+            if !region.is_empty() {
+                args.push(region);
+            }
         }
         "web" => {
             if let Some(res) = json_string(v, "res")
@@ -7948,5 +8370,308 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         .unwrap_err();
         assert!(err.contains("positive"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_mode_parsing_defaults_to_status() {
+        assert_eq!(parse_cover_mode(None).unwrap(), "status");
+        assert_eq!(parse_cover_mode(Some("")).unwrap(), "status");
+        assert_eq!(parse_cover_mode(Some(" ON ")).unwrap(), "on");
+        assert_eq!(parse_cover_mode(Some("off")).unwrap(), "off");
+        assert_eq!(parse_cover_mode(Some("toggle")).unwrap(), "toggle");
+        assert_eq!(parse_cover_mode(Some("status")).unwrap(), "status");
+        assert!(parse_cover_mode(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn cover_snapshot_and_state_round_trip() {
+        let audio = vec![
+            serde_json::json!({"name":"Mic/Aux","kind":"pulse_default_input_capture","muted":false}),
+            serde_json::json!({"name":"Desktop Audio","kind":"pulse_output_capture","muted":true}),
+            serde_json::json!({"name":"  ","kind":"alsa_input_capture","muted":false}),
+        ];
+        let snap = cover_snapshot(" Game ", &audio);
+        assert_eq!(snap["version"], 1);
+        assert_eq!(snap["covered"], true);
+        assert_eq!(snap["done"], false);
+        assert_eq!(snap["cover_scene"], "Cover");
+        assert_eq!(snap["saved_scene"], "Game");
+        assert_eq!(
+            snap["audio"],
+            serde_json::json!([
+                {"name":"Mic/Aux","muted":false},
+                {"name":"Desktop Audio","muted":true}
+            ])
+        );
+        // No secret-looking keys are stored: exactly the documented six fields.
+        let obj = snap.as_object().unwrap();
+        assert_eq!(obj.len(), 6);
+        for key in [
+            "version",
+            "covered",
+            "done",
+            "cover_scene",
+            "saved_scene",
+            "audio",
+        ] {
+            assert!(obj.contains_key(key), "missing {key}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("obs-cover-test-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cover.state.json");
+        write_cover_state_in(&path, &snap).unwrap();
+        let back = read_cover_state_in(&path).unwrap();
+        assert_eq!(back, snap);
+        assert_eq!(
+            cover_status_from_state(Some(&back)),
+            serde_json::json!({
+                "ok": true, "covered": true, "scene": "Cover",
+                "muted": ["Mic/Aux", "Desktop Audio"]
+            })
+        );
+
+        // Done state (off) -> covered:false.
+        let mut done = back.clone();
+        done["covered"] = serde_json::json!(false);
+        done["done"] = serde_json::json!(true);
+        write_cover_state_in(&path, &done).unwrap();
+        assert_eq!(
+            cover_status_from_state(read_cover_state_in(&path).as_ref()),
+            serde_json::json!({"ok": true, "covered": false})
+        );
+        assert_eq!(
+            cover_status_from_state(None),
+            serde_json::json!({"ok": true, "covered": false})
+        );
+
+        // Malformed state file is treated as "not covered", never guessed.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_cover_state_in(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cover_mock_req<'a>(
+        log: &'a mut Vec<(String, serde_json::Value)>,
+        scenes: Vec<String>,
+        current: String,
+        recording: bool,
+    ) -> impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, String> + 'a {
+        let mut paused_flag = false;
+        move |ty: &str, data: serde_json::Value| {
+            log.push((ty.to_string(), data.clone()));
+            let ok = serde_json::json!({"requestStatus": {"result": true, "code": 100}});
+            match ty {
+                "GetSceneList" => Ok(serde_json::json!({
+                    "requestStatus": {"result": true, "code": 100},
+                    "responseData": {
+                        "currentProgramSceneName": current,
+                        "scenes": scenes.iter().map(|s| serde_json::json!({"sceneName": s})).collect::<Vec<_>>()
+                    }
+                })),
+                "GetInputList" => Ok(serde_json::json!({
+                    "requestStatus": {"result": true, "code": 100},
+                    "responseData": {"inputs": [
+                        {"inputName": "Mic/Aux", "inputKind": "pulse_default_input_capture"},
+                        {"inputName": "Desktop Audio", "inputKind": "pulse_output_capture"},
+                        {"inputName": "Display Capture", "inputKind": "pipewire-screen-capture-source"},
+                    ]}
+                })),
+                "GetInputMute" => {
+                    let name = data.get("inputName").and_then(|v| v.as_str()).unwrap_or("");
+                    Ok(serde_json::json!({
+                        "requestStatus": {"result": true, "code": 100},
+                        "responseData": {"inputMuted": name == "Desktop Audio"}
+                    }))
+                }
+                "GetRecordStatus" => Ok(serde_json::json!({
+                    "requestStatus": {"result": true, "code": 100},
+                    "responseData": {"outputActive": recording, "outputPaused": paused_flag}
+                })),
+                "ToggleRecordPause" => {
+                    paused_flag = true;
+                    Ok(ok)
+                }
+                "CreateScene" | "SetCurrentProgramScene" | "SetInputMute" => Ok(ok),
+                other => Err(format!("unexpected mock request {other}")),
+            }
+        }
+    }
+
+    #[test]
+    fn cover_on_off_flow_with_mocked_replies() {
+        let dir = std::env::temp_dir().join(format!("obs-cover-test-onoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cover.state.json");
+
+        let mut log = Vec::new();
+        let mut req = cover_mock_req(
+            &mut log,
+            vec!["Game".into(), "Demo".into()],
+            "Game".into(),
+            false,
+        );
+        let on = cover_action_mock("on", false, &path, &mut req).unwrap();
+        assert_eq!(on["ok"], true);
+        assert_eq!(on["covered"], true);
+        assert_eq!(on["scene"], "Cover");
+        assert_eq!(on["saved_scene"], "Game");
+        assert_eq!(on["created_scene"], true);
+        assert_eq!(on["paused"], false);
+        assert_eq!(on["muted"], serde_json::json!(["Mic/Aux", "Desktop Audio"]));
+        drop(req);
+        let types: Vec<&str> = log.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "GetSceneList",
+                "GetInputList",
+                "GetInputMute",
+                "GetInputMute",
+                "CreateScene",
+                "SetCurrentProgramScene",
+                "SetInputMute",
+                "SetInputMute"
+            ]
+        );
+        assert_eq!(log[4].1["sceneName"], "Cover");
+        assert_eq!(log[5].1["sceneName"], "Cover");
+        assert_eq!(
+            log[6].1,
+            serde_json::json!({"inputName": "Mic/Aux", "inputMuted": true})
+        );
+        assert_eq!(
+            log[7].1,
+            serde_json::json!({"inputName": "Desktop Audio", "inputMuted": true})
+        );
+
+        let saved = read_cover_state_in(&path).unwrap();
+        assert_eq!(saved["covered"], true);
+        assert_eq!(saved["saved_scene"], "Game");
+        assert_eq!(
+            saved["audio"],
+            serde_json::json!([
+                {"name": "Mic/Aux", "muted": false},
+                {"name": "Desktop Audio", "muted": true}
+            ])
+        );
+
+        // status reads the state file only (mock must not be called).
+        let mut never = |_: &str, _: serde_json::Value| -> Result<serde_json::Value, String> {
+            Err("status must not query OBS".into())
+        };
+        assert_eq!(
+            cover_action_mock("status", false, &path, &mut never).unwrap(),
+            serde_json::json!({
+                "ok": true, "covered": true, "scene": "Cover",
+                "muted": ["Mic/Aux", "Desktop Audio"]
+            })
+        );
+        // ON again is idempotent and never overwrites the saved scene with "Cover".
+        let again = cover_action_mock("on", false, &path, &mut never).unwrap();
+        assert_eq!(again["already_covered"], true);
+        assert_eq!(again["covered"], true);
+        assert_eq!(read_cover_state_in(&path).unwrap()["saved_scene"], "Game");
+
+        // OFF restores the saved scene + exact per-input mute states.
+        let mut log2 = Vec::new();
+        let mut req2 = cover_mock_req(
+            &mut log2,
+            vec!["Game".into(), "Demo".into(), "Cover".into()],
+            "Cover".into(),
+            false,
+        );
+        let off = cover_action_mock("off", false, &path, &mut req2).unwrap();
+        assert_eq!(off["covered"], false);
+        assert_eq!(off["restored_scene"], "Game");
+        assert_eq!(
+            off["restored_muted"],
+            serde_json::json!([
+                {"name": "Mic/Aux", "muted": false},
+                {"name": "Desktop Audio", "muted": true}
+            ])
+        );
+        drop(req2);
+        let types2: Vec<&str> = log2.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            types2,
+            vec!["SetCurrentProgramScene", "SetInputMute", "SetInputMute"]
+        );
+        assert_eq!(log2[0].1["sceneName"], "Game");
+        assert_eq!(
+            log2[1].1,
+            serde_json::json!({"inputName": "Mic/Aux", "inputMuted": false})
+        );
+        assert_eq!(
+            log2[2].1,
+            serde_json::json!({"inputName": "Desktop Audio", "inputMuted": true})
+        );
+
+        let done = read_cover_state_in(&path).unwrap();
+        assert_eq!(done["covered"], false);
+        assert_eq!(done["done"], true);
+        assert_eq!(done["restored_scene"], "Game");
+        assert_eq!(
+            cover_action_mock("status", false, &path, &mut never).unwrap(),
+            serde_json::json!({"ok": true, "covered": false})
+        );
+        let noop = cover_action_mock("off", false, &path, &mut never).unwrap();
+        assert_eq!(noop["noop"], true);
+        assert_eq!(noop["covered"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_reuses_existing_scene_toggles_and_optional_pause() {
+        let dir = std::env::temp_dir().join(format!("obs-cover-test-tog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cover.state.json");
+
+        let mut log = Vec::new();
+        let mut req = cover_mock_req(
+            &mut log,
+            vec!["Game".into(), "Cover".into()],
+            "Game".into(),
+            true,
+        );
+        let on = cover_action_mock("toggle", true, &path, &mut req).unwrap();
+        assert_eq!(on["action"], "on");
+        assert_eq!(on["covered"], true);
+        assert_eq!(on["created_scene"], false);
+        assert_eq!(on["paused"], true);
+        drop(req);
+        let types: Vec<&str> = log.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(!types.contains(&"CreateScene"), "{types:?}");
+        assert!(types.contains(&"ToggleRecordPause"));
+        assert!(types.contains(&"GetRecordStatus"));
+
+        let mut log2 = Vec::new();
+        let mut req2 = cover_mock_req(
+            &mut log2,
+            vec!["Game".into(), "Cover".into()],
+            "Cover".into(),
+            true,
+        );
+        let off = cover_action_mock("toggle", false, &path, &mut req2).unwrap();
+        assert_eq!(off["action"], "off");
+        assert_eq!(off["covered"], false);
+        assert_eq!(off["restored_scene"], "Game");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_pause_skips_when_not_recording() {
+        let dir = std::env::temp_dir().join(format!("obs-cover-test-nop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cover.state.json");
+        let mut log = Vec::new();
+        let mut req = cover_mock_req(&mut log, vec!["Game".into()], "Game".into(), false);
+        let on = cover_action_mock("on", true, &path, &mut req).unwrap();
+        assert_eq!(on["paused"], false);
+        drop(req);
+        let types: Vec<&str> = log.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(types.contains(&"GetRecordStatus"));
+        assert!(!types.contains(&"ToggleRecordPause"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

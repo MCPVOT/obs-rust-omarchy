@@ -255,3 +255,34 @@
   node `--check` and the CI forbidden-token guards.
 - Do NOT use the old `wait_with_output` pattern for `wl-copy`, and never disable input
   devices in demo/test scripts (use the uinput FIFO pointer or none).
+
+## Wave 24 notes (privacy Cover Panic + timed multi-box blur, 2027-01-02 live check)
+
+- **Cover panic state lives in `<state_dir>/cover.state.json`** — `obs-ws cover on` writes
+  `{version, covered:true, done:false, cover_scene:"Cover", saved_scene, audio:[{name,muted}]}`
+  BEFORE `CreateScene`/`SetCurrentProgramScene`/`SetInputMute`; `off` rewrites it
+  `{covered:false, done:true, restored_scene, restored_audio}` (not deleted). `status`/`toggle`
+  read only the file (no OBS query), so a stale `covered:true` after a crash still lets
+  `cover off` restore the saved scene + mutes. Calling `cover on` while already covered is
+  idempotent and never overwrites `saved_scene` with `"Cover"`. Empty `Cover` scene renders
+  black; `CreateScene` is only called when `GetSceneList` lacks it (live second ON reports
+  `created_scene:false`). Live baseline `Scene` + Desktop Audio unmuted/Mic/Aux muted restored
+  exactly; `--pause` only pauses when `GetRecordStatus.outputActive` is true (idle → `paused:false`).
+- **F4 global cover bind** — `hypr/obs.lua` + live `~/.config/hypr/bindings.lua` bind
+  `o.bind("F4", "OBS Rust: privacy cover toggle (global)", "obs-ws cover toggle")` next to
+  F1–F3; `hyprctl reload` + `hyprctl binds -j` shows F4. Remember `HYPRLAND_INSTANCE_SIGNATURE`
+  is not exported in unattended shells: set it from `/run/user/1000/hypr/*` before `hyprctl`.
+- **MCP budget stays small** — adding `cover` to `obs_ctl`'s enum + description brings
+  `tools/list` to 661 bytes (budget < 900; 2 tools, enum len 15 — update the test when ops change).
+- **Blur filtergraph labels** — single untimed box keeps the exact legacy string
+  `[0:v]split=2[base][tmp];...overlay=x:y,format=nv12,hwupload[v]`; multiple/timed boxes use
+  `[0:v]split=N+1[base][t0]..[tN];[t0]crop...,boxblur=16:2[b0];...[base][b0]overlay=x:y[v0];[v0][b1]overlay=x:y:enable='between(t,s,e)'[v1];...;[vN]format=nv12,hwupload[v]`.
+  FFmpeg `enable` needs the single-quoted expression as one argv item (`-filter_complex` arg),
+  which `Command` passes literally; keep `@start-end` start < end (reject equals/negative).
+  `--pick` shells `slurp -f "%x:%y:%w:%h"`; missing binary → `slurp not found at ...`; cancelled
+  pick → `slurp cancelled or failed: no region selected`. Live synthetic 3 s 640×360 clip:
+  2 boxes (one timed) 585 809 B; positional form 584 820 B; both h264+aac 3.0 s; deleted after.
+- **HUD COVER** — `studio/index.html` has `#btnCover` (amber `warn active` + `■ COVER ON` when
+  `get_state.covered` is true), `toggleCover()` sends `{action:"cover", mode:"toggle"}`, and
+  `C` toggles when not typing. `get_state` attaches `covered` + `cover` from the state file
+  even when OBS is offline. Do not add `#fff`/pink/purple or `fetch(` to the HUD — CI guards.

@@ -108,11 +108,35 @@ obs-open && obs-ws doctor
 | SUPER+ALT+= / - / 0 | bigger / smaller / reset UI text (`obs-zoom` — live theme override: instant, works while recording; `--restart` falls back to FontScale + OBS restart) |
 | **F1 / F2** | **global start / stop recording** — Hyprland binds (`obs-ws start-record` / `obs-ws stop-record`); they fire with **any** window focused (fullscreen games included) and the game never sees F1/F2 |
 | **F3** | **global replay save** — Hyprland bind (`obs-ws replay save`), saves the replay buffer and pops a filename-only toast; works with any window focused |
+| **F4** | **global privacy cover toggle** — Hyprland bind (`obs-ws cover toggle`): black `Cover` scene + mute all audio, press again to restore the scene and every input's exact mute state |
 | SUPER + drag | move (left) / resize (right) the floating window |
 
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,
-`1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the
-contact-sheet lightbox.
+`C` privacy cover toggle, `1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD
+zoom, `Esc` closes the contact-sheet lightbox.
+
+## Privacy workflow — cover panic + blur
+
+- **Panic cover (live, recording keeps rolling):** press **F4** (or `obs-ws cover toggle`,
+  HUD **■ COVER**, `C`, `obs_ctl {op:"cover", arg:"toggle"}`). `cover on` snapshots the
+  current program scene and every audio input's mute state into
+  `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/cover.state.json` (scene + input
+  names/mute flags only, no secrets), switches to an empty **`Cover`** scene (created with
+  `CreateScene` if missing — an empty scene renders black) and mutes all audio inputs.
+  `cover off` restores the saved scene and each input's exact mute state, then marks the
+  state file `{covered:false, done:true}`. `cover status` prints
+  `{covered:true, scene:"Cover", muted:[...]}` or `{covered:false}`. The recording is **not**
+  stopped while covered — that is the point: the sensitive moment is black/silent in the
+  clip. Add `--pause` (`args {pause:true}`) to also pause an active recording.
+- **Check before sharing:** `obs-ws cover status`; the HUD button shows **■ COVER ON** (amber)
+  while covered.
+- **Post-hoc blur:** `obs-clip blur <file> [<x:y:w:h>] [--box x:y:w:h[@start-end]]... [--pick]`
+  — repeatable `--box` boxes (multiple regions) with optional `@start-end` seconds compiled
+  into the FFmpeg filtergraph (`overlay` + `enable='between(t,s,e)'`); the old positional
+  `blur <file> <x:y:w:h>` form still works; `--pick` runs `slurp -f "%x:%y:%w:%h"` to draw
+  the region on Hyprland (clear error when slurp is missing); thermal guard applies.
+- **Rule:** never record a screen showing tokens, passwords or customer data — use a demo
+  account, close secret windows, cover with F4 or blur afterwards.
 
 ## Screenshots
 
@@ -215,10 +239,14 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
     At launch it appends `--startreplaybuffer` when the active profile has `RecRB=true` and
     `[replay] auto_start = true` (default in `config.example.toml`; `--print` shows the args)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
-    `start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|`
-    `replay [start|stop|toggle|save|state|last]|scene [name]|mute [input] [--on|--off]|`
-    `req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]`
-    (`doctor` is a read-only redacted JSON probe including stale-portal detection; `repair`
+    `start-record|stop-record|chapter <label>|pause|cover [on|off|toggle|status] [--pause]|`
+    `stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene [name]|`
+    `mute [input] [--on|--off]|req <Type> [json]|doctor|selftest|repair|preview [out.png]|`
+    `mcp [--full]`
+    (`cover` = privacy panic: snapshots the program scene + every audio input's mute state to
+    `<state_dir>/cover.state.json`, switches to the black `Cover` scene and mutes all audio;
+    `off` restores the scene + exact mute states; recording keeps rolling unless `--pause`;
+    `doctor` is a read-only redacted JSON probe including stale-portal detection; `repair`
     restarts only a stale portal, fits canvas `OBS_BOUNDS_SCALE_INNER`, opens the picker +
     focuses OBS, and reconnects a stale portal before reporting OBS offline; `mute` lists
     audio inputs with mute states or toggles/mutes one input; `selftest` prints a JSON
@@ -240,9 +268,11 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
     rebased `chapters.md`, hardware-agnostic local whisper.cpp captions, instant share exports:
     `gif <file> [--fps 15 --width 960 --start S --end E]` (2-pass palettegen/paletteuse),
     `web <file> --max-mb <N>` (size-capped bitrate `((N*8192*0.92)/secs) - 192` kbps from
-    ffprobe duration), `--copy` (explicit `wl-copy -t text/uri-list` of the output path), and
+    ffprobe duration), `--copy` (explicit `wl-copy -t text/uri-list` of the output path),
     `replay-quick [--last 20 --max-mb 8 --copy]` (replay save → trim last N s → size-capped
-    MP4 → clipboard, prints the final path)
+    MP4 → clipboard, prints the final path), and `blur <file> [<x:y:w:h>] [--box
+    x:y:w:h[@start-end]]... [--pick]` (repeatable multi-box + timed `enable='between(t,s,e)'`
+    filtergraph; positional form kept; `--pick` = `slurp -f "%x:%y:%w:%h"` interactive box)
   - `obs-rec` (`--demo` / `[demo] dnd_on_record` makoctl DND, writes
     `<state_dir>/obs-rec.state`, finalizes `<stem>.chapters.json` from the live
     `active-chapters.json` sidecar on stop), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`,
@@ -266,7 +296,9 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
   show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
   `get_state.clip_progress` for MCP-started clips), 1-click **SAVE REPLAY** next to RECORD
   (calls the replay save path; disabled with a clear hint when the replay buffer is off),
-  `get_state` stream/replay state (`stream.outputActive`, `replay.outputActive` from
+  **■ COVER** privacy toggle next to SAVE REPLAY (amber **■ COVER ON** while the cover scene +
+  audio mutes are active; calls `run_action {action:"cover", mode:"toggle"}`; `get_state`
+  exposes `covered` + `cover`), 1-click **TRIM** / **BLUR** drawers, `get_state` stream/replay state (`stream.outputActive`, `replay.outputActive` from
   `GetReplayBufferStatus`), `OPEN FOLDER`, whisper readiness pill,
   live OBS text-scale zoom (theme override, works while recording — no guard/restart) and
   keyboard shortcuts.

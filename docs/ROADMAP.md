@@ -117,6 +117,25 @@
   x264-1080 take (`duration_ms: 9449`, `0/793` skipped, `0.0%` render lag, Tctl 41.375 °C;
   all GetStats fields present). HUD last-output bar adds **COPY FILE** (`copy_path`, confined
   `wl-copy` text/uri-list, explicit only). Tests: 178 cli / 36 studio-app.
+- **Privacy Cover Panic + timed multi-box blur (Wave 24)**: `obs-ws cover [on|off|toggle|status]`
+  (+ `--pause`) snapshots the current program scene and every audio input's mute state into
+  `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/cover.state.json` (no secrets), creates
+  the empty **`Cover`** scene when missing (`CreateScene`), switches to it and mutes all
+  audio inputs; `off` restores the saved scene + exact per-input mute states and marks the
+  state file `{covered:false, done:true}`. Recording keeps rolling while covered (documented;
+  `--pause` optionally pauses an active take). Wired through the 2-tool MCP `obs_ctl` (`cover`
+  op; `tools/list` 661 bytes < 900) and the HUD (**■ COVER** button showing amber **■ COVER ON**,
+  `C` shortcut, `get_state.covered`/`get_state.cover`, `run_action {action:"cover"}`). Global
+  Hyprland **F4** = `obs-ws cover toggle` in `hypr/obs.lua` + live `~/.config/hypr/bindings.lua`
+  (verified with `hyprctl binds -j`). `obs-clip blur` upgraded: repeatable `--box
+  x:y:w:h[@start-end]` compiled into one `-filter_complex` (chained `overlay` +
+  `enable='between(t,s,e)'`), legacy positional form kept, `--pick` = `slurp -f "%x:%y:%w:%h"`
+  (clear error when missing); thermal gate unchanged. Live check: OBS baseline scene `Scene`,
+  Desktop Audio unmuted / Mic/Aux muted → `cover on` (created `Cover`, scene `Cover`, both
+  muted, state JSON written) → `cover off` (scene `Scene`, Desktop Audio unmuted, Mic/Aux
+  muted, state `{covered:false, done:true}`) → toggle on/off same; OBS closed after. Live blur
+  on synthetic 3 s 640×360 clip with 2 boxes (one `@1-2`) → 585 809 B h264+aac MP4, positional
+  form → 584 820 B; outputs/clips deleted. Tests: 189 cli / 38 studio-app.
 - **Bar widget state sync on every record surface**: `record_action_with` is the single
   `obs-rec.state` write point for `obs-rec`, `obs-ws start-record`/`stop-record`, the HUD
   `record` toggle and MCP `obs_ctl record` (CLI/MCP/HUD all sync the Omarchy indicator);

@@ -27,15 +27,17 @@ use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
     apply_profile, attach_status_telemetry, audio_inputs, base64, base64_encode,
     chapter_action_with, clip_action_args, confine_to_videos_dir, copy_to_clipboard,
-    current_scene_name, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported,
-    find_scene_source, grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req,
-    open_capture_properties, open_videos_folder, parse_max_minutes, parse_replay_mode,
-    portal_status, profile_encoder_telemetry, profile_preset_telemetry, record_action_with_force,
-    record_dir_ok_in, record_output_dir, remaining_auto_stop_s, repair_offline_message,
-    repair_portal, repair_session_with_portal, replay_action_with, resize_obs_window, run_sibling,
-    scene_action_with, scene_sources, set_source_enabled, spawn_detached, state_snapshot_offline,
-    state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value, videos_dir, whisper_ready,
-    window_close, window_move, window_open, xdg_open_bin, xdg_open_command, zoom_obs_font, WsPool,
+    cover_action_with, cover_status_from_state, current_scene_name, demo_dnd_apply,
+    demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported, find_scene_source, grab_preview_png,
+    is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties, open_videos_folder,
+    parse_cover_mode, parse_max_minutes, parse_replay_mode, portal_status,
+    profile_encoder_telemetry, profile_preset_telemetry, read_cover_state,
+    record_action_with_force, record_dir_ok_in, record_output_dir, remaining_auto_stop_s,
+    repair_offline_message, repair_portal, repair_session_with_portal, replay_action_with,
+    resize_obs_window, run_sibling, scene_action_with, scene_sources, set_source_enabled,
+    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
+    truthy_value, videos_dir, whisper_ready, window_close, window_move, window_open, xdg_open_bin,
+    xdg_open_command, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -439,6 +441,41 @@ fn with_hud_dnd_and_record(
     snapshot
 }
 
+/// Attach privacy-cover telemetry to `get_state`: `covered` bool + `cover`
+/// status object from the state dir snapshot (`{ok, covered, scene?, muted?}`).
+fn with_cover_state(mut snapshot: Value, cover: Value) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        let covered = cover
+            .get("covered")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        obj.insert("covered".into(), json!(covered));
+        obj.insert("cover".into(), cover);
+    }
+    snapshot
+}
+
+fn cover_detail(v: &Value) -> String {
+    if let Some(d) = explicit_detail(v) {
+        return d;
+    }
+    let covered = v.get("covered").and_then(|x| x.as_bool()).unwrap_or(false);
+    if covered {
+        let n = v
+            .get("muted")
+            .and_then(|x| x.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        let scene = value_str(v, "scene").unwrap_or("Cover");
+        format!("Cover on ({scene}, {n} input(s) muted)")
+    } else {
+        match value_str(v, "restored_scene") {
+            Some(scene) => format!("Cover off (restored {scene})"),
+            None => "Cover off".into(),
+        }
+    }
+}
+
 /// Watcher thread body: 1 s ticks while this exact deadline stays armed and
 /// recording stays active. On expiry it stops recording, syncs `obs-rec.state`
 /// (via the shared record action) and `demo-dnd.active`, then clears the
@@ -552,6 +589,8 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
             tel.record_dir,
             tel.record_dir_ok,
         );
+        let cover = cover_status_from_state(read_cover_state().as_ref());
+        let out = with_cover_state(out, cover);
         let out = attach_profile_preset(out, &tel.profile_preset);
         Ok(attach_clip_progress(out, clip_progress_now(&state)))
     })
@@ -996,6 +1035,7 @@ fn action_detail(action: &str, payload: &Value, v: &Value) -> String {
     match action {
         "record" => record_detail(&s("mode"), v),
         "replay" => replay_detail(&s("mode"), v),
+        "cover" => cover_detail(v),
         "scene" => scene_detail(&s("name"), v),
         "chapter" => chapter_detail(&s("label"), v),
         "mute" => mute_detail(&s("input"), v),
@@ -1188,6 +1228,20 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
             Ok((was_paused, val)) => ok_outcome(val, |val| pause_detail(was_paused, val)),
             Err(e) => ActionOutcome::Failed(e),
         },
+        "cover" => {
+            let raw = s("mode")
+                .or_else(|| s("arg"))
+                .unwrap_or_else(|| "toggle".into());
+            let mode = match parse_cover_mode(Some(&raw)) {
+                Ok(m) => m,
+                Err(e) => return ActionOutcome::BadRequest(e),
+            };
+            let pause = parse_bool_flag(v, "pause");
+            match state.ws.with_ws(|ws| cover_action_with(ws, &mode, pause)) {
+                Ok(val) => ok_outcome(val, cover_detail),
+                Err(e) => ActionOutcome::Failed(e),
+            }
+        }
         "scene" => match s("name").filter(|n| !n.trim().is_empty()) {
             Some(name) => {
                 let name = name.trim().to_string();
@@ -2826,5 +2880,61 @@ console.log('hud decision ok');
         for cmd in HUD_IPC_COMMANDS {
             assert!(handler.contains(cmd), "generate_handler! missing {cmd}");
         }
+    }
+
+    #[test]
+    fn cover_state_and_details_shape_match_hud_contract() {
+        let snap = with_cover_state(
+            json!({"reachable": true}),
+            json!({"ok": true, "covered": true, "scene": "Cover", "muted": ["Mic/Aux", "Desktop Audio"]}),
+        );
+        assert_eq!(snap["covered"], true);
+        assert_eq!(snap["cover"]["scene"], "Cover");
+        assert_eq!(snap["reachable"], true);
+
+        let off = with_cover_state(
+            json!({"reachable": true}),
+            json!({"ok": true, "covered": false}),
+        );
+        assert_eq!(off["covered"], false);
+        assert_eq!(off["cover"]["covered"], false);
+
+        assert_eq!(
+            cover_detail(
+                &json!({"ok": true, "covered": true, "scene": "Cover", "muted": ["Mic/Aux", "Desktop Audio"]})
+            ),
+            "Cover on (Cover, 2 input(s) muted)"
+        );
+        assert_eq!(
+            cover_detail(&json!({"ok": true, "covered": false, "restored_scene": "Game"})),
+            "Cover off (restored Game)"
+        );
+        assert_eq!(
+            cover_detail(&json!({"ok": true, "covered": false, "noop": true})),
+            "Cover off"
+        );
+        assert_eq!(
+            action_detail(
+                "cover",
+                &json!({"action": "cover", "mode": "toggle"}),
+                &json!({"ok": true, "covered": true, "scene": "Cover", "muted": ["Mic/Aux"]})
+            ),
+            "Cover on (Cover, 1 input(s) muted)"
+        );
+    }
+
+    #[test]
+    fn cover_ipc_rejects_bad_mode_and_hud_has_cover_toggle() {
+        let state = AppState::default();
+        match dispatch_action(&state, &json!({"action": "cover", "mode": "bogus"})) {
+            ActionOutcome::BadRequest(e) => assert!(e.contains("unknown cover action"), "{e}"),
+            _ => panic!("expected bad request for bogus cover mode"),
+        }
+        let html = include_str!("../../studio/index.html");
+        assert!(html.contains("id=\"btnCover\""));
+        assert!(html.contains("function toggleCover("));
+        assert!(html.contains("act('cover'"));
+        assert!(html.contains("lastState.covered"));
+        assert!(html.contains("btnCover.textContent=on?'■ COVER ON':'■ COVER'"));
     }
 }

@@ -1,7 +1,7 @@
 //! obs-clip — VAAPI post-production helper for OBS-Studio-Rust recordings.
 //! Usage: obs-clip list | probe <file> | remux <file> | web <file> [--res 1080] [--max-mb N] [--copy] |
 //!        gif <file> [--fps 15] [--width 960] [--start S] [--end E] [--copy] |
-//!        vertical <file> | blur <file> <x:y:w:h> | sheet <file> |
+//!        vertical <file> | blur <file> [<x:y:w:h>] [--box x:y:w:h[@start-end]]... [--pick] | sheet <file> |
 //!        autocut <file> [--web] | trim <file> <start> <end> [--web] |
 //!        bundle <file> [--vertical] | captions <file> [--burn] [--model <path>] |
 //!        replay-quick [--last 20] [--max-mb 8] [--copy]
@@ -28,7 +28,8 @@ const USAGE: &str =
   gif <file> [--fps 15] [--width 960] [--start S] [--end E] [--copy]\n\
                               2-pass palettegen/paletteuse GIF -> <stem>.gif\n\
   vertical <file>             9:16 center crop, h264_vaapi 1080x1920 -> <stem>-vertical.mp4\n\
-  blur <file> <x:y:w:h>       boxblur=16:2 overlay + h264_vaapi -> <stem>-redacted.mp4\n\
+  blur <file> [<x:y:w:h>] [--box x:y:w:h[@start-end]]... [--pick]
+                              boxblur=16:2 overlay(s) + h264_vaapi -> <stem>-redacted.mp4\n\
   sheet <file>                contact sheet fps=1/10,scale=480:-1,tile=4x3 -> <stem>-sheet.png\n\
   autocut <file> [--web]      drop RETAKE takes (chapters from <stem>.chapters.json or\n\
                               ffprobe); lossless -c copy -> <stem>-clean.mkv\n\
@@ -160,6 +161,197 @@ fn parse_region(s: &str) -> Result<(u32, u32, u32, u32), String> {
         ));
     }
     Ok((vals[0], vals[1], vals[2], vals[3]))
+}
+
+/// One blur box: `x:y:w:h` with optional timed enable window `@start-end`.
+#[derive(Clone, Debug, PartialEq)]
+struct BlurBox {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    start: Option<f64>,
+    end: Option<f64>,
+}
+
+fn parse_seconds(raw: &str) -> Result<f64, String> {
+    let t = raw.trim();
+    let v: f64 = t
+        .parse()
+        .map_err(|_| format!("invalid blur time {t:?}: expected seconds"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!(
+            "invalid blur time {t:?}: must be a non-negative number"
+        ));
+    }
+    Ok(v)
+}
+
+/// Parse `x:y:w:h[@start-end]` into a [`BlurBox`].
+fn parse_blur_box(s: &str) -> Result<BlurBox, String> {
+    let s = s.trim();
+    let (region, timing) = match s.split_once('@') {
+        Some((r, t)) => (r.trim(), Some(t.trim())),
+        None => (s, None),
+    };
+    let (x, y, w, h) = parse_region(region)?;
+    let (start, end) = match timing {
+        None => (None, None),
+        Some(t) => {
+            let (a, b) = t
+                .split_once('-')
+                .ok_or_else(|| format!("invalid blur timing @{t}: expected @start-end"))?;
+            let start = parse_seconds(a)?;
+            let end = parse_seconds(b)?;
+            if start >= end {
+                return Err(format!(
+                    "invalid blur timing @{t}: start must be before end"
+                ));
+            }
+            (Some(start), Some(end))
+        }
+    };
+    Ok(BlurBox {
+        x,
+        y,
+        w,
+        h,
+        start,
+        end,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BlurArgs {
+    file: String,
+    boxes: Vec<BlurBox>,
+    pick: bool,
+}
+
+/// Parse `obs-clip blur` args: `<file> [<x:y:w:h>] [--box x:y:w:h[@start-end]]... [--pick]`.
+fn parse_blur_args(args: &[String]) -> Result<BlurArgs, String> {
+    let mut file: Option<String> = None;
+    let mut boxes: Vec<BlurBox> = Vec::new();
+    let mut pick = false;
+    let mut positional_region = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--pick" {
+            pick = true;
+            i += 1;
+            continue;
+        }
+        if a == "--box" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--box requires x:y:w:h[@start-end]".to_string())?;
+            boxes.push(parse_blur_box(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--box=") {
+            boxes.push(parse_blur_box(v)?);
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            return Err(format!("unknown blur flag {a}"));
+        }
+        if file.is_none() {
+            file = Some(a.to_string());
+        } else if !positional_region {
+            boxes.push(parse_blur_box(a)?);
+            positional_region = true;
+        } else {
+            return Err(format!("unexpected blur argument {a:?}"));
+        }
+        i += 1;
+    }
+    let file = file.ok_or_else(|| {
+        "usage: obs-clip blur <file> [<x:y:w:h>] [--box x:y:w:h[@start-end]]... [--pick]"
+            .to_string()
+    })?;
+    if boxes.is_empty() && !pick {
+        return Err(
+            "blur requires a region: <x:y:w:h>, --box x:y:w:h[@start-end], or --pick".into(),
+        );
+    }
+    Ok(BlurArgs { file, boxes, pick })
+}
+
+fn fmt_secs(v: f64) -> String {
+    if (v.fract()).abs() < 1e-9 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Compile one or more blur boxes into an FFmpeg `-filter_complex` graph.
+/// A single untimed box keeps the legacy single-overlay filtergraph exactly.
+fn blur_filtergraph(boxes: &[BlurBox]) -> String {
+    if boxes.len() == 1 {
+        let b = &boxes[0];
+        if b.start.is_none() && b.end.is_none() {
+            return format!(
+                "[0:v]split=2[base][tmp];[tmp]crop={w}:{h}:{x}:{y},boxblur=16:2[blur];[base][blur]overlay={x}:{y},format=nv12,hwupload[v]",
+                w = b.w,
+                h = b.h,
+                x = b.x,
+                y = b.y
+            );
+        }
+    }
+    let n = boxes.len();
+    let mut fc = format!("[0:v]split={}[base]", n + 1);
+    for i in 0..n {
+        fc.push_str(&format!("[t{i}]"));
+    }
+    fc.push(';');
+    for (i, b) in boxes.iter().enumerate() {
+        fc.push_str(&format!(
+            "[t{i}]crop={}:{}:{}:{},boxblur=16:2[b{i}];",
+            b.w, b.h, b.x, b.y
+        ));
+    }
+    let mut prev = "base".to_string();
+    for (i, b) in boxes.iter().enumerate() {
+        let enable = match (b.start, b.end) {
+            (Some(s), Some(e)) => format!(":enable='between(t,{},{})'", fmt_secs(s), fmt_secs(e)),
+            _ => String::new(),
+        };
+        fc.push_str(&format!(
+            "[{prev}][b{i}]overlay={}:{}{enable}[v{i}];",
+            b.x, b.y
+        ));
+        prev = format!("v{i}");
+    }
+    fc.push_str(&format!("[{prev}]format=nv12,hwupload[v]"));
+    fc
+}
+
+fn slurp_box_with(bin: &Path) -> Result<BlurBox, String> {
+    let out = match Command::new(bin).args(["-f", "%x:%y:%w:%h"]).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "slurp not found at {}: install slurp (Hyprland region picker) or pass an explicit region",
+                bin.display()
+            ));
+        }
+        Err(e) => return Err(format!("slurp failed: {e}")),
+    };
+    if !out.status.success() {
+        return Err("slurp cancelled or failed: no region selected".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_blur_box(text.trim())
+}
+
+fn slurp_box() -> Result<BlurBox, String> {
+    slurp_box_with(Path::new("slurp"))
 }
 
 fn web_dims(res: u32) -> Result<(u32, u32), String> {
@@ -917,25 +1109,30 @@ fn op_vertical(arg: Option<&str>) -> i32 {
     )
 }
 
-fn op_blur(file_arg: Option<&str>, region_arg: Option<&str>) -> i32 {
-    let Some(region) = region_arg else {
-        return fail_json("blur", "usage: obs-clip blur <file> <x:y:w:h>");
-    };
-    let (x, y, w, h) = match parse_region(region) {
-        Ok(v) => v,
+fn op_blur(args_in: &[String]) -> i32 {
+    let parsed = match parse_blur_args(args_in) {
+        Ok(p) => p,
         Err(e) => return fail_json("blur", &e),
     };
-    let input = match resolve_input(file_arg) {
+    let input = match resolve_input(Some(parsed.file.as_str())) {
         Ok(p) => p,
         Err(e) => return fail_json("blur", &e),
     };
     if let Some(code) = heavy_gate("blur") {
         return code;
     }
+    let mut boxes = parsed.boxes.clone();
+    if parsed.pick {
+        match slurp_box() {
+            Ok(b) => boxes.push(b),
+            Err(e) => return fail_json("blur", &e),
+        }
+    }
+    if boxes.is_empty() {
+        return fail_json("blur", "blur requires at least one region");
+    }
     let output = output_path(&input, "-redacted", "mp4");
-    let fc = format!(
-        "[0:v]split=2[base][tmp];[tmp]crop={w}:{h}:{x}:{y},boxblur=16:2[blur];[base][blur]overlay={x}:{y},format=nv12,hwupload[v]"
-    );
+    let fc = blur_filtergraph(&boxes);
     let mut args = vaapi_base(&input);
     args.push("-filter_complex".into());
     args.push(fc);
@@ -956,11 +1153,35 @@ fn op_blur(file_arg: Option<&str>, region_arg: Option<&str>) -> i32 {
     if let Err(e) = ffmpeg_run(&args) {
         return fail_json("blur", &e);
     }
+    let first = &boxes[0];
+    let boxes_json: Vec<Value> = boxes
+        .iter()
+        .map(|b| {
+            let mut o = json!({
+                "x": b.x,
+                "y": b.y,
+                "w": b.w,
+                "h": b.h,
+                "region": format!("{}:{}:{}:{}", b.x, b.y, b.w, b.h),
+            });
+            if let (Some(s), Some(e)) = (b.start, b.end) {
+                o["start"] = json!(s);
+                o["end"] = json!(e);
+                o["enable"] = json!(format!("between(t,{},{})", fmt_secs(s), fmt_secs(e)));
+            }
+            o
+        })
+        .collect();
     print_receipt(
         "blur",
         &input,
         &output,
-        json!({"region": format!("{x}:{y}:{w}:{h}")}),
+        json!({
+            "region": format!("{}:{}:{}:{}", first.x, first.y, first.w, first.h),
+            "boxes": boxes_json,
+            "box_count": boxes.len(),
+            "pick": parsed.pick,
+        }),
     )
 }
 
@@ -2105,10 +2326,7 @@ fn main() {
         "web" => op_web(&args[1..]),
         "gif" => op_gif(&args[1..]),
         "vertical" => op_vertical(args.get(1).map(String::as_str)),
-        "blur" => op_blur(
-            args.get(1).map(String::as_str),
-            args.get(2).map(String::as_str),
-        ),
+        "blur" => op_blur(&args[1..]),
         "sheet" => op_sheet(args.get(1).map(String::as_str)),
         "autocut" => op_autocut(&args[1..]),
         "trim" => op_trim(&args[1..]),
@@ -2149,6 +2367,117 @@ mod tests {
         assert!(parse_region("1:2:3:0").is_err());
         // Overflow is rejected.
         assert!(parse_region("1:2:3:99999999999999999999").is_err());
+    }
+
+    #[test]
+    fn blur_box_timing_validation() {
+        let b = parse_blur_box("10:20:300:400").unwrap();
+        assert_eq!((b.x, b.y, b.w, b.h), (10, 20, 300, 400));
+        assert_eq!((b.start, b.end), (None, None));
+        let b = parse_blur_box(" 10:20:300:400 @ 1.5 - 3.25 ").unwrap();
+        assert_eq!((b.start, b.end), (Some(1.5), Some(3.25)));
+        let b = parse_blur_box("0:0:1:1@0-2").unwrap();
+        assert_eq!((b.start, b.end), (Some(0.0), Some(2.0)));
+        for bad in [
+            "10:20:300:400@",
+            "10:20:300:400@5",
+            "10:20:300:400@5-5",
+            "10:20:300:400@5-3",
+            "10:20:300:400@-1-2",
+            "10:20:300:400@1-",
+            "10:20:300:400@a-b",
+            "10:20:300:400@1-2-3",
+            "1:2:0:4@1-2",
+        ] {
+            assert!(parse_blur_box(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn blur_arg_parsing_keeps_positional_and_adds_repeatable_box() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let a = parse_blur_args(&s(&["clip.mkv", "10:20:300:400"])).unwrap();
+        assert_eq!(a.file, "clip.mkv");
+        assert_eq!(a.boxes.len(), 1);
+        assert_eq!(
+            (a.boxes[0].x, a.boxes[0].y, a.boxes[0].w, a.boxes[0].h),
+            (10, 20, 300, 400)
+        );
+        assert!(!a.pick);
+
+        let a =
+            parse_blur_args(&s(&["clip.mkv", "--box", "1:2:3:4", "--box=5:6:7:8@2-4.5"])).unwrap();
+        assert_eq!(a.boxes.len(), 2);
+        assert_eq!((a.boxes[1].start, a.boxes[1].end), (Some(2.0), Some(4.5)));
+
+        let a = parse_blur_args(&s(&["--pick", "clip.mkv"])).unwrap();
+        assert!(a.pick);
+        assert!(a.boxes.is_empty());
+
+        let a = parse_blur_args(&s(&["clip.mkv", "1:2:3:4", "--pick"])).unwrap();
+        assert!(a.pick);
+        assert_eq!(a.boxes.len(), 1);
+
+        assert!(parse_blur_args(&s(&["clip.mkv"])).is_err());
+        assert!(parse_blur_args(&s(&[])).is_err());
+        assert!(parse_blur_args(&s(&["clip.mkv", "--box"])).is_err());
+        assert!(parse_blur_args(&s(&["clip.mkv", "--box", "bad"])).is_err());
+        assert!(parse_blur_args(&s(&["clip.mkv", "--nope"])).is_err());
+        assert!(parse_blur_args(&s(&["clip.mkv", "1:2:3:4", "5:6:7:8"])).is_err());
+        assert!(parse_blur_args(&s(&["clip.mkv", "1:2:3:4", "5:6:7:8", "--pick"])).is_err());
+    }
+
+    #[test]
+    fn blur_filtergraph_single_matches_legacy_and_multi_is_chained() {
+        let box1 = parse_blur_box("10:20:300:400").unwrap();
+        let legacy = blur_filtergraph(std::slice::from_ref(&box1));
+        assert_eq!(
+            legacy,
+            "[0:v]split=2[base][tmp];[tmp]crop=300:400:10:20,boxblur=16:2[blur];[base][blur]overlay=10:20,format=nv12,hwupload[v]"
+        );
+
+        let box2 = parse_blur_box("100:200:50:60@2-4.5").unwrap();
+        let multi = blur_filtergraph(&[box1, box2]);
+        assert!(multi.starts_with("[0:v]split=3[base][t0][t1];"), "{multi}");
+        assert!(multi.contains("[t0]crop=300:400:10:20,boxblur=16:2[b0];"));
+        assert!(multi.contains("[t1]crop=50:60:100:200,boxblur=16:2[b1];"));
+        assert!(multi.contains("[base][b0]overlay=10:20[v0];"));
+        assert!(
+            multi.contains("[v0][b1]overlay=100:200:enable='between(t,2,4.5)'[v1];"),
+            "{multi}"
+        );
+        assert!(multi.ends_with("[v1]format=nv12,hwupload[v]"), "{multi}");
+
+        // A single timed box uses the generalized graph (no legacy shortcut).
+        let timed = parse_blur_box("10:20:300:400@1-2").unwrap();
+        let single_timed = blur_filtergraph(&[timed]);
+        assert!(single_timed.starts_with("[0:v]split=2[base][t0];"));
+        assert!(single_timed.contains("overlay=10:20:enable='between(t,1,2)'[v0];"));
+        assert!(single_timed.ends_with("[v0]format=nv12,hwupload[v]"));
+    }
+
+    #[test]
+    fn blur_pick_without_slurp_reports_clear_error() {
+        let dir = temp_fixture("slurp-missing");
+        let missing = dir.join("no-such-slurp");
+        let err = slurp_box_with(&missing).unwrap_err();
+        assert!(err.contains("slurp not found"), "{err}");
+        assert!(err.contains("--pick") || err.contains("region"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blur_pick_parses_slurp_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_fixture("slurp-ok");
+        let bin = dir.join("slurp");
+        std::fs::write(&bin, b"#!/bin/sh\nprintf '12:34:56:78\\n'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let b = slurp_box_with(&bin).unwrap();
+        assert_eq!((b.x, b.y, b.w, b.h), (12, 34, 56, 78));
+        assert_eq!((b.start, b.end), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

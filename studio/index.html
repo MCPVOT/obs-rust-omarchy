@@ -347,6 +347,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         <div class="trow" role="group" aria-label="Recording transport">
           <button id="btnRec" class="rec" onclick="toggleRecord()" title="Start/stop recording (key R)">● RECORD</button>
           <button id="btnSaveReplay" onclick="saveReplay()" title="Save the replay buffer clip">⏺ SAVE REPLAY</button>
+          <button id="btnCover" onclick="toggleCover()" title="Privacy cover (F4): black Cover scene + mute all audio">■ COVER</button>
           <button id="btnPause" onclick="act('pause')" title="Pause/resume recording (key P)">⏸ PAUSE</button>
           <label class="chip ctl" title="Optional auto-stop: stop recording after N minutes (Off = disabled)">
             <span class="k">AUTO-STOP</span>
@@ -371,7 +372,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
           <button id="btnRetake" onclick="act('chapter',{label:'RETAKE'})" title="Mark RETAKE at the current time">MARK RETAKE</button>
         </div>
       </div>
-      <div class="kbdhint">R record · P pause · 1–4 window size · +/− zoom · 0 reset</div>
+      <div class="kbdhint">R record · P pause · C cover · 1–4 window size · +/− zoom · 0 reset</div>
     </section>
 
     <section class="panel c4">
@@ -507,7 +508,7 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,stream:{outputActive:false},replay:{outputActive:false},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,covered:false,stream:{outputActive:false},replay:{outputActive:false},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
 const lastOut={sheet:'',output:'',label:'',chapters:'',qa:''};
 let lbPath='';
 const actionLog=[];
@@ -888,6 +889,13 @@ function saveReplay(){
   }
   act('replay',{mode:'save'});
 }
+function toggleCover(){
+  if(!lastState.reachable){
+    toast('OBS offline — launch OBS first',true);
+    return;
+  }
+  act('cover',{mode:'toggle'});
+}
 function clipBusyText(op,seconds){
   const base='clipping…';
   const name=String(op||'').trim().toUpperCase();
@@ -1065,6 +1073,24 @@ function applyControls(st){
   const rp=replaySaveDecision(st);
   setBtn(document.getElementById('btnSaveReplay'), rp.disabled, rp.title, rp.title);
 
+  const btnCover=document.getElementById('btnCover');
+  if(btnCover){
+    if(offline){
+      btnCover.disabled=true;
+      btnCover.textContent='■ COVER';
+      btnCover.className='';
+      btnCover.title='Launch OBS first';
+    }else{
+      const on=st.covered===true;
+      btnCover.disabled=false;
+      btnCover.textContent=on?'■ COVER ON':'■ COVER';
+      btnCover.className=on?'warn active':'';
+      btnCover.title=on
+        ?'Privacy cover is ON — click (or C / F4) to restore scene + audio states'
+        :'Privacy cover (C / F4): black Cover scene + mute all audio';
+    }
+  }
+
   setBtn(document.getElementById('btnChapter'), offline||!rec,
     offline?'Launch OBS first':'Start recording to drop chapter markers',
     'Drop a chapter marker at the current time');
@@ -1141,6 +1167,7 @@ async function refreshState(){
     lastState.profilePreset=typeof d.profile_preset==='string'?d.profile_preset.trim():null;
     lastState.dndSupported=d.dnd_supported!==false;
     lastState.dndActive=d.dnd_active===true;
+    lastState.covered=d.covered===true||(!!d.cover&&d.cover.covered===true);
     if(!clipLocal){
       lastState.clipProgress=parseClipProgress(d.clip_progress);
       applyClipProgress(lastState.clipProgress);
@@ -1533,6 +1560,10 @@ document.addEventListener('keydown',e=>{
     }
     e.preventDefault();
     act('pause');
+  }
+  else if(k==='c'){
+    e.preventDefault();
+    toggleCover();
   }
   else if(e.key==='1'){
     if(!lastState.reachable) return;
