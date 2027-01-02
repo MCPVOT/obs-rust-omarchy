@@ -27,9 +27,11 @@ zero hosted backend, zero HTTP server, and the companion tools open zero listeni
 (`obs-studio-hud` talks to `cli/` through in-process Tauri v2 IPC; OBS itself keeps its own
 loopback obs-websocket on `127.0.0.1:4455`).
 
-Reference setup: Omarchy 4.6 / Hyprland on a Ryzen AI MAX+ / Radeon 8060S machine (VAAPI
-HEVC, 2560×1440@60). Nothing is tied to it: swap the encoder/device in `profiles/` and the
-paths in `config.toml` — theme, keybinds, plugins, CLI, Studio HUD and docs stay the same.
+Reference setup: Omarchy 4.6 / Hyprland on a Ryzen AI MAX+ / Radeon 8060S machine (gameplay
+default x264-1080: CPU x264 veryfast CRF 18 high, 1920×1080 output from a 2560×1440 base;
+VAAPI HEVC 1440p60 available via `--preset vaapi-hevc`). Nothing is tied to it: swap the
+encoder/device in `profiles/` and the paths in `config.toml` — theme, keybinds, plugins, CLI,
+Studio HUD and docs stay the same.
 
 <p align="center">
   <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
@@ -54,8 +56,8 @@ obs-rust setup              # add --dry-run to print the plan as JSON
 install -Dm644 themes/CyanHUD.ovt ~/.config/obs-studio-rust/themes/CyanHUD.ovt
 cp -r "profiles/HUD Game" ~/.config/obs-studio-rust/basic/profiles/
 cp hypr/obs.lua ~/.config/hypr/obs.lua   # and require("obs") from hyprland.lua
-#    …or let Rust write a hardware encoder preset (backs up existing files first):
-obs-rust apply-profile --preset vaapi-hevc      # --dry-run reports obs_running without writing
+#    …or let Rust write an encoder preset (backs up existing files first):
+obs-rust apply-profile --preset x264-1080      # gameplay-safe default; --dry-run previews
 # 4. Optional: native zero-port Tauri v2 Studio HUD desktop app (zero Node/npm, zero HTTP server — requires webkit2gtk-4.1)
 cargo build --release --manifest-path studio-app/Cargo.toml
 install -m755 studio-app/target/release/obs-studio-hud ~/.local/bin/
@@ -70,7 +72,13 @@ obs-open && obs-ws doctor
 - Capture: `obs-ws repair` (or `obs-ws props` for the picker alone) → **Open Selector →
   Outputs → monitor → Share → OK**. `obs-ws doctor` is read-only — it reports
   `portal_stale_after_pipewire_restart` but never restarts anything.
-- Encoder: **VAAPI HEVC Main10 (profile 2) needs `"profile": 2` (integer) in
+- Encoder: **`x264-1080` is the safe gameplay default on Strix Halo** — with a game running
+  the iGPU hits its 85 W cap and VAAPI HEVC Main10 1440p60 CQP 20 dropped 4421/7628 frames
+  (58.0 % encoding lag, 7.0 % render lag, 47 Mbps / 753 MB for 127 s); CPU x264 veryfast
+  1080p60 CRF 18 did 5.4× realtime idle with 0 skipped frames in a 6 s test. `x264-1080` is
+  `obs_x264` + `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
+  "keyint_sec":2,"tune":""}`, `[Video] ColorFormat=NV12`, `OutputCX/CY=1920/1080` with
+  `BaseCX/CY` untouched. **VAAPI HEVC Main10 (profile 2) needs `"profile": 2` (integer) in
   `recordEncoder.json`** — string names parse to 0 → `No usable encoding profile found`.
   `obs-rust apply-profile` writes the integer form and refuses while OBS is running.
   10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback
@@ -106,11 +114,15 @@ contact-sheet lightbox.
   `#ff6157` crit, ink `#e6f3f8` (never `#fff`), no pink/purple, mono font, cyan hairlines.
   Ships `--font_base_value: 13;` inside `@OBSThemeVars` — `obs-zoom` upserts it live so OBS
   reloads the theme instantly (needs `[Appearance] AutoReload=true`, set by `obs-rust setup`).
-- `profiles/HUD Game/` — Advanced output, `hevc_ffmpeg_vaapi_tex` VAAPI HEVC Main10
-  (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames, MKV → `~/Videos/OBS-Rust`,
-  2560×1440@60 P010/BT.709, 48 kHz AAC 256k. 10-bit needs `[Video] ColorFormat=P010`
-  (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
-  `obs-clip web` export re-encodes to H.264 8-bit for publishing.
+- `profiles/HUD Game/` — Advanced output, **`x264-1080` gameplay default** (`obs_x264`,
+  `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high","keyint_sec":2,
+  "tune":""}`, MKV → `~/Videos/OBS-Rust`, `[Video]` 2560×1440 base / 1920×1080 output,
+  ColorFormat=NV12, 60 fps, 48 kHz AAC 256k); `obs-rust apply-profile --preset vaapi-hevc`
+  switches to VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames,
+  2560×1440@60 P010/BT.709. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets
+  it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export
+  re-encodes to H.264 8-bit for publishing. See `notes/pitfalls.md` for the iGPU starvation
+  numbers that made `x264-1080` the gameplay default.
 - `systemd/` — `obs.slice` (CPUQuota 150 %, CPUWeight 50, MemoryHigh 4G, MemoryMax 6G) and
   `xdg-desktop-portal-hyprland.partof-pipewire.conf` (portal restart ordering fix).
 - `hypr/obs.lua` — float + slight transparency rule (require it from `hyprland.lua`).
@@ -121,9 +133,9 @@ contact-sheet lightbox.
     `obs-studio-hud.desktop` entry into the XDG dirs and ensures
     `[Appearance] AutoReload=true` in `~/.config/obs-studio-rust/user.ini` (patched in place,
     never duplicated; enables live theme reload for `obs-zoom`); `obs-rust apply-profile [--dry-run]
-    [--preset vaapi-hevc|vaapi-h264|nvenc]` writes an encoder preset into the active OBS
-    profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run` reports
-    `obs_running` without failing)
+    [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]` writes an encoder preset into the
+    active OBS profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run`
+    reports `obs_running` without failing)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
     `start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|`
     `req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]`
@@ -157,8 +169,9 @@ contact-sheet lightbox.
   1-click portal repair + display picker (offline repair reconnects a stale portal first),
   instant window sizing, close OBS, Demo DND toggle (DND is always restored on stop),
   chapters/retakes, **Audio Mixer** mute toggles, **Disk chip + low-disk guard**, active
-  **Profile/Encoder badge** with a 1-click amber **FIX VAAPI** button (enabled only while OBS
-  is closed; runs `apply_profile {preset:"vaapi-hevc"}`), GPU clip exports
+  **Profile/Encoder badge** with a 1-click amber **FIX ENCODER** button (enabled only while
+  OBS is closed: missing/none encoder → default preset; `obs_x264` → `x264-1080` only when
+  the profile does not already match `x264-1080`), GPU clip exports
   (`AUTO-CUT`/`BUNDLE`/`CAPTIONS`/`REMUX MP4`/`WEB 1080P`/`9:16 VERTICAL`/`SHEET QA`) with
   inline **TRIM** and **BLUR** drawers, a **Contact-Sheet QA lightbox** (`VIEW SHEET` /
   `OPEN FILE` / `× CLOSE`, `Esc`), a last-output bar with **VIEW CHAPTERS** (inline monospace
@@ -166,7 +179,8 @@ contact-sheet lightbox.
   auto-opened on bundle/autocut receipts) and **OPEN OUTPUT** (`open_path`), clip rows that
   show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
   `get_state.clip_progress` for MCP-started clips), `OPEN FOLDER`, whisper readiness pill,
-  zoom-while-recording guard and keyboard shortcuts.
+  live OBS text-scale zoom (theme override, works while recording — no guard/restart) and
+  keyboard shortcuts.
   Build locally yourself (`cargo build --release --manifest-path studio-app/Cargo.toml` once
   `webkit2gtk-4.1` is installed; Wayland AMD DMABUF guard built in).
 - `config.example.toml` — local `~/.config/obs-rust-omarchy/config.toml` template so personal

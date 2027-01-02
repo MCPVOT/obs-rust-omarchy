@@ -6,7 +6,8 @@
 //!
 //!   get_state             -> {reachable, ws_address, portal_stale, tctl_c, font_scale,
 //!                             record, stats, current_scene, scenes, capture, audio,
-//!                             disk_free_gb, disk_low, whisper_ready, clip_progress}
+//!                             disk_free_gb, disk_low, profile_preset, whisper_ready,
+//!                             clip_progress}
 //!   get_preview_data_url  -> "data:image/png;base64,..." (empty string when offline/0x0)
 //!   get_image_data_url    -> "data:image/<mime>;base64,..." for a confined image in videos_dir
 //!   get_chapters_md       -> chapters.md text for a confined `.md` file in videos_dir
@@ -29,11 +30,11 @@ use obs_rust_cli::{
     demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported, find_scene_source,
     grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
     open_videos_folder, parse_max_minutes, portal_status, profile_encoder_telemetry,
-    record_action_with_force, record_dir_ok_in, record_output_dir, remaining_auto_stop_s,
-    repair_offline_message, repair_portal, repair_session_with_portal, resize_obs_window,
-    run_sibling, scene_action_with, scene_sources, set_source_enabled, spawn_detached,
-    state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value,
-    videos_dir, whisper_ready, window_close, window_move, window_open, xdg_open_bin,
+    profile_preset_telemetry, record_action_with_force, record_dir_ok_in, record_output_dir,
+    remaining_auto_stop_s, repair_offline_message, repair_portal, repair_session_with_portal,
+    resize_obs_window, run_sibling, scene_action_with, scene_sources, set_source_enabled,
+    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
+    truthy_value, videos_dir, whisper_ready, window_close, window_move, window_open, xdg_open_bin,
     xdg_open_command, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
@@ -77,6 +78,7 @@ struct EnvTelemetry {
     disk_free_gb: Option<f64>,
     profile: String,
     encoder: String,
+    profile_preset: String,
     whisper_ready: bool,
     dnd_supported: bool,
     dnd_active: bool,
@@ -157,6 +159,15 @@ fn attach_clip_progress(mut out: Value, clip_progress: Value) -> Value {
     out
 }
 
+/// Attach the matched profile preset (`x264-1080`, … or `""`) so the HUD can
+/// decide whether the **FIX ENCODER** button is needed without guessing.
+fn attach_profile_preset(mut out: Value, preset: &str) -> Value {
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("profile_preset".into(), json!(preset));
+    }
+    out
+}
+
 fn needs_dmabuf_workaround(wayland_display: Option<&str>, dmabuf_renderer: Option<&str>) -> bool {
     wayland_display.is_some_and(|v| !v.is_empty()) && dmabuf_renderer.is_none()
 }
@@ -182,6 +193,7 @@ fn cache_fresh(age: Duration) -> bool {
 fn read_env_telemetry() -> EnvTelemetry {
     let portal = portal_status();
     let (profile, encoder) = profile_encoder_telemetry();
+    let profile_preset = profile_preset_telemetry();
     let record_dir = record_output_dir();
     EnvTelemetry {
         tctl_c: tctl_c(),
@@ -189,6 +201,7 @@ fn read_env_telemetry() -> EnvTelemetry {
         disk_free_gb: disk_free_gb(),
         profile,
         encoder,
+        profile_preset,
         whisper_ready: whisper_ready(),
         dnd_supported: dnd_supported(),
         dnd_active: dnd_is_on().unwrap_or(false),
@@ -538,6 +551,7 @@ async fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
             tel.record_dir,
             tel.record_dir_ok,
         );
+        let out = attach_profile_preset(out, &tel.profile_preset);
         Ok(attach_clip_progress(out, clip_progress_now(&state)))
     })
     .await
@@ -1206,8 +1220,9 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
         }
         "zoom" => {
             let arg = s("arg").unwrap_or_else(|| "+".into());
-            // zoom_obs_font() itself enforces the recording guard (best-effort
-            // WS check), so HUD/MCP/obs-zoom behave uniformly.
+            // zoom_obs_font() uses the live theme override (no recording guard
+            // and no restart) and only falls back to the recording-guarded
+            // FontScale + OBS restart path when AutoReload/theme is missing.
             match zoom_obs_font(&arg) {
                 Ok(msg) => {
                     let data = json!({"ok": true, "action": "zoom", "detail": msg});
@@ -1557,6 +1572,7 @@ mod tests {
                     disk_free_gb: Some(123.4),
                     profile: "HUD_Game".into(),
                     encoder: "hevc_ffmpeg_vaapi_tex".into(),
+                    profile_preset: "vaapi-hevc".into(),
                     whisper_ready: true,
                     dnd_supported: true,
                     dnd_active: false,
@@ -2470,6 +2486,84 @@ mod tests {
         assert_eq!(with["clip_progress"]["op"], "bundle");
         assert_eq!(with["reachable"], false);
         assert!(with["record"].is_object());
+    }
+
+    #[test]
+    fn hud_profile_preset_is_attached_to_state() {
+        let out = attach_profile_preset(
+            json!({"profile": "HUD_Game", "encoder": "obs_x264"}),
+            "x264-1080",
+        );
+        assert_eq!(out["profile"], "HUD_Game");
+        assert_eq!(out["profile_preset"], "x264-1080");
+        let empty = attach_profile_preset(json!({}), "");
+        assert_eq!(empty["profile_preset"], "");
+    }
+
+    #[test]
+    fn hud_zoom_live_and_fix_encoder_decision() {
+        let html = include_str!("../../studio/index.html");
+        // State contract + wiring: HUD consumes profile_preset and uses live zoom.
+        assert!(html.contains("profile_preset"));
+        assert!(html.contains("btnFixEncoder"));
+        assert!(html.contains("FIX ENCODER"));
+        assert!(!html.contains("FIX VAAPI"));
+        assert!(html.contains("Change OBS text scale (live, no restart)"));
+        assert!(html.contains("function zoomControlState(st)"));
+        assert!(html.contains("function fixEncoderDecision(st)"));
+        assert!(!html.contains("offline||rec"));
+        let start = html.find("/* HUD_DECISION_START */").unwrap();
+        let end = html.find("/* HUD_DECISION_END */").unwrap();
+        assert!(start < end);
+        let block = &html[start..end];
+        let js = format!(
+            r#"
+{block}
+const assert = require('assert');
+function eq(actual, expected, msg) {{ assert.deepStrictEqual(actual, expected, msg); }}
+// Zoom stays enabled whenever OBS is reachable — recording no longer disables it.
+eq(zoomControlState({{reachable:true, recording:true}}), {{disabled:false, title:'Change OBS text scale (live, no restart)'}});
+eq(zoomControlState({{reachable:true, recording:false}}), {{disabled:false, title:'Change OBS text scale (live, no restart)'}});
+eq(zoomControlState({{reachable:false, recording:false}}), {{disabled:true, title:'Launch OBS first'}});
+// FIX ENCODER: missing/none encoder -> default preset.
+let d = fixEncoderDecision({{reachable:true, encoder:''}});
+eq(d.hidden, false); eq(d.preset, 'vaapi-hevc');
+d = fixEncoderDecision({{reachable:true, encoder:'none'}});
+eq(d.hidden, false); eq(d.preset, 'vaapi-hevc');
+// obs_x264 already matching x264-1080 -> hidden (intentional gameplay config).
+d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:'x264-1080'}});
+eq(d.hidden, true); eq(d.preset, '');
+// obs_x264 not matching x264-1080 -> apply x264-1080, never VAAPI.
+d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:''}});
+eq(d.hidden, false); eq(d.preset, 'x264-1080');
+// Legacy backend without profile_preset -> hide for obs_x264 (safe).
+d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:null}});
+eq(d.hidden, true);
+// Healthy hardware encoder -> hidden.
+d = fixEncoderDecision({{reachable:true, encoder:'hevc_ffmpeg_vaapi_tex', profilePreset:'vaapi-hevc'}});
+eq(d.hidden, true);
+console.log('hud decision ok');
+"#
+        );
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(&js)
+            .output()
+        {
+            Ok(out) => {
+                assert!(
+                    out.status.success(),
+                    "HUD decision JS tests failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("hud decision ok"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Node-less environments still get the static wiring assertions above.
+            }
+            Err(e) => panic!("failed to run node: {e}"),
+        }
     }
 
     #[test]

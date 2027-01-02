@@ -59,7 +59,7 @@ HUD listening sockets.
    `cp -r "profiles/HUD Game" ~/.config/obs-studio-rust/basic/profiles/`, or let Rust write a
    preset while OBS is closed:
    ```bash
-   obs-rust apply-profile --preset vaapi-hevc    # or vaapi-h264 | nvenc; add --dry-run first
+   obs-rust apply-profile --preset x264-1080     # gameplay-safe default; or vaapi-hevc/vaapi-h264/nvenc; add --dry-run first
    ```
    `apply-profile` updates `basic.ini` + `recordEncoder.json` in the active profile (from
    `user.ini` `ProfileDir`), backs up existing files to `*.bak-<unix_ts>`, writes atomically,

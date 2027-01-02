@@ -1136,7 +1136,7 @@ ops:
                              args: {op, path?, region? (x:y:w:h for blur), res? (web 720|1080|1440|2160),
                                     start?, end? (trim SS|MM:SS|HH:MM:SS), web? (autocut/trim bool),
                                     vertical? (bundle bool), burn? (captions bool), model? (captions path)}
-  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc (default vaapi-hevc)
+  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc|x264-1080 (default vaapi-hevc)
                              into the active profile; args {preset?, dry_run?}; refuses while OBS runs
 examples:
   {op:\"status\"}

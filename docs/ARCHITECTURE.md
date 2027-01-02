@@ -59,11 +59,14 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   separately while OBS is closed: `themes/CyanHUD.ovt` → `~/.config/obs-studio-rust/themes/`,
   the `HUD Game` profile → `~/.config/obs-studio-rust/basic/profiles/`, `hypr/obs.lua` →
   `~/.config/hypr/obs.lua` (required from `hyprland.lua`).
-- **Encoder presets**: `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`
+- **Encoder presets**: `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`
   writes `basic.ini` + `recordEncoder.json` into the active OBS profile (from `user.ini`
   `ProfileDir`, else creates the default profile), backing up existing files to
   `*.bak-<unix_ts>` and writing atomically. It refuses while OBS is running; `--dry-run`
-  reports `obs_running` without failing.
+  reports `obs_running` without failing; a profile that already matches the preset
+  (recording-relevant keys + semantic recordEncoder JSON) is a no-op. `x264-1080` is the
+  safe gameplay default on Strix Halo (obs_x264 veryfast CRF 18 high, NV12, OutputCX/CY
+  1920/1080 with BaseCX/CY untouched).
 - **Capture**: OBS `pipewire-screen-capture-source` → portal `org.freedesktop.portal.ScreenCast`
   (`xdg-desktop-portal-hyprland`). Needs a one-time user monitor pick (**Open Selector →
   Outputs → monitor → Share → OK**); the `RestoreToken` makes later sessions automatic.
@@ -104,12 +107,13 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   `videos_dir`, ≤ 256 KiB, rendered with `textContent` in the inline monospace `<pre>`
   chapters panel), `get_clips`, and `run_action` (`record` incl. `mode`/`demo`,
   `pause`, `scene`, `chapter`, `mute` incl. `input`/`muted`, `repair`, `props`, `open`,
-  `close`, `move`, `size`, `zoom` — blocked while recording because it restarts OBS — `clip`,
+  `close`, `move`, `size`, `zoom` (live theme override — works while recording; legacy
+  `--restart` fallback only is recording-guarded) — `clip`,
   `open_path` (confined to `videos_dir`), `apply_profile` (`preset`, `dry_run`), and
   `open_folder`). Clip `run_action` receipts carry `data` with `output`, `sheet_png`,
   `web_mp4`, `chapters_md`, `vertical_mp4` and `srt` so the HUD can offer VIEW SHEET /
   VIEW CHAPTERS / OPEN OUTPUT. `get_state` includes `disk_free_gb`/`disk_low`, `audio`,
-  `whisper_ready`, `profile`/`encoder`, `portal_stale`, `tctl_c` and `clip_progress`
+  `whisper_ready`, `profile`/`encoder`/`profile_preset`, `portal_stale`, `tctl_c` and `clip_progress`
   (`{active, op, path, elapsed_s}` while `obs-clip` runs, driving the clip-row
   `clipping…` busy state even for MCP/Hermes-started clips). A persistent WS session and 5 s
   env cache keep 2 s polling cheap. On Wayland it sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`

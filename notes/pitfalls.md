@@ -43,9 +43,10 @@
 - **Fallback path still restarts OBS:** `obs-zoom --restart` (or auto-fallback when
   `AutoReload=true` is missing, with a hint to run `obs-rust setup`, or the active theme file
   is missing) uses the legacy `[Appearance] FontScale` write + OBS close/relaunch, which is
-  recording-guarded (HUD `A−/100%/A+` buttons use this in-process path too). Never write
-  `user.ini` before both the window and the `obs-studio-rust` process have exited (OBS flushes
-  `user.ini` on exit and overwrites it).
+  recording-guarded. The HUD `A−/100%/A+` buttons call the live in-process path too (theme
+  override, enabled whenever OBS is reachable, no recording guard/restart); only the
+  `--restart` fallback keeps the guard. Never write `user.ini` before both the window and the
+  `obs-studio-rust` process have exited (OBS flushes `user.ini` on exit and overwrites it).
 - **`obs-ws doctor` / `obs-ws settings` redaction** — `doctor` reports only
   `server_enabled`/`auth_required`/`server_port`/`password_set` for obs-websocket, and
   both `doctor`'s `capture_probe` and `obs-ws settings` drop secret-looking input keys
@@ -79,9 +80,13 @@
 - **`appimage` expands `~/`** — `OBS_APPIMAGE` env > `config.toml` `appimage` (leading
   `~/` expanded via `$HOME`) > newest `~/Applications/OBS-Studio-Rust-*.AppImage`.
 - **Profile edits only while OBS is closed** — `obs-rust apply-profile` and the HUD's FIX
-  VAAPI action refuse while `obs-studio-rust` is running (OBS rewrites `user.ini` and the
+  ENCODER action refuse while `obs-studio-rust` is running (OBS rewrites `user.ini` and the
   profile files on exit). `apply-profile` backs existing files up to
-  `*.bak-<unix_ts>` before atomic writes, and VAAPI HEVC Main10 needs the integer
+  `*.bak-<unix_ts>` before atomic writes, and is a semantic no-op when the profile already
+  matches the preset (`recordEncoder.json` compared as parsed JSON, so OBS/hand formatting is
+  preserved). FIX ENCODER applies the default preset when the encoder is missing/none, and
+  for `obs_x264` applies `x264-1080` only when the profile does not match `x264-1080`
+  (hidden when it matches — `x264-1080` is intentional). VAAPI HEVC Main10 needs the integer
   `"profile": 2` in `recordEncoder.json` (strings parse to 0 →
   `No usable encoding profile found`). 10-bit needs `[Video] ColorFormat=P010`
   (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
@@ -132,6 +137,20 @@
   · +/− zoom`, PREVIEW S/M/L/WIDE tags, and a disabled DEMO DND checkbox when
   `dnd_supported` is false.
 
+- **iGPU-saturated game capture starves VAAPI HEVC 1440p60** — with a game running, the
+  Strix Halo Radeon 8060S hits its 85 W cap; VAAPI HEVC Main10 1440p60 CQP 20 dropped
+  **4421/7628 frames** (58.0 % encoding lag, 7.0 % render lag, 47 Mbps / 753 MB for 127 s).
+  CPU x264 veryfast 1080p60 CRF 18 high ran at **5.4× realtime idle with 0 skipped frames**
+  in a 6 s test. Safe gameplay default on Strix Halo: preset `x264-1080` →
+  `[AdvOut] Encoder=obs_x264, RecEncoder=obs_x264`, `[Video] ColorFormat=NV12`,
+  `recordEncoder.json = {"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
+  "keyint_sec":2,"tune":""}`. Keep VAAPI HEVC 1440p60 for non-game scenes or when the iGPU
+  budget allows (preview off, bitrate/keyint tuning).
+- **OutputCX/OutputCY vs BaseCX/BaseCY** — `BaseCX/BaseCY` (2560×1440) is the capture canvas;
+  `OutputCX/OutputCY` (1920×1080 for `x264-1080`) is the scaled output OBS encodes and
+  records. `apply-profile --preset x264-1080` sets only `OutputCX/OutputCY` and leaves
+  `BaseCX/BaseCY` untouched; other presets leave `OutputCX/OutputCY` as they are. Do not
+  shrink BaseCX/BaseCY to get 1080p — that changes the canvas and the capture transform.
 - **Global record keys F1/F2 must be Hyprland binds, not OBS hotkeys** — on Wayland OBS's own
   hotkeys (`[Hotkeys] OBSBasic.StartRecording/StopRecording` in `basic.ini`) only fire while
   the OBS window has keyboard focus, so pressing F1/F2 during a game does nothing. Add

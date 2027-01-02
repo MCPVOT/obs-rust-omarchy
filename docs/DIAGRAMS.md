@@ -44,7 +44,7 @@ flowchart LR
   subgraph Setup[obs-rust installer]
     SETUP[obs-rust setup<br/>config.toml · obs.slice · portal drop-in · HUD desktop] -.-> PTL
     SETUP -.-> SLICE[obs.slice]
-    AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc] -->|backup + write| ENC
+    AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc · x264-1080] -->|backup + write| ENC
   end
 
   WS[obs-websocket<br/>loopback · env > config.toml ws_host/ws_port > config.json] -.-> OBS
@@ -114,7 +114,7 @@ stateDiagram-v2
   Recording --> Encoding: GPU encode thread
   state Encoding {
     [*] --> Video
-    Video: GPU encoder (VAAPI HEVC Main10 profile=2 CQP 20 / NVENC)
+    Video: x264-1080 gameplay CRF 18 / VAAPI HEVC Main10 profile=2 CQP 20 / NVENC
     Video --> Audio: 48k stereo, Desktop Audio
     Audio --> MKV: adv_file_output + active-chapters.json
   }

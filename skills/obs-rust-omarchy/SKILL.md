@@ -49,24 +49,27 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
   - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
   - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
-  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`), `obs-leaderboard`.
+  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`, `x264-1080` = safe gameplay default on Strix Halo), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
   zero-port desktop app using direct in-process Rust IPC (`get_state`, `get_preview_data_url`,
   `get_image_data_url({path})`, `get_chapters_md({path})`, `get_clips`, `run_action`;
   `run_action` covers record/pause/scene/chapter/mute/repair/props/open/close/move/size/zoom/
   clip/open_path/apply_profile/open_folder). Features: live preview S/M/L/WIDE, Audio Mixer
-  mute buttons, Disk chip + low-disk REC guard, Profile/Encoder badge + 1-click **FIX VAAPI**
-  (only enabled while OBS is closed), amber **REC DIR !** chip when `record_dir_ok` is false,
+  mute buttons, Disk chip + low-disk REC guard, Profile/Encoder badge + `profile_preset`
+  telemetry + 1-click **FIX ENCODER** (only enabled while OBS is closed; missing/none
+  encoder → default preset, `obs_x264` → `x264-1080` only when the profile does not match),
+  amber **REC DIR !** chip when `record_dir_ok` is false,
   inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `× CLOSE`,
   `Esc`), last-output bar with **VIEW CHAPTERS** (inline monospace `<pre>` from
   `get_chapters_md`, confined `.md` in `videos_dir`, ≤ 256 KiB, `textContent` only,
   auto-opened when a receipt carries `chapters_md`) and `OPEN OUTPUT` (`open_path`), clip-row
   `clipping… OP · Ns` busy/progress state for long bundles (elapsed ticker + `clip_progress`
   from `get_state`), Demo DND checkbox (disabled when `dnd_supported` is false), offline
-  repair, zoom-while-recording guard, whisper readiness pill. Layout fits 1100×863: styled
+  repair, live OBS text-scale zoom while recording (theme override, no guard/restart),
+  whisper readiness pill. Layout fits 1100×863: styled
   select/checkbox, 2 compact transport rows, PREVIEW S/M/L/WIDE tags and a shortcut hint
   (`R record · P pause · 1–4 window size · +/− zoom`). `get_state` also exposes `record_dir`,
-  `record_dir_ok`, `dnd_supported`, `dnd_active`, `clip_progress`.
+  `record_dir_ok`, `dnd_supported`, `dnd_active`, `profile_preset`, `clip_progress`.
   Build: `cargo build --release --manifest-path studio-app/Cargo.toml`.
 - **Lean Rust MCP server (`obs-ws mcp`):** 2 compact tools by default (`obs_ctl` + `obs_help`,
   persistent localhost WebSocket, compact JSON) for minimal token overhead across Hermes,
@@ -98,15 +101,18 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   `-sheet.png` contact sheet, rebased `-chapters.md`, `--vertical` for 9:16; add
   `obs-clip captions <clip.mkv> [--burn]` for subtitles; verify with `obs-clip probe`.
 - **Apply-profile repair:** when `doctor` shows the wrong profile dir/encoder or clips land
-  in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset vaapi-hevc --dry-run` →
-  run for real → confirm `profiles/<ProfileDir>/basic.ini` is `Mode=Advanced`, `RecFormat2=mkv`
-  and an absolute `RecFilePath`, `[Video] ColorFormat=P010`, and `recordEncoder.json` has
-  integer `"profile": 2` (VAAPI HEVC Main10, CQP 20 constant quality, 2 s keyint, MKV) → reopen OBS →
-  `obs-ws doctor` shows the tuned `profile_dir` and `record_dir_ok: true`.
+  in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset x264-1080 --dry-run`
+  (or `vaapi-hevc`; a matching profile is a semantic no-op) → run for real → confirm
+  `profiles/<ProfileDir>/basic.ini` is `Mode=Advanced`, `RecFormat2=mkv`, an absolute
+  `RecFilePath`, and for `x264-1080`: `[Video] ColorFormat=NV12`, `OutputCX/CY=1920/1080`
+  (BaseCX/CY untouched) and `recordEncoder.json = {"rate_control":"CRF","crf":18,
+  "preset":"veryfast","profile":"high","keyint_sec":2,"tune":""}`; for `vaapi-hevc`:
+  `ColorFormat=P010` + integer `"profile": 2` (VAAPI HEVC Main10, CQP 20, 2 s keyint) →
+  reopen OBS → `obs-ws doctor` shows the tuned `profile_dir` and `record_dir_ok: true`.
 - **HUD operator:** run `obs-studio-hud` (or `obs-ws mcp` → `obs_ctl {op:"window",
   arg:"hud"}`); shortcuts `R` record, `P` pause, `1–4` OBS window size, `+/−` HUD zoom,
-  `Esc` closes lightbox; check the amber `REC DIR !` chip, FIX VAAPI (enabled only while OBS
-  closed), Audio Mixer, DEMO DND (disabled when `dnd_supported` false), CLIPS & GPU EXPORT
+  `Esc` closes lightbox; check the amber `REC DIR !` chip, FIX ENCODER (enabled only while
+  OBS closed), Audio Mixer, DEMO DND (disabled when `dnd_supported` false), CLIPS & GPU EXPORT
   (`AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `SHEET QA`, inline `TRIM`/`BLUR`, `OPEN OUTPUT`), and the
   `HERMES / MCP AGENTS` tab for a copy-ready `obs-ws mcp` config.
 
@@ -141,21 +147,31 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   unsupported.
 - **Open-folder lookup:** `open_folder` / `open_path` search `xdg-open` on `PATH`, then
   `/usr/bin`, `/usr/sbin`, `/bin`, then fall back to `gio`.
+- **Strix Halo gameplay: use `x264-1080`, not VAAPI HEVC 1440p60** — with a game running the
+  iGPU hits its 85 W cap and VAAPI HEVC Main10 1440p60 CQP 20 dropped 4421/7628 frames
+  (58.0 % encoding lag, 7.0 % render lag, 47 Mbps / 753 MB for 127 s); CPU x264 veryfast
+  1080p60 CRF 18 high did 5.4× realtime idle with 0 skipped frames in a 6 s test. The repo
+  `HUD Game` profile ships `x264-1080`: `[AdvOut] Encoder=obs_x264, RecEncoder=obs_x264`,
+  `[Video] ColorFormat=NV12`, `OutputCX/CY=1920/1080` (BaseCX/CY stays 2560×1440),
+  `recordEncoder.json = {"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
+  "keyint_sec":2,"tune":""}`. Keep VAAPI/NVENC for non-game scenes; `x264-1080` is the
+  intentional CPU exception on this GPU-starved workflow.
 - **VAAPI HEVC needs an integer `"profile": 2` (Main10)** in `recordEncoder.json` — string
   names parse to `0` → `No usable encoding profile found`. Use `obs-rust apply-profile --preset
   vaapi-hevc` with OBS closed (backs up to `*.bak-<ts>`; refuses while OBS runs). Recording
-  preset: VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, MKV. 10-bit
-  needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback requires
-  a 10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for publishing.
-  Keep encoding on the GPU (VAAPI/NVENC), never CPU x264 unless no hardware encoder exists.
+  preset: VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, MKV 1440p60.
+  10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC Main-10 playback
+  requires a 10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for
+  publishing.
 - **Portal picker needs Share:** clicking a monitor thumbnail only selects it — press **Share**
   then OK. If `obs-ws doctor` / `obs-ws list` shows `0x0` or `portal_stale_after_pipewire_restart`,
   run `obs-ws repair` (it reopens and focuses the dialog; `obs-ws props` only opens the
   Properties dialog and does not reconnect a stale portal). `doctor` is read-only — it
   reports, it never repairs.
 - **Edit OBS configs only while closed** (OBS rewrites `user.ini` on exit). `apply-profile`
-  and the HUD FIX VAAPI button enforce this; the HUD button is disabled while OBS runs. Theme
-  files are different: `themes/CyanHUD.ovt` reloads live with `[Appearance] AutoReload=true`.
+  and the HUD FIX ENCODER button enforce this; the HUD button is disabled while OBS runs.
+  Theme files are different: `themes/CyanHUD.ovt` reloads live with `[Appearance]
+  AutoReload=true`.
 - **DND backend passes through omarchy-shell → makoctl → dunstctl** — on Omarchy 4.6 only
   `omarchy-shell` exists; the HUD DEMO DND checkbox disables itself when neither backend is
   available (`dnd_supported: false`).
@@ -167,8 +183,12 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   reads the theme override else `[Appearance] FontScale` (default 10). The `FontScale` slider
   only affects themes that use `obsFontScale`; the theme override outranks it. `--restart`, or
   missing AutoReload / active theme file, falls back to legacy `FontScale` + OBS restart, which
-  is recording-guarded. HUD `A−/100%/A+` buttons still use that legacy restart path and are
-  blocked while recording; OBS rewrites `user.ini` on exit, so edit it only while closed.
+  is recording-guarded. HUD `A−/100%/A+` buttons call the same live in-process theme override
+  path (enabled whenever OBS is reachable, no guard/restart); only an explicit `--restart`
+  fallback is guarded. OBS rewrites `user.ini` on exit, so edit it only while closed.
+- **OutputCX/CY vs BaseCX/CY:** `BaseCX/BaseCY` (2560×1440) is the capture canvas;
+  `OutputCX/OutputCY` (1920×1080 for `x264-1080`) is the scaled recording output. Only
+  `x264-1080` writes `OutputCX/CY`; `BaseCX/CY` is never changed by any preset.
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns
   red, and the HUD warns/blocks REC when `disk_low` is true — free space before a long take.
 - **`obs-rec.state` sync:** every record surface writes it through `record_action_with`

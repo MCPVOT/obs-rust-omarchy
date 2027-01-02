@@ -1168,10 +1168,7 @@ pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
 }
 
 pub fn obs_font_scale() -> i64 {
-    let ini = std::fs::read_to_string(obs_config_dir().join("user.ini")).unwrap_or_default();
-    ini_get(&ini, "Appearance", "FontScale")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(10)
+    effective_font_scale_in(&obs_config_dir())
 }
 
 /// Active OBS profile directory: `user.ini` `[Basic] ProfileDir`, else the
@@ -1225,10 +1222,27 @@ pub fn profile_encoder_telemetry() -> (String, String) {
     (profile, encoder)
 }
 
+/// Active preset name when the on-disk profile matches a known preset
+/// (`vaapi-hevc` / `vaapi-h264` / `nvenc` / `x264-1080`), else `""`.
+pub fn profile_preset_telemetry() -> String {
+    let Some(dir) = profile_dir() else {
+        return String::new();
+    };
+    let basic = std::fs::read_to_string(dir.join("basic.ini")).unwrap_or_default();
+    let recorder = std::fs::read_to_string(dir.join("recordEncoder.json")).unwrap_or_default();
+    let videos = videos_dir();
+    PROFILE_PRESETS
+        .iter()
+        .copied()
+        .find(|p| profile_matches_preset_in(&basic, &recorder, p, &videos))
+        .unwrap_or("")
+        .to_string()
+}
+
 /* ---------------- encoder profile presets (apply-profile) ---------------- */
 
 /// Preset names accepted by `apply-profile` / the HUD / `obs_ctl`.
-pub const PROFILE_PRESETS: [&str; 3] = ["vaapi-hevc", "vaapi-h264", "nvenc"];
+pub const PROFILE_PRESETS: [&str; 4] = ["vaapi-hevc", "vaapi-h264", "nvenc", "x264-1080"];
 pub const DEFAULT_PROFILE_PRESET: &str = "vaapi-hevc";
 /// Profile directory created when `user.ini` has no `[Basic] ProfileDir`.
 pub const DEFAULT_PROFILE_NAME: &str = "HUD_Game";
@@ -1249,7 +1263,9 @@ pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
         .iter()
         .copied()
         .find(|p| *p == name)
-        .ok_or_else(|| format!("unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc)"))
+        .ok_or_else(|| {
+            format!("unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc|x264-1080)")
+        })
 }
 
 /// First `*-render` DRM device under `/dev/dri/by-path`, else
@@ -1293,6 +1309,14 @@ pub fn record_encoder_settings(preset: &str, device: Option<&str>) -> serde_json
             "bf": 0,
             "preset": "p5",
         }),
+        "x264-1080" => serde_json::json!({
+            "rate_control": "CRF",
+            "crf": 18,
+            "preset": "veryfast",
+            "profile": "high",
+            "keyint_sec": 2,
+            "tune": "",
+        }),
         _ => serde_json::json!({
             "vaapi_device": dev,
             "rate_control": "CQP",
@@ -1309,12 +1333,13 @@ fn preset_encoders(preset: &str) -> (&'static str, &'static str) {
     match preset {
         "vaapi-h264" => ("ffmpeg_vaapi_tex", "ffmpeg_vaapi_tex"),
         "nvenc" => ("jim_nvenc", "jim_nvenc"),
+        "x264-1080" => ("obs_x264", "obs_x264"),
         _ => ("ffmpeg_vaapi_tex", "hevc_ffmpeg_vaapi_tex"),
     }
 }
 
 /// `[Video] ColorFormat` for `preset`: Main10 HEVC needs 10-bit input (P010);
-/// the H.264/NVENC presets stay 8-bit (NV12).
+/// the H.264/NVENC/x264 presets stay 8-bit (NV12).
 fn preset_color_format(preset: &str) -> &'static str {
     match preset {
         "vaapi-hevc" => "P010",
@@ -1328,6 +1353,10 @@ fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> Stri
     let (stream_encoder, rec_encoder) = preset_encoders(preset);
     let color_format = preset_color_format(preset);
     let dir = videos_dir.display().to_string();
+    // SimpleOutput is inactive in Advanced mode; don't churn its container
+    // when the profile is already on the Advanced output path.
+    let was_advanced = ini_get(existing, "Output", "Mode")
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("Advanced"));
     let mut out = existing.to_string();
     out = ini_set(&out, "Output", "Mode", "Advanced");
     out = ini_set(&out, "AdvOut", "Encoder", stream_encoder);
@@ -1335,9 +1364,56 @@ fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> Stri
     out = ini_set(&out, "AdvOut", "RecFormat2", "mkv");
     out = ini_set(&out, "AdvOut", "RecFilePath", &dir);
     out = ini_set(&out, "SimpleOutput", "FilePath", &dir);
-    out = ini_set(&out, "SimpleOutput", "RecFormat2", "mkv");
+    if !was_advanced {
+        out = ini_set(&out, "SimpleOutput", "RecFormat2", "mkv");
+    }
     out = ini_set(&out, "Video", "ColorFormat", color_format);
+    // x264-1080 records 1080p on the CPU; keep the 1440p base canvas and
+    // scale the output. Other presets leave OutputCX/CY untouched.
+    if preset == "x264-1080" {
+        out = ini_set(&out, "Video", "OutputCX", "1920");
+        out = ini_set(&out, "Video", "OutputCY", "1080");
+    }
     out
+}
+
+/// Semantic JSON equality for `recordEncoder.json` bodies (key order and
+/// whitespace are irrelevant; OBS/hand-formatted files stay untouched).
+fn json_values_equal_text(a: &str, b: &str) -> bool {
+    match (
+        serde_json::from_str::<serde_json::Value>(a),
+        serde_json::from_str::<serde_json::Value>(b),
+    ) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether `basic.ini` + `recordEncoder.json` already express `preset` on the
+/// recording path (recording-relevant keys + semantic recordEncoder match).
+fn profile_matches_preset_in(basic: &str, recorder: &str, preset: &str, videos_dir: &Path) -> bool {
+    let (_, rec_encoder) = preset_encoders(preset);
+    let dir = videos_dir.display().to_string();
+    let eq = |section: &str, key: &str, want: &str| {
+        ini_get(basic, section, key)
+            .map(|v| v.trim() == want)
+            .unwrap_or(false)
+    };
+    if !eq("Output", "Mode", "Advanced")
+        || !eq("AdvOut", "RecEncoder", rec_encoder)
+        || !eq("AdvOut", "RecFormat2", "mkv")
+        || !eq("AdvOut", "RecFilePath", &dir)
+        || !eq("Video", "ColorFormat", preset_color_format(preset))
+    {
+        return false;
+    }
+    if preset == "x264-1080"
+        && (!eq("Video", "OutputCX", "1920") || !eq("Video", "OutputCY", "1080"))
+    {
+        return false;
+    }
+    let planned = record_encoder_settings(preset, Some(&vaapi_device()));
+    json_values_equal_text(recorder, &planned.to_string())
 }
 
 /// Profile name from a `user.ini` body: `[Basic] ProfileDir`, rejecting values
@@ -1427,20 +1503,29 @@ pub fn apply_profile_in(
         record_encoder_settings(preset, Some(&vaapi_device()))
     );
     let recorder_existing = std::fs::read_to_string(&recorder_path).ok();
-
     let planned_settings = record_encoder_settings(preset, Some(&vaapi_device()));
     let planned_color_format = preset_color_format(preset);
+    let already_applied = profile_matches_preset_in(
+        &basic_existing,
+        recorder_existing.as_deref().unwrap_or(""),
+        preset,
+        videos_dir,
+    );
     let mut planned: Vec<(PathBuf, String)> = Vec::new();
     if let Some(ini_new) = &user_ini_new {
         if *ini_new != user_ini_existing {
             planned.push((user_ini_path.clone(), ini_new.clone()));
         }
     }
-    if basic_new != basic_existing {
-        planned.push((basic_path.clone(), basic_new));
-    }
-    if recorder_existing.as_deref() != Some(recorder_new.as_str()) {
-        planned.push((recorder_path.clone(), recorder_new));
+    if !already_applied {
+        if basic_new != basic_existing {
+            planned.push((basic_path.clone(), basic_new));
+        }
+        if recorder_existing.is_none()
+            || !json_values_equal_text(recorder_existing.as_deref().unwrap_or(""), &recorder_new)
+        {
+            planned.push((recorder_path.clone(), recorder_new));
+        }
     }
 
     let mut backups: Vec<String> = Vec::new();
@@ -3392,7 +3477,201 @@ pub fn resize_obs_window(preset: &str, dry: bool) -> Result<serde_json::Value, S
     }))
 }
 
-/* ---------------- OBS UI font scale (restart required) ---------------- */
+/* ---------------- OBS UI font scale (live theme override + restart fallback) ---------------- */
+
+const ZOOM_THEME_VAR_PREFIX: &str = "--font_base_value:";
+const ZOOM_DEFAULT_THEME_FILE: &str = "CyanHUD.ovt";
+
+/// Theme id `com.obsproject.Yami.CyanHUD` → `CyanHUD.ovt` (base id
+/// `com.obsproject.Yami` → `Yami.ovt`). Path separators are rejected.
+fn zoom_theme_filename_from_id(theme_id: &str) -> Option<String> {
+    let id = theme_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let variant = id.rsplit('.').next().unwrap_or(id).trim();
+    if variant.is_empty()
+        || variant.contains('/')
+        || variant.contains('\\')
+        || variant == "."
+        || variant == ".."
+    {
+        return None;
+    }
+    Some(format!("{variant}.ovt"))
+}
+
+/// Active theme file under `<config>/themes/`, derived from `user.ini`
+/// `[Appearance] Theme`; falls back to `CyanHUD.ovt` when unset/invalid.
+fn zoom_active_theme_path(config_dir: &Path, ini_text: &str) -> PathBuf {
+    let name = ini_get(ini_text, "Appearance", "Theme")
+        .and_then(|id| zoom_theme_filename_from_id(&id))
+        .unwrap_or_else(|| ZOOM_DEFAULT_THEME_FILE.to_string());
+    config_dir.join("themes").join(name)
+}
+
+/// Net `{` minus `}` count for one line, ignoring CSS comments and strings.
+fn zoom_brace_delta(line: &str, in_comment: &mut bool) -> i32 {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut delta = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if *in_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                *in_comment = true;
+                i += 2;
+            }
+            b'\'' | b'"' => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            b'{' => {
+                delta += 1;
+                i += 1;
+            }
+            b'}' => {
+                delta -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    delta
+}
+
+/// Inclusive line range `(header, closing_brace)` of the `@OBSThemeVars` block.
+fn zoom_theme_vars_bounds(lines: &[String]) -> Option<(usize, usize)> {
+    let start = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("@OBSThemeVars"))?;
+    let mut depth = 0i32;
+    let mut opened = false;
+    let mut in_comment = false;
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        depth += zoom_brace_delta(line, &mut in_comment);
+        if depth > 0 {
+            opened = true;
+        }
+        if opened && depth <= 0 {
+            return Some((start, i));
+        }
+    }
+    None
+}
+
+fn zoom_parse_override_value(line: &str) -> Option<i64> {
+    let rest = line.trim().strip_prefix(ZOOM_THEME_VAR_PREFIX)?;
+    let rest = rest.trim();
+    let rest = rest.strip_suffix(';').unwrap_or(rest).trim();
+    rest.parse::<i64>().ok()
+}
+
+/// `--font_base_value` override inside `@OBSThemeVars` (outside ignored).
+fn zoom_theme_override_in(text: &str) -> Option<i64> {
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let (start, end) = zoom_theme_vars_bounds(&lines)?;
+    lines[start + 1..end]
+        .iter()
+        .find_map(|l| zoom_parse_override_value(l))
+}
+
+/// Return `text` with `--font_base_value: v;` inside `@OBSThemeVars`.
+/// Replaces any existing override in place (never duplicates it); when absent
+/// inserts it just before the block's closing brace. Other sections are left
+/// untouched and the trailing newline is preserved. `None` when the theme has
+/// no `@OBSThemeVars` block.
+fn zoom_set_theme_override(text: &str, v: i64) -> Option<String> {
+    let trailing_nl = text.is_empty() || text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let (start, end) = zoom_theme_vars_bounds(&lines)?;
+    let entry = format!("{ZOOM_THEME_VAR_PREFIX} {v};");
+    let existing: Vec<usize> = (start + 1..end)
+        .filter(|&i| lines[i].trim_start().starts_with(ZOOM_THEME_VAR_PREFIX))
+        .collect();
+    if let Some(&first) = existing.first() {
+        let indent: String = lines[first]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        lines[first] = format!("{indent}{entry}");
+        for &i in existing.iter().skip(1).rev() {
+            lines.remove(i);
+        }
+    } else {
+        let indent = lines[start + 1..end]
+            .iter()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| {
+                l.chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "    ".to_string());
+        lines.insert(end, format!("{indent}{entry}"));
+    }
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Write the override in place (same inode, so OBS's QFileSystemWatcher keeps
+/// watching the path). `Ok(false)` = already that value, nothing written.
+fn zoom_apply_theme_scale(path: &Path, v: i64) -> Result<bool, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if zoom_theme_override_in(&text) == Some(v) {
+        return Ok(false);
+    }
+    let out = zoom_set_theme_override(&text, v)
+        .ok_or_else(|| format!("{} has no @OBSThemeVars block", path.display()))?;
+    std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn zoom_auto_reload_enabled(ini_text: &str) -> bool {
+    ini_get(ini_text, "Appearance", "AutoReload")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Effective live value: theme `--font_base_value` override, else user.ini
+/// `[Appearance] FontScale`, else default 10.
+fn effective_font_scale_in(config_dir: &Path) -> i64 {
+    let ini = config_dir.join("user.ini");
+    let ini_text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let theme = zoom_active_theme_path(config_dir, &ini_text);
+    if let Ok(theme_text) = std::fs::read_to_string(&theme) {
+        if let Some(v) = zoom_theme_override_in(&theme_text) {
+            return v;
+        }
+    }
+    font_scale_in(&ini_text).unwrap_or(10)
+}
 
 fn font_section_bounds(lines: &[String]) -> Option<(usize, usize)> {
     let mut start: Option<usize> = None;
@@ -3498,28 +3777,64 @@ pub fn zoom_guard_from_status(active: Option<bool>) -> Result<(), String> {
     zoom_blocked_while_recording(active == Some(true))
 }
 
-/// `obs-zoom` action in-process: `+|-|0|N` (restarts OBS when the value changes).
-pub fn zoom_obs_font(arg: &str) -> Result<String, String> {
-    hypr_env();
-    zoom_guard_from_status(recording_active_best_effort())?;
-    let ini = obs_config_dir().join("user.ini");
-    let cur = std::fs::read_to_string(&ini)
-        .ok()
-        .and_then(|t| font_scale_in(&t))
-        .unwrap_or(10);
-    let arg = arg.trim();
-    let new = match arg {
-        "+" | "up" | "bigger" | "" => (cur + 1).min(16),
-        "-" | "down" | "smaller" => (cur - 1).max(8),
-        "0" | "reset" => 10,
-        n => match n.parse::<i64>() {
-            Ok(v) => v.clamp(6, 20),
-            Err(_) => return Err(format!("invalid zoom arg {arg:?} (expected +|-|0|N)")),
-        },
-    };
+fn zoom_target_scale(arg: &str, cur: i64) -> Result<i64, String> {
+    match arg.trim() {
+        "+" | "up" | "bigger" | "" => Ok((cur + 1).min(16)),
+        "-" | "down" | "smaller" => Ok((cur - 1).max(8)),
+        "0" | "reset" => Ok(10),
+        n => n
+            .parse::<i64>()
+            .map(|v| v.clamp(6, 20))
+            .map_err(|_| format!("invalid zoom arg {n:?} (expected +|-|0|N)")),
+    }
+}
+
+/// Live theme-override zoom for an explicit config dir (no OBS process, no
+/// restart, no recording guard). `Ok(false)`-style message when unchanged.
+fn zoom_live_write_in(config_dir: &Path, arg: &str) -> Result<String, String> {
+    let ini = config_dir.join("user.ini");
+    let ini_text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let theme = zoom_active_theme_path(config_dir, &ini_text);
+    let cur = effective_font_scale_in(config_dir);
+    let new = zoom_target_scale(arg, cur)?;
     if new == cur {
         return Ok(format!("FontScale already {cur}"));
     }
+    if zoom_apply_theme_scale(&theme, new)? {
+        Ok(format!("OBS font scale {cur} -> {new} ({}%)", new * 10))
+    } else {
+        Ok(format!("FontScale already {cur}"))
+    }
+}
+
+/// `obs-zoom` action in-process: `+|-|0|N`. Live mode upserts
+/// `--font_base_value` inside `@OBSThemeVars` of the active theme (OBS reloads
+/// it instantly via `[Appearance] AutoReload=true`, even while recording — no
+/// recording guard and no restart). Legacy fallback (missing AutoReload or
+/// active theme file) writes `FontScale` and restarts OBS, recording-guarded.
+pub fn zoom_obs_font(arg: &str) -> Result<String, String> {
+    hypr_env();
+    let cfg = obs_config_dir();
+    let ini = cfg.join("user.ini");
+    let ini_text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let theme = zoom_active_theme_path(&cfg, &ini_text);
+    let live = zoom_auto_reload_enabled(&ini_text) && theme.is_file();
+    if live {
+        let msg = zoom_live_write_in(&cfg, arg)?;
+        if msg.starts_with("OBS font scale ") {
+            let _ = Command::new("notify-send")
+                .args(["-a", "OBS Studio Rust", &msg])
+                .status();
+        }
+        return Ok(msg);
+    }
+    let cur = font_scale_in(&ini_text).unwrap_or(10);
+    let new = zoom_target_scale(arg, cur)?;
+    if new == cur {
+        return Ok(format!("FontScale already {cur}"));
+    }
+    // Legacy fallback restarts OBS: keep the recording guard on this path only.
+    zoom_guard_from_status(recording_active_best_effort())?;
     if obs_running() {
         let _ = request_obs_close();
         if !wait_obs_gone(Duration::from_secs(20)) {
@@ -4943,6 +5258,68 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
+    fn live_theme_zoom_upserts_font_base_value_without_restart() {
+        let dir = std::env::temp_dir().join(format!("obs-live-zoom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let themes = dir.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(
+            dir.join("user.ini"),
+            "[Appearance]\nFontScale=10\nAutoReload=true\nTheme=com.obsproject.Yami.CyanHUD\n",
+        )
+        .unwrap();
+        let theme = themes.join("CyanHUD.ovt");
+        std::fs::write(
+            &theme,
+            "@OBSThemeVars {\n    --grey1: #5f808d;\n    --font_base_value: 13;\n}\n\nQMainWindow { color: var(--text); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            zoom_theme_filename_from_id("com.obsproject.Yami.CyanHUD").as_deref(),
+            Some("CyanHUD.ovt")
+        );
+        assert_eq!(zoom_theme_filename_from_id("../../etc/passwd"), None);
+        assert_eq!(
+            zoom_active_theme_path(&dir, "[Appearance]\nTheme=com.obsproject.Yami.CyanHUD\n"),
+            theme
+        );
+        assert!(zoom_auto_reload_enabled("[Appearance]\nAutoReload=true\n"));
+        assert!(!zoom_auto_reload_enabled(
+            "[Appearance]\nAutoReload=false\n"
+        ));
+        assert_eq!(effective_font_scale_in(&dir), 13);
+
+        // Live write updates the theme override in place, no duplicate.
+        let msg = zoom_live_write_in(&dir, "+").unwrap();
+        assert_eq!(msg, "OBS font scale 13 -> 14 (140%)");
+        let out = std::fs::read_to_string(&theme).unwrap();
+        assert_eq!(out.matches("--font_base_value:").count(), 1);
+        assert!(out.contains("    --font_base_value: 14;\n"), "{out}");
+        assert!(out.contains("--grey1: #5f808d;"));
+        assert!(out.contains("QMainWindow { color: var(--text); }"));
+        assert_eq!(effective_font_scale_in(&dir), 14);
+        assert_eq!(
+            zoom_live_write_in(&dir, "14").unwrap(),
+            "FontScale already 14"
+        );
+        assert_eq!(
+            zoom_live_write_in(&dir, "reset").unwrap(),
+            "OBS font scale 14 -> 10 (100%)"
+        );
+        assert_eq!(zoom_target_scale("+", 16).unwrap(), 16);
+        assert_eq!(zoom_target_scale("-", 8).unwrap(), 8);
+        assert!(zoom_target_scale("bogus", 10).is_err());
+
+        // Theme without @OBSThemeVars is an error (never silently restarts).
+        let bad = themes.join("Broken.ovt");
+        std::fs::write(&bad, "QWidget { color: red; }\n").unwrap();
+        assert!(zoom_apply_theme_scale(&bad, 12)
+            .unwrap_err()
+            .contains("no @OBSThemeVars"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rec_state_sync_writes_obs_rec_state() {
         assert_eq!(rec_state_for_action("StartRecord"), Some("rec"));
         assert_eq!(rec_state_for_action("StopRecord"), Some("idle"));
@@ -5671,6 +6048,203 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             }
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn normalize_preset_accepts_x264_1080_and_error_lists_all_presets() {
+        assert_eq!(DEFAULT_PROFILE_PRESET, "vaapi-hevc");
+        assert_eq!(normalize_preset("").unwrap(), "vaapi-hevc");
+        assert_eq!(normalize_preset("x264-1080").unwrap(), "x264-1080");
+        assert_eq!(normalize_preset(" X264-1080 ").unwrap(), "x264-1080");
+        let err = normalize_preset("bogus").unwrap_err();
+        assert!(
+            err.contains("use vaapi-hevc|vaapi-h264|nvenc|x264-1080"),
+            "{err}"
+        );
+        for preset in PROFILE_PRESETS {
+            assert!(err.contains(preset), "missing {preset} in {err}");
+        }
+    }
+
+    #[test]
+    fn record_encoder_settings_x264_1080_matches_live_shape_and_nv12() {
+        let v = record_encoder_settings("x264-1080", Some("/dev/dri/renderD128"));
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "rate_control": "CRF",
+                "crf": 18,
+                "preset": "veryfast",
+                "profile": "high",
+                "keyint_sec": 2,
+                "tune": "",
+            })
+        );
+        assert_eq!(v.as_object().map(|o| o.len()), Some(6));
+        assert!(v.get("vaapi_device").is_none());
+        assert_eq!(v["profile"], "high");
+        assert_eq!(v["tune"], "");
+        assert_eq!(preset_encoders("x264-1080"), ("obs_x264", "obs_x264"));
+        assert_eq!(preset_color_format("x264-1080"), "NV12");
+        assert_eq!(preset_color_format("vaapi-hevc"), "P010");
+    }
+
+    #[test]
+    fn basic_ini_output_size_only_for_x264_1080() {
+        let ini = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=2560\nOutputCY=1440\nColorFormat=P010\n";
+        let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"));
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
+        assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1080"));
+        assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
+        assert_eq!(
+            ini_get(&out, "Video", "ColorFormat").as_deref(),
+            Some("NV12")
+        );
+        for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
+            let out = basic_ini_for_preset(ini, preset, Path::new("/v/OBS-Rust"));
+            assert_eq!(
+                ini_get(&out, "Video", "OutputCX").as_deref(),
+                Some("2560"),
+                "{preset} must leave OutputCX untouched"
+            );
+            assert_eq!(
+                ini_get(&out, "Video", "OutputCY").as_deref(),
+                Some("1440"),
+                "{preset} must leave OutputCY untouched"
+            );
+            assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        }
+        // Absent output size: non-x264 presets must not add it; x264-1080 adds 1080p
+        // while leaving BaseCX/BaseCY alone.
+        let bare = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\n";
+        for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
+            let out = basic_ini_for_preset(bare, preset, Path::new("/v/OBS-Rust"));
+            assert!(ini_get(&out, "Video", "OutputCX").is_none(), "{preset}");
+            assert!(ini_get(&out, "Video", "OutputCY").is_none(), "{preset}");
+        }
+        let out = basic_ini_for_preset(bare, "x264-1080", Path::new("/v/OBS-Rust"));
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
+        assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1080"));
+        assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
+    }
+
+    #[test]
+    fn apply_profile_x264_1080_writes_gameplay_shape_and_is_idempotent() {
+        let (cfg, videos, root) = apply_profile_fixture("x264");
+        let v = apply_profile_in(&cfg, &videos, "x264-1080", false, false, 1_700_000_000).unwrap();
+        assert_eq!(v["preset"], "x264-1080");
+        assert_eq!(v["color_format"], "NV12");
+        assert_eq!(
+            v["record_encoder"],
+            serde_json::json!({
+                "rate_control": "CRF",
+                "crf": 18,
+                "preset": "veryfast",
+                "profile": "high",
+                "keyint_sec": 2,
+                "tune": "",
+            })
+        );
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "Encoder").as_deref(),
+            Some("obs_x264")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecEncoder").as_deref(),
+            Some("obs_x264")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFormat2").as_deref(),
+            Some("mkv")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFilePath").map(PathBuf::from),
+            Some(videos.clone())
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "ColorFormat").as_deref(),
+            Some("NV12")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCX").as_deref(),
+            Some("1920")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCY").as_deref(),
+            Some("1080")
+        );
+        assert_eq!(ini_get(&basic, "Video", "BaseCX").as_deref(), Some("2560"));
+        let rec: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["rate_control"], "CRF");
+        assert_eq!(rec["crf"], 18);
+        assert_eq!(rec["preset"], "veryfast");
+        assert_eq!(rec["profile"], "high");
+        assert_eq!(rec["keyint_sec"], 2);
+        assert_eq!(rec["tune"], "");
+        assert!(rec.get("vaapi_device").is_none());
+
+        // A second run is a no-op (nothing updated, no extra backups).
+        let again =
+            apply_profile_in(&cfg, &videos, "x264-1080", false, false, 1_700_000_001).unwrap();
+        assert!(json_strings(&again, "updated_files").is_empty());
+        assert!(json_strings(&again, "backups").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_x264_1080_dry_run_is_noop_on_live_style_profile() {
+        let root = std::env::temp_dir().join(format!("obs-apply-x264-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("obs-config");
+        let videos = root.join("videos");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(
+            cfg.join("user.ini"),
+            "[General]\nFirstRun=false\n\n[Basic]\nProfile=HUD Game\nProfileDir=HUD_Game\n",
+        )
+        .unwrap();
+        let basic = format!(
+            "[General]\nName=HUD Game\n\n[Output]\nMode=Advanced\n\n[SimpleOutput]\nFilePath={v}\nRecFormat2=hybrid_mp4\n\n[AdvOut]\nEncoder=ffmpeg_vaapi_tex\nRecFilePath={v}\nRecFormat2=mkv\nRecEncoder=obs_x264\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=1920\nOutputCY=1080\nColorFormat=NV12\n",
+            v = videos.display()
+        );
+        let rec = r#"{"rate_control": "CRF", "crf": 18, "preset": "veryfast", "profile": "high", "keyint_sec": 2, "tune": ""}"#;
+        std::fs::write(pdir.join("basic.ini"), &basic).unwrap();
+        std::fs::write(pdir.join("recordEncoder.json"), rec).unwrap();
+
+        assert!(profile_matches_preset_in(&basic, rec, "x264-1080", &videos));
+        let plan =
+            apply_profile_in(&cfg, &videos, "x264-1080", true, false, 1_700_000_000).unwrap();
+        assert_eq!(plan["preset"], "x264-1080");
+        assert_eq!(plan["color_format"], "NV12");
+        assert!(json_strings(&plan, "updated_files").is_empty());
+        assert!(json_strings(&plan, "backups").is_empty());
+        // Files are untouched byte-for-byte.
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("basic.ini")).unwrap(),
+            basic
+        );
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),
+            rec
+        );
+        // Changing the output size breaks the match.
+        let sized_down = basic.replace("OutputCX=1920", "OutputCX=2560");
+        assert!(!profile_matches_preset_in(
+            &sized_down,
+            rec,
+            "x264-1080",
+            &videos
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

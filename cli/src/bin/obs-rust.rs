@@ -30,7 +30,7 @@ const HUD_DESKTOP: &str = include_str!("../../../desktop/obs-studio-hud.desktop"
 
 const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
        obs-rust setup [--dry-run]\n\
-       obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]\n\
+       obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
   launches the newest ~/Applications/OBS-Studio-Rust-*.AppImage in obs.slice\n\
   overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
   --print  resolve and print the launch plan (JSON) without starting OBS\n\
@@ -42,12 +42,14 @@ const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
                    refuses while OBS is running); --dry-run only reports the plan";
 
 const APPLY_PROFILE_USAGE: &str =
-    "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]\n\
-  Applies a hardware encoder preset to the active OBS profile (user.ini ProfileDir,\n\
+    "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
+  Applies an encoder preset to the active OBS profile (user.ini ProfileDir,\n\
   else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
   recordEncoder.json (vaapi-hevc: VAAPI HEVC Main10 CQP 20 (constant quality), integer\n\
   \"profile\": 2, keyint 2, 0 B-frames, ColorFormat=P010; vaapi-h264: CBR 30000;\n\
-  nvenc: CQP 18). Existing files are backed up to *.bak-<unix_ts>\n\
+  nvenc: CQP 18; x264-1080: CPU x264 CRF 18 veryfast high, 1080p output (OutputCX/CY\n\
+  1920x1080, BaseCX/CY untouched), ColorFormat=NV12 — safe gameplay default when the\n\
+  iGPU is saturated). Existing files are backed up to *.bak-<unix_ts>\n\
   before an atomic write. Refuses to write while OBS is running; --dry-run reports\n\
   obs_running without failing and prints the plan as compact JSON.";
 
@@ -459,7 +461,10 @@ fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool), String> {
                 match args.get(i) {
                     Some(v) => preset = v.clone(),
                     None => {
-                        return Err("--preset requires a value (vaapi-hevc|vaapi-h264|nvenc)".into())
+                        return Err(
+                            "--preset requires a value (vaapi-hevc|vaapi-h264|nvenc|x264-1080)"
+                                .into(),
+                        )
                     }
                 }
             }

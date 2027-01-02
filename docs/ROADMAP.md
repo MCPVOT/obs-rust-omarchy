@@ -9,14 +9,23 @@
 
 - Cyan HUD theme variant (`themes/CyanHUD.ovt`) — glass panel palette, mono font,
   cyan hairlines, status colours, no pink/white/purple.
-- HUD Game profile: 1440p60 VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s
-  keyint, MKV on the iGPU; Mic muted. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile`
-  sets it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export
-  re-encodes to H.264 8-bit for publishing.
+- **x264-1080 gameplay preset (Wave 16)**: `HUD Game` ships CPU x264 veryfast 1080p60
+  CRF 18 (`profile: high`, `keyint_sec: 2`, `tune: ""`, `obs_x264`, NV12, 1920×1080 output
+  from a 2560×1440 base — `[Video] OutputCX/OutputCY` only; `BaseCX/BaseCY` untouched).
+  Live evidence on the Strix Halo reference: with the game running the iGPU hit its 85 W cap
+  and VAAPI HEVC Main10 1440p60 CQP 20 dropped **4421/7628 frames** (58.0 % encoding lag,
+  7.0 % render lag, 47 Mbps / 753 MB for 127 s); CPU x264 veryfast 1080p60 CRF 18 ran at
+  **5.4× realtime idle with 0 skipped frames** in a 6 s test. `obs-rust apply-profile
+  --preset x264-1080` is idempotent against the live profile (dry-run reports nothing to
+  change); `vaapi-hevc` stays the default for `DEFAULT_PROFILE_PRESET` and the VAAPI
+  HEVC Main10 (profile 2), CQP 20, P010 1440p60 preset remains available (`--preset
+  vaapi-hevc`). 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC
+  Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export re-encodes to
+  H.264 8-bit for publishing.
 - `obs.slice` cap (150 % / weight 50 / 6 G) + Rust launcher in the slice; idempotent
   `obs-rust setup [--dry-run]` installer (config.toml, obs.slice, portal drop-in, HUD desktop
-  entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc]`
-  (backups first, refuses while OBS runs).
+  entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`
+  (backups first, refuses while OBS runs; semantic no-op when the profile already matches).
 - obs-websocket enabled + **100% Rust CLI** (`obs-ws`, `obs-rec`, `obs-open`, `obs-close`,
   `obs-move`, `obs-zoom`, `obs-size`, `obs-clip`, `obs-leaderboard`, `obs-rust`), Hyprland
   keybinds, Omarchy menu row.
@@ -53,10 +62,14 @@
 - **Zero-server native Studio HUD**: standalone Tauri v2 app (`studio-app/` → `obs-studio-hud`,
   ~6 MB stripped ELF, zero Node/npm, zero listening ports, direct in-process IPC, Wayland AMD
   DMABUF guard), embedding `studio/index.html` with live preview + S/M/L/WIDE, Audio Mixer
-  mute buttons, Disk chip + low-disk guard, Profile/Encoder badge + 1-click FIX VAAPI,
+  mute buttons, Disk chip + low-disk guard, Profile/Encoder badge + `profile_preset`
+  telemetry + 1-click **FIX ENCODER** (missing/none → default preset; `obs_x264` →
+  `x264-1080` only when the profile does not match; enabled only while OBS is closed),
   inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `Esc`),
   last-output bar with `OPEN OUTPUT` (`open_path`), Demo DND cleanup, offline repair,
-  zoom-while-recording guard, whisper pill, busy feedback and keyboard shortcuts.
+  **live OBS text-scale zoom while recording** (HUD A−/100%/A+ buttons call the theme
+  override path — no recording guard, no restart; only the `--restart` fallback is guarded),
+  whisper pill, busy feedback and keyboard shortcuts.
 - **HUD inline chapters.md viewer + clip-row progress**: clip/bundle receipts carrying
   `chapters_md` load the file's text through the `get_chapters_md` Tauri IPC command
   (confined `.md` inside `videos_dir`, ≤ 256 KiB, UTF-8) into an inline monospace `<pre>`
@@ -85,8 +98,11 @@
 1. **Upstream `CyanHUD.ovt` PR** to `obs-rust/obs-studio` (a valid Yami variant — no code
    change) + PR for the VAAPI HEVC profile-id default bug (`profile` must be an integer; string
    names land as 0 → "No usable encoding profile found").
-2. **Balance pass during recording**: compare `obs-ws req GetStats` + `ffprobe` before/after
-   (preview off during gameplay, bitrate 30–40 M, keyint, VRR check); tune from data.
+2. **Gameplay capture verification (x264-1080)**: run a longer gameplay take with the game
+   active and confirm 0 skipped frames, Tctl, CPU % and x264 veryfast headroom (`GetStats` +
+   `ffprobe`: 1920×1080 60 fps h264 High CRF 18, 2560×1440 base scaled to 1920×1080 output);
+   revisit VAAPI HEVC 1440p60 only if the iGPU budget allows (preview off, bitrate/keyint
+   tuning, VRR check) — tune from data.
 3. **Fork deep-dive**: build obs-rust locally under a CPU-capped scope (Qt6 + prebuilt libs
    from obs-studio-libs), start upstreaming UI/UX fixes (theme var validation for the
    toggle_border trap, portal app-id registration warning, memory-leaks=2 at exit).

@@ -377,7 +377,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
       <h2>
         <span>Window · Scenes · Telemetry</span>
         <span class="row">
-          <button id="btnFixVaapi" class="warn compact" hidden onclick="fixVaapi()" title="Close OBS first, then apply VAAPI HEVC profile">FIX VAAPI</button>
+          <button id="btnFixEncoder" class="warn compact" hidden onclick="fixEncoder()" title="Close OBS first, then apply the matching encoder preset">FIX ENCODER</button>
           <span class="hint" id="wsAddr">—</span>
         </span>
       </h2>
@@ -396,11 +396,11 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         <button id="btnSizeFull" class="sizebtn" onclick="act('size',{preset:'full'})" title="Instant resize: fullscreen (key 4)">FULL</button>
       </div>
 
-      <div class="sublabel"><span>OBS UI Text Scale</span><span class="kbd">RESTARTS OBS</span></div>
+      <div class="sublabel"><span>OBS UI Text Scale</span><span class="kbd">LIVE</span></div>
       <div class="btngrid g3">
-        <button id="btnZoomMinus" class="zoombtn" onclick="act('zoom',{arg:'-'})" title="Shrink OBS UI text scale (restarts OBS)">A− SMALLER</button>
-        <button id="btnZoomReset" class="zoombtn" onclick="act('zoom',{arg:'0'})" title="Reset OBS UI text scale to 100% (restarts OBS)">100%</button>
-        <button id="btnZoomPlus" class="zoombtn" onclick="act('zoom',{arg:'+'})" title="Enlarge OBS UI text scale (restarts OBS)">A+ LARGER</button>
+        <button id="btnZoomMinus" class="zoombtn" onclick="act('zoom',{arg:'-'})" title="Change OBS text scale (live, no restart)">A− SMALLER</button>
+        <button id="btnZoomReset" class="zoombtn" onclick="act('zoom',{arg:'0'})" title="Change OBS text scale (live, no restart)">100%</button>
+        <button id="btnZoomPlus" class="zoombtn" onclick="act('zoom',{arg:'+'})" title="Change OBS text scale (live, no restart)">A+ LARGER</button>
       </div>
 
       <div class="subhead">Scenes</div>
@@ -504,7 +504,7 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',dndSupported:true,dndActive:false,clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
 const lastOut={sheet:'',output:'',label:'',chapters:''};
 let lbPath='';
 const actionLog=[];
@@ -521,6 +521,27 @@ function setBtn(el,disabled,disabledTitle,enabledTitle){
     el.title=enabledTitle!==undefined?enabledTitle:(ORIG_TITLE.get(el)||'');
   }
 }
+
+/* HUD_DECISION_START */
+const ZOOM_LIVE_TIP='Change OBS text scale (live, no restart)';
+function zoomControlState(st){
+  const offline=!st||!st.reachable;
+  return {disabled:offline, title:offline?'Launch OBS first':ZOOM_LIVE_TIP};
+}
+function fixEncoderDecision(st){
+  const enc=String((st&&st.encoder)||'').trim().toLowerCase();
+  const known=!!st&&typeof st.profilePreset==='string';
+  const preset=known?st.profilePreset.trim().toLowerCase():'';
+  if(!enc||enc==='none'){
+    return {hidden:false, preset:'vaapi-hevc', title:'Close OBS first, then apply the default VAAPI HEVC profile'};
+  }
+  if(enc==='obs_x264'){
+    if(!known||preset==='x264-1080') return {hidden:true, preset:'', title:''};
+    return {hidden:false, preset:'x264-1080', title:'Close OBS first, then apply the x264 1080p gameplay profile'};
+  }
+  return {hidden:true, preset:'', title:''};
+}
+/* HUD_DECISION_END */
 
 function toast(msg,bad=false){
   const el=document.getElementById('toast');
@@ -792,12 +813,14 @@ function openLastOutput(){
   if(!lastOut.output){ toast('No output file yet — run a clip export first',true); return; }
   act('open_path',{path:lastOut.output});
 }
-async function fixVaapi(){
+async function fixEncoder(){
+  const d=fixEncoderDecision(lastState);
+  if(d.hidden||!d.preset) return;
   if(lastState.reachable){
-    toast('Close OBS first, then apply VAAPI HEVC profile',true);
+    toast('Close OBS first, then apply encoder profile',true);
     return;
   }
-  const j=await act('apply_profile',{preset:'vaapi-hevc'});
+  const j=await act('apply_profile',{preset:d.preset});
   if(j&&j.ok!==false) setTimeout(refreshState,400);
 }
 function toggleRecord(){
@@ -996,17 +1019,17 @@ function applyControls(st){
   });
   document.querySelectorAll('.sizebtn').forEach(b=>setBtn(b, offline, 'Launch OBS first'));
 
-  const zoomDisabled=offline||rec;
-  const zoomTip=offline?'Launch OBS first':'Stop recording before changing OBS text scale — restarts OBS';
-  document.querySelectorAll('.zoombtn').forEach(b=>setBtn(b, zoomDisabled, zoomTip));
+  const zd=zoomControlState(st);
+  document.querySelectorAll('.zoombtn').forEach(b=>setBtn(b, zd.disabled, zd.title, zd.title));
 
-  const btnFix=document.getElementById('btnFixVaapi');
+  const fix=fixEncoderDecision(st);
+  const btnFix=document.getElementById('btnFixEncoder');
   if(btnFix){
-    const enc=String(lastState.encoder||'').toLowerCase();
-    btnFix.hidden=!(enc==='none'||enc==='obs_x264');
-    setBtn(btnFix, st.reachable,
-      'Close OBS first, then apply VAAPI HEVC profile',
-      'Apply VAAPI HEVC profile (OBS closed)');
+    btnFix.hidden=fix.hidden;
+    if(!fix.hidden){
+      setBtn(btnFix, st.reachable, fix.title,
+        'Apply '+fix.preset+' encoder profile (OBS closed)');
+    }
   }
 
   // Demo-DND capability + live indicator (optional backend fields; undefined = legacy backend = supported)
@@ -1053,6 +1076,7 @@ async function refreshState(){
     lastState.hasStream=hasStream;
     lastState.diskLow=!!d.disk_low;
     lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
+    lastState.profilePreset=typeof d.profile_preset==='string'?d.profile_preset.trim():null;
     lastState.dndSupported=d.dnd_supported!==false;
     lastState.dndActive=d.dnd_active===true;
     if(!clipLocal){
@@ -1221,6 +1245,8 @@ async function refreshState(){
     lastState.paused=false;
     lastState.hasStream=false;
     lastState.diskLow=false;
+    lastState.encoder='';
+    lastState.profilePreset=null;
     lastState.dndSupported=true;
     lastState.dndActive=false;
     const rdWarnOff=document.getElementById('recDirWarn');

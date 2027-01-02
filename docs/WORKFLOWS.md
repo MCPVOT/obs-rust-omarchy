@@ -36,12 +36,15 @@
    `obsFontScale`, so the theme override outranks it.
    The repo profile ships a `/home/user/Videos/OBS-Rust` placeholder because **OBS does not
    expand `$HOME`** in output paths — replace it with your real absolute path (or let
-   `obs-rust apply-profile` write it from `videos_dir`). Prefer a generated encoder preset
-   over copying the profile? Run `obs-rust apply-profile --preset vaapi-hevc` (or
-   `vaapi-h264` / `nvenc`) while OBS is closed — it writes `basic.ini` +
-   `recordEncoder.json` into the active profile, backs up existing files to
-   `*.bak-<unix_ts>` and refuses while OBS is running (`--dry-run` reports `obs_running`
-   without writing).
+   `obs-rust apply-profile` write it from `videos_dir`). The repo `HUD Game` profile ships
+   the **`x264-1080` gameplay default** (CPU x264 veryfast CRF 18 high, `obs_x264`, NV12,
+   1920×1080 output from a 2560×1440 base — see the iGPU-starvation note in
+   `notes/pitfalls.md`). Prefer a generated encoder preset over copying the profile? Run
+   `obs-rust apply-profile --preset x264-1080` (or `vaapi-hevc` / `vaapi-h264` / `nvenc`)
+   while OBS is closed — it writes `basic.ini` + `recordEncoder.json` into the active
+   profile, backs up existing files to `*.bak-<unix_ts>` and refuses while OBS is running
+   (`--dry-run` reports `obs_running` without writing; a profile that already matches the
+   preset is a semantic no-op).
 5. `user.ini`: `FirstRun=false`, `[Basic] Profile=HUD Game`, `ProfileDir=HUD_Game`
    (must match the folder name under `basic/profiles/`; if they disagree OBS silently
    creates a fresh default profile — see G), `[Appearance]
@@ -78,7 +81,8 @@
    (bottom-right) → OK.** (A single click only selects; Share confirms.)
 4. Verify: `obs-ws doctor` shows non-zero capture dimensions; `obs-ws preview` saves a PNG;
    the native `obs-studio-hud` shows the live preview. Also confirm `record_dir_ok: true`
-   and a VAAPI HEVC `record_encoder` — if not, the profile was reset (see G).
+   and the expected `record_encoder` (`obs_x264` for the shipped `x264-1080` gameplay
+   default, `hevc_ffmpeg_vaapi_tex` for `vaapi-hevc`) — if not, the profile was reset (see G).
 5. Permanent fix after a PipeWire restart: install the portal drop-in from `systemd/`
    (`PartOf=pipewire.service`), already done by `obs-rust setup`.
 
@@ -99,13 +103,16 @@
 3. During the take: `obs-ws chapter "Intro"` / `obs-ws chapter "RETAKE — clean pass"` (HUD
    `+ CHAPTER` / `MARK RETAKE`), optional `obs-ws req GetStats` (FPS, render ms, skipped),
    and `obs-ws pause` to reset app state. **Pause only works on the tuned profile**
-   (`Mode=Advanced`, `RecFormat2=mkv`, VAAPI HEVC): with a default Simple/hybrid profile
-   `ToggleRecordPause` reports success but `GetRecordStatus` stays `outputPaused=false`
-   and `outputBytes` keeps growing — Wave 12 `obs-ws pause` errors in that case. Verify with
-   `obs-ws req GetRecordStatus`. Live markers accumulate in `<state_dir>/active-chapters.json`;
-   on stop they are finalized to `<stem>.chapters.json` next to the recording.
-   `obs-ws mute [input] [--on|--off]` (or the HUD Audio Mixer buttons) toggles an input mute
-   live.
+   (`Mode=Advanced`, `RecFormat2=mkv` — `x264-1080` or VAAPI HEVC): with a default
+   Simple/hybrid profile `ToggleRecordPause` reports success but `GetRecordStatus` stays
+   `outputPaused=false` and `outputBytes` keeps growing — Wave 12 `obs-ws pause` errors in
+   that case. Verify with `obs-ws req GetRecordStatus`. Live markers accumulate in
+   `<state_dir>/active-chapters.json`; on stop they are finalized to `<stem>.chapters.json`
+   next to the recording. `obs-ws mute [input] [--on|--off]` (or the HUD Audio Mixer
+   buttons) toggles an input mute live. For gameplay recording use the `x264-1080` profile:
+   with a game running, the iGPU hits its 85 W cap and VAAPI HEVC 1440p60 CQP 20 dropped
+   58.0 % of frames (4421/7628), while x264 veryfast 1080p60 CRF 18 is safe (5.4× realtime
+   headroom, 0 skipped frames in a 6 s test).
 4. Stop with `F2` (global stop) or `SUPER+ALT+O` (toggle). File: `~/Videos/OBS-Rust/<ts>.mkv` (+ `.chapters.json` sidecar).
    If files land in `~` instead, the profile was reset (see G) — `doctor` shows
    `record_dir_ok: false`.
@@ -124,12 +131,13 @@
 | What | How |
 |---|---|
 | UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, live: upserts `--font_base_value` in `themes/CyanHUD.ovt` inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true` — set by `obs-rust setup`; instant, works while recording; `--restart` or missing AutoReload falls back to `FontScale` + OBS restart) |
-| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc` (OBS closed; backs up; `--dry-run` first) |
+| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default, `vaapi-hevc` = 1440p60 GPU Main10) |
 | Recording dir / profile reset | `obs-ws doctor` → `encoders.profile_dir`, `record_dir`, `record_dir_ok`; repair per G |
 | Demo DND backend | `omarchy-shell notifications setDnd on\|off` (Omarchy 4.6), fallback `makoctl` → `dunstctl`; HUD checkbox disabled if `dnd_supported:false` |
 | OBS window size | `obs-size small\|medium\|large\|full\|+\|-` (instant, transform-aware) |
 | Studio HUD size | preview `S / M / L / WIDE`, HUD zoom `+ / - / 0` |
-| Recording bitrate | `obs-rust apply-profile` or edit `profiles/HUD Game/recordEncoder.json` → restart OBS |
+| Recording bitrate | `obs-rust apply-profile --preset …` (semantic no-op if profile matches) or edit `profiles/HUD Game/recordEncoder.json` → restart OBS |
+| Gameplay capture | use `x264-1080` while the game runs (iGPU 85 W cap starves VAAPI HEVC 1440p60: 58 % skipped); see `notes/pitfalls.md` |
 | Audio mute | `obs-ws mute` (list) / `obs-ws mute Mic/Aux --on` (or HUD Audio Mixer) |
 | Move OBS screen | `SUPER+ALT+M` (`obs-move`, left↔right, centred) |
 | Close / focus / launch | `SUPER+ALT+SHIFT+O` / `SUPER+ALT+K` / `obs-open` |
@@ -164,7 +172,8 @@ paste-ready tasks. Every PR must attach evidence; the leaderboard
 ## G. Profile reset / recordings landing in `~` (repair)
 
 Symptom: `obs-ws doctor` shows `encoders.profile_dir` = `.../basic/profiles/HUD_Game` with
-`record_encoder` not `hevc_ffmpeg_vaapi_tex` (often none/x264), `record_dir` = `/home/<user>`
+`record_encoder` not the expected preset encoder (`obs_x264` for `x264-1080`, or
+`hevc_ffmpeg_vaapi_tex` for `vaapi-hevc`; often none/x264), `record_dir` = `/home/<user>`
 (not `~/Videos/OBS-Rust`) and `record_dir_ok: false`. RECORD works, but clips land in `~` so
 `obs-clip list` and the HUD clips list stay empty, and `obs-ws pause` stops working.
 
@@ -176,18 +185,19 @@ creates a fresh default `HUD_Game/` profile (1920×1080@30 / 1280×720 output, S
 bad output path`.
 
 Fix (OBS closed — `obs-close`):
-1. `obs-rust apply-profile --preset vaapi-hevc --dry-run` (reports the target profile dir and
-   `obs_running` without writing).
-2. Run it for real: writes `basic.ini` (Advanced, MKV, `[Video] ColorFormat=P010`, absolute
-   `RecFilePath` from `config.toml` `videos_dir`, integer `"profile": 2` — VAAPI HEVC Main10,
-   CQP 20 constant quality, 2 s keyint — in `recordEncoder.json`) into the **active**
-   profile dir, backing up to `*.bak-<unix_ts>`.
+1. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`; reports the target
+   profile dir and `obs_running` without writing; a matching profile is a semantic no-op).
+2. Run it for real: writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
+   `config.toml` `videos_dir`, `[Video] ColorFormat=NV12` and `OutputCX/OutputCY=1920/1080`
+   for `x264-1080`; or `ColorFormat=P010` + 1440p output + integer `"profile": 2` VAAPI HEVC
+   Main10 CQP 20 2 s keyint for `vaapi-hevc`) into the **active** profile dir, backing up to
+   `*.bak-<unix_ts>`.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your real
    absolute path.
 4. Reopen OBS (`obs-open` / `obs-studio-hud`) → `obs-ws doctor`: `profile_dir` points at the
-   tuned dir, `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`, encoder
-   `hevc_ffmpeg_vaapi_tex`, format `mkv`.
+   tuned dir, `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`, encoder `obs_x264`
+   (x264-1080) or `hevc_ffmpeg_vaapi_tex` (vaapi-hevc), format `mkv`.
 5. Verify PAUSE: start a take → `obs-ws pause` → `obs-ws req GetRecordStatus` shows
    `outputPaused: true` and a frozen `outputBytes` → resume. (Only Advanced/MKV profiles can
    pause; the HUD shows an amber `REC DIR !` chip when `record_dir_ok` is false.)

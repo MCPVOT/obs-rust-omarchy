@@ -15,17 +15,21 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
    `obs-ws repair` and complete the picker (see `docs/WORKFLOWS.md` B). If
    `record_dir_ok` is false or `encoders.profile_dir` ends in `HUD_Game`, OBS reset your
    profile — see step 2b / `docs/WORKFLOWS.md` G.
-2. Confirm the hardware encoder is active: `obs-ws doctor` reports the configured encoder; if
-   it is `obs_x264`/`none`, close OBS and run
-   `obs-rust apply-profile --preset vaapi-hevc` (or `vaapi-h264` / `nvenc`; backs up the
-   active profile files, refuses while OBS runs). The HUD also shows the active
-   profile/encoder badge with a 1-click **FIX VAAPI** button that does the same. The profile
-   must be `Mode=Advanced` + MKV + VAAPI HEVC for **PAUSE** to work (see §2).
+2. Confirm the encoder is intentional: `obs-ws doctor` reports the configured encoder. On
+   Strix Halo the safe gameplay default is `x264-1080` (`obs_x264`, veryfast CRF 18 1080p60);
+   with a game running the iGPU hits its 85 W cap and VAAPI HEVC 1440p60 drops ~58 % of
+   frames. If the encoder is missing/`none`, close OBS and run
+   `obs-rust apply-profile --preset vaapi-hevc` (or `--preset vaapi-h264` / `nvenc` / `x264-1080`;
+   backs up the active profile files, refuses while OBS runs; a matching profile is a no-op).
+   The HUD shows the active profile/encoder badge with a 1-click **FIX ENCODER** button
+   (missing/none → default preset; `obs_x264` → `x264-1080` only when the profile does not
+   match; hidden when it already matches; disabled while OBS runs). The profile must be
+   `Mode=Advanced` + MKV for **PAUSE** to work (see §2) — `x264-1080` qualifies.
 2b. If `doctor` showed the wrong profile dir (`.../profiles/HUD_Game`) or `record_dir_ok:
    false`, run the apply-profile repair *before* recording: close OBS → `obs-rust
-   apply-profile --preset vaapi-hevc --dry-run` → run for real → reopen → `doctor` shows
-   `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`. Never write `$HOME/...` into
-   `basic.ini` — OBS does not expand it.
+   apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`) → run for real → reopen →
+   `doctor` shows `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`. Never write
+   `$HOME/...` into `basic.ini` — OBS does not expand it.
 3. `obs-ws selftest` proves the stack end to end: `obs-rust setup --dry-run`, the 2-tool MCP
    byte budget, `obs-clip list`, disk space and zero HUD listening sockets.
 4. Switch to your clean showcase scene:
@@ -61,10 +65,10 @@ obs-ws chapter "RETAKE — bad take"     # removed automatically by autocut/bund
 obs-ws pause
 ```
 
-PAUSE works **only** on the tuned profile (`Mode=Advanced`, `RecFormat2=mkv`, VAAPI HEVC).
-With a default Simple/hybrid profile `ToggleRecordPause` reports success but `GetRecordStatus`
-keeps `outputPaused=false` and `outputBytes` keeps growing (an OBS limitation) — Wave 12
-`obs-ws pause` returns an error in that case. Verify a real pause with
+PAUSE works **only** on the tuned profile (`Mode=Advanced`, `RecFormat2=mkv` — `x264-1080`
+or VAAPI HEVC). With a default Simple/hybrid profile `ToggleRecordPause` reports success but
+`GetRecordStatus` keeps `outputPaused=false` and `outputBytes` keeps growing (an OBS
+limitation) — Wave 12 `obs-ws pause` returns an error in that case. Verify a real pause with
 `obs-ws req GetRecordStatus` (`outputPaused:true` and `outputBytes` frozen).
 
 Live markers are appended to `<state_dir>/active-chapters.json` (reset on record start).
@@ -150,13 +154,14 @@ While a long bundle/clip runs its clip row shows `clipping… OP · Ns` with ela
 The HUD also shows the
 **Audio Mixer** mute buttons, the **Disk** chip (red when `disk_low`, which also refuses
 `StartRecord` under 10 GiB free unless forced), the amber **`REC DIR !`** chip when
-`record_dir_ok` is false (recording not landing in `videos_dir`). The HUD's `A−/A+` buttons
-still use the legacy restart path and are blocked while recording; the CLI `obs-zoom` is
-live — it upserts `--font_base_value: N;` inside `@OBSThemeVars` of the active theme
-(`themes/CyanHUD.ovt`; needs `[Appearance] AutoReload=true`, ensured by `obs-rust setup`), so
-UI text rescales instantly even while recording with no restart. The `FontScale` slider only
-affects themes that use `obsFontScale` (`--restart`, or missing AutoReload/theme, falls back
-to `FontScale` + OBS restart). The HUD also prepares the Wave 11
+`record_dir_ok` is false (recording not landing in `videos_dir`). The HUD's `A−/100%/A+`
+buttons use the same live path as `obs-zoom` — they upsert `--font_base_value: N;` inside
+`@OBSThemeVars` of the active theme (`themes/CyanHUD.ovt`; needs `[Appearance]
+AutoReload=true`, ensured by `obs-rust setup`), so UI text rescales instantly even while
+recording with no restart and no recording guard (enabled whenever OBS is reachable). The
+`FontScale` slider only affects themes that use `obsFontScale` (`--restart`, or missing
+AutoReload/theme, falls back to `FontScale` + OBS restart and keeps the recording guard).
+The HUD also prepares the Wave 11
 controls — scene **Sources** visibility toggles, an optional **AUTO-STOP** minute limit, and
 a collapsible **Recent Log** with 1-click **OPEN** — and gracefully ignores those fields when
 the backend is older. Its compact layout fits 1100×863 (styled select/checkbox, 2 transport

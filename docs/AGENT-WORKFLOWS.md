@@ -56,13 +56,16 @@ localhost obs-websocket session with single-line JSON responses:
     `pause` (errors on non-Advanced/MKV profiles), `scene [name]`, `chapter <label>`,
     `preview [out.png]`.
   - `window` — `open | close | move | hud`, `size small|medium|large|full|+|-`,
-    `zoom +|-|0|N` (zoom is refused while a recording is active — it restarts OBS).
+    `zoom +|-|0|N` (live theme override — works while recording; only the legacy
+    `--restart` fallback restarts OBS and is recording-guarded).
   - `clip <op> [path]` — `list | probe | remux | web | vertical | blur | sheet | autocut |
     trim | bundle | captions` with args `{op, path?, region?, res?, start?, end?, web?,
     vertical?, burn?, model?}` (`model` passes a `ggml-*.bin` path to `captions`).
-  - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc`
-    (default `vaapi-hevc`) into the active OBS profile with `*.bak-<ts>` backups; args
-    `{preset?, dry_run?}`; refuses while OBS is running.
+  - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc |
+    x264-1080` (default `vaapi-hevc`; `x264-1080` = safe gameplay default on Strix Halo:
+    `obs_x264` veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080) into the active OBS
+    profile with `*.bak-<ts>` backups; args `{preset?, dry_run?}`; refuses while OBS is
+    running; a matching profile is a semantic no-op.
 - `obs_help` — terse `obs_ctl` usage and examples (lazy reference; no schema bloat).
 
 `obs-ws mcp --full` opts into 8 separate tools (`obs_doctor`, `obs_repair`, `obs_status`,
@@ -155,8 +158,10 @@ in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
   and **CLIPS & GPU EXPORT**
 - **Audio Mixer** mute buttons, a **Disk** chip with a low-disk REC guard, an amber
   **`REC DIR !`** chip when `record_dir_ok` is false (wrong/reset profile output path), and
-  an active **Profile · Encoder** badge with a 1-click amber **FIX VAAPI** button (enabled
-  only while OBS is closed; tooltip explains why when OBS is running)
+  an active **Profile · Encoder** badge with a 1-click amber **FIX ENCODER** button (enabled
+  only while OBS is closed; missing/none → default preset, `obs_x264` → `x264-1080` only if
+  the profile does not match; `profile_preset` in `get_state` tells the HUD when it matches)
+  and live zoom buttons that work while recording (no guard/restart)
 - Clip rows with `AUTO-CUT`, `BUNDLE`, `CAPTIONS`, `REMUX MP4`, `WEB 1080P`, `9:16 VERTICAL`,
   `SHEET QA`, plus inline **TRIM** and **BLUR** drawers inside the card (no `window.prompt`),
   busy/disabled feedback while long GPU actions run (the active row shows `clipping… OP · Ns`
@@ -170,24 +175,27 @@ in-process Rust IPC via `window.__TAURI__.core.invoke`) with:
   recordings folder); `.png` clips in the list open straight into the lightbox
 - Keyboard shortcuts when not typing in an input: `R` record, `P` pause, `1/2/3/4` OBS window
   Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the lightbox (shown as the hint
-  `R record · P pause · 1–4 window size · +/− zoom`). Font-zoom buttons are blocked while
-  recording (`obs-zoom` restarts OBS).
+  `R record · P pause · 1–4 window size · +/− zoom`). Font-zoom buttons use the live theme
+  override (enabled whenever OBS is reachable — works while recording, no guard/restart).
 - Compact layout fits 1100×863: styled select/checkbox, 2 compact transport rows, PREVIEW
   S/M/L/WIDE tags, `get_state` exposes `record_dir`, `record_dir_ok`, `dnd_supported`,
   `dnd_active`.
 - The `HERMES / MCP AGENTS` tab with a copy-ready `obs-ws mcp` config and demo prompt
 
 ### 5. Apply-profile repair (profile reset / clips landing in `~`)
-Symptom: `obs-ws doctor` shows `encoders.profile_dir` ending in `HUD_Game` with a non-VAAPI
-`record_encoder` / `record_dir` = `/home/<user>`, recording saves to `~` (`obs-clip list`
-stays empty), and pause silently stops working. OBS created a fresh default profile because
-`user.ini` `ProfileDir=HUD_Game` did not match the tuned `HUD Game/` folder. Fix:
+Symptom: `obs-ws doctor` shows `encoders.profile_dir` ending in `HUD_Game` with an
+unexpected `record_encoder` / `record_dir` = `/home/<user>`, recording saves to `~`
+(`obs-clip list` stays empty), and pause silently stops working. OBS created a fresh
+default profile because `user.ini` `ProfileDir=HUD_Game` did not match the tuned
+`HUD Game/` folder. Fix:
 1. `obs-close` (OBS rewrites `user.ini`/profile on exit; `apply-profile` refuses while OBS
    runs).
-2. `obs-rust apply-profile --preset vaapi-hevc --dry-run` → then run for real (backups to
-   `*.bak-<ts>`). It writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
-   `videos_dir`, `[Video] ColorFormat=P010`) + `recordEncoder.json` (integer `"profile": 2`
-   for VAAPI HEVC Main10, CQP 20 constant quality, 2 s keyint).
+2. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`) → then run for
+   real (backups to `*.bak-<ts>`; a matching profile is a semantic no-op). It writes
+   `basic.ini` (Advanced, MKV, absolute `RecFilePath` from `videos_dir`) +
+   `recordEncoder.json` for the chosen preset: `x264-1080` = `obs_x264` CRF 18 veryfast
+   high, NV12, OutputCX/CY 1920/1080 (BaseCX/CY untouched); `vaapi-hevc` = VAAPI HEVC
+   Main10 integer profile 2, CQP 20, P010, 2 s keyint, 1440p.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into the live
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your
    absolute path.

@@ -23,19 +23,22 @@ from the log.
 ```
 Repository: obs-rust-omarchy.
 Run `obs-ws doctor` (read-only) and `obs-ws selftest` first; record a 10 s test clip with the
-current profile (obs-rec twice), then ffprobe it: expect hevc Main10 (profile 2) 2560x1440
-60/1 + aac 48k stereo, VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint,
-MKV; capture obs-ws req GetStats (activeFps, averageFrameRenderTime) and
-`sensors` Tctl rows during the clip. Rules: VAAPI HEVC only (profile int 2; 10-bit needs
-`[Video] ColorFormat=P010`, which `apply-profile` sets; HEVC Main-10 playback requires a
-10-bit-capable decoder; `obs-clip web` export re-encodes to H.264 8-bit for publishing);
-if the active
-encoder is obs_x264/none cite `obs-ws doctor` and propose `obs-rust apply-profile
---preset vaapi-hevc` with OBS closed (it backs up existing files; --dry-run reports
-obs_running and the planned files first); verify Mic/Aux is muted via `obs-ws mute`;
-never x264 on the main path; OBS stays in obs.slice; Tctl must stay below thermal_guard_c
-(default 87 °C — enforced by obs-clip); stop if the guard fires. Propose: bitrate (30–40 M),
-keyint, bframes, preview off during gameplay.
+current profile (obs-rec twice), then ffprobe it. On the Strix Halo reference the gameplay
+default is `x264-1080`: 1920x1080 60/1 h264 High, CRF 18 veryfast, `obs_x264`, NV12,
+OutputCX/CY 1920x1080 (BaseCX/CY 2560x1440), MKV + aac 48k stereo; `vaapi-hevc` is
+2560x1440 60/1 hevc Main10 (profile 2), CQP 20 constant quality, P010, 2 s keyint, MKV.
+Capture obs-ws req GetStats (activeFps, averageFrameRenderTime) and `sensors` Tctl rows
+during the clip. Rules: with a game running the iGPU hits its 85 W cap and VAAPI HEVC
+1440p60 CQP 20 dropped 4421/7628 frames (58.0 % encoding lag, 7.0 % render lag); x264
+veryfast 1080p60 CRF 18 is the safe gameplay default (5.4× realtime idle, 0 skipped frames
+in a 6 s test). If the encoder is missing/none cite `obs-ws doctor` and propose `obs-rust
+apply-profile --preset vaapi-hevc` (or `x264-1080` for gameplay) with OBS closed (it backs
+up existing files; --dry-run reports obs_running and planned files first; a matching
+profile is a no-op); verify Mic/Aux is muted via `obs-ws mute`;
+never VAAPI HEVC 1440p60 while a game saturates the iGPU; OBS stays in obs.slice; Tctl must
+stay below thermal_guard_c (default 87 °C — enforced by obs-clip); stop if the guard fires.
+Propose: x264 CRF/preset, keyint, preview off during gameplay, or VAAPI HEVC bitrate/keyint
+only when the iGPU budget allows.
 Deliver: before/after table + settings diff + data.
 ```
 
@@ -93,10 +96,11 @@ carry data.output/sheet_png/web_mp4/chapters_md/vertical_mp4/srt. Preserve the e
 Wave 7-9 behaviour: inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (#lightbox, Esc + ×
 CLOSE, OPEN FILE via open_path), last-output bar (VIEW SHEET / VIEW CHAPTERS / OPEN OUTPUT),
 clip-row "clipping…" busy/progress state for long bundles (elapsed ticker + clip_progress),
-Audio Mixer, Disk chip, FIX VAAPI button
-(visible for encoder none/obs_x264, enabled only while OBS is closed, tooltip "Close OBS
-first, then apply VAAPI HEVC profile"), Demo DND cleanup, offline repair, and the
-zoom-while-recording guard.
+Audio Mixer, Disk chip, FIX ENCODER button
+(visible for encoder none/missing → default preset; `obs_x264` → `x264-1080` only when
+`profile_preset` is not `x264-1080`; enabled only while OBS is closed), Demo DND cleanup,
+offline repair, and live zoom buttons enabled whenever OBS is reachable (tooltip "Change OBS
+text scale (live, no restart)", no recording guard).
 Verify: node --check on the extracted <script> block, dispatch-action payload tests in
 studio-app/, grep leak guard (no /home/ paths, #fff, pink/purple, fetch(, window.prompt),
 and rebuild the app binary (cargo build --release --manifest-path studio-app/Cargo.toml)
