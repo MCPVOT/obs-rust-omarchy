@@ -14,10 +14,10 @@ use obs_rust_cli::{
     obs_window_address, obs_ws_addr, obs_ws_config_path, obs_ws_public_config, portal_status,
     record_action_with_demo_force, record_action_with_force, record_dir_ok, record_output_dir,
     repair_offline_message, repair_portal, repair_session, repair_session_with_portal,
-    resize_obs_window, resolve_capture_input, run_sibling, scene_action_with, scene_sources,
-    set_source_enabled, spawn_hud, state_dir, state_snapshot_status_offline,
-    state_snapshot_status_with, toggle_input_mute, truncate_chars, truthy_value, window_close,
-    window_move, window_open, zoom_obs_font, Ws,
+    replay_action_with, resize_obs_window, resolve_capture_input, run_sibling, scene_action_with,
+    scene_sources, set_source_enabled, spawn_hud, state_dir, state_snapshot_status_offline,
+    state_snapshot_status_with, stream_action_with, toggle_input_mute, truncate_chars,
+    truthy_value, window_close, window_move, window_open, zoom_obs_font, Ws,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -390,6 +390,50 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                         failed("mute", &r);
                         Ok(1)
                     }
+                }
+            }
+        }
+        "stream" => {
+            let mode = args.get(2).map(String::as_str).unwrap_or("state");
+            if let Err(e) = obs_rust_cli::parse_stream_mode(Some(mode)) {
+                eprintln!("obs-ws: {e}");
+                return Ok(2);
+            }
+            match stream_action_with(ws, mode) {
+                Ok(v) => {
+                    println!("{}", pretty(&v));
+                    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        Ok(0)
+                    } else {
+                        failed("stream", &v);
+                        Ok(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("obs-ws: {e}");
+                    Ok(1)
+                }
+            }
+        }
+        "replay" => {
+            let mode = args.get(2).map(String::as_str).unwrap_or("state");
+            if let Err(e) = obs_rust_cli::parse_replay_mode(Some(mode)) {
+                eprintln!("obs-ws: {e}");
+                return Ok(2);
+            }
+            match replay_action_with(ws, mode) {
+                Ok(v) => {
+                    println!("{}", pretty(&v));
+                    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        Ok(0)
+                    } else {
+                        failed("replay", &v);
+                        Ok(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("obs-ws: {e}");
+                    Ok(1)
                 }
             }
         }
@@ -1110,7 +1154,7 @@ const MCP_PROTOCOL: &str = "2024-11-05";
 const MCP_SERVER_NAME: &str = "obs-rust-mcp";
 const MCP_SERVER_VERSION: &str = "0.2.0";
 
-const OBS_CTL_DESC: &str = "OBS control: status, audio, doctor, repair, record, pause, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
+const OBS_CTL_DESC: &str = "OBS control: status, audio, doctor, repair, record, pause, stream, replay, scene, chapter, preview, window, clip (incl. bundle/captions). Pass arg/args; see obs_help.";
 const OBS_HELP_DESC: &str = "Show terse obs_ctl usage and examples.";
 
 const OBS_HELP: &str = "\
@@ -1125,6 +1169,11 @@ ops:
                              args {demo:true} toggles mako DND + demo-dnd.active marker;
                              args {force:true} bypasses the <10 GiB low-disk guard)
   pause                      toggle record pause
+  stream [start|stop|toggle|state] stream control (default state: outputActive,
+                             outputReconnecting, outputTimecode, outputDuration,
+                             outputCongestion, outputBytes, outputSkippedFrames, outputTotalFrames)
+  replay [start|stop|toggle|save|state|last] replay buffer control (state: outputActive/outputBytes;
+                             save returns saved_path from GetLastReplayBufferReplay)
   scene [name]               switch scene (omit arg to list scenes); args {list_sources:true}
                              lists sources of current/scene arg as [{id,name,enabled}];
                              args {toggle_item_id:N, enabled?:bool} shows/hides a scene item
@@ -1144,6 +1193,8 @@ examples:
   {op:\"audio\"}
   {op:\"audio\", arg:\"Mic/Aux\", args:{muted:true}}
   {op:\"record\", arg:\"start\"}
+  {op:\"stream\", arg:\"state\"}
+  {op:\"replay\", arg:\"save\"}
   {op:\"scene\", arg:\"Demo\"}
   {op:\"scene\", args:{list_sources:true}}
   {op:\"scene\", args:{toggle_item_id:4, enabled:false}}
@@ -1248,6 +1299,8 @@ enum CtlOp {
     Repair,
     Record,
     Pause,
+    Stream,
+    Replay,
     Scene,
     Chapter,
     Preview,
@@ -1264,6 +1317,8 @@ fn ctl_op(op: &str) -> Option<CtlOp> {
         "repair" => Some(CtlOp::Repair),
         "record" => Some(CtlOp::Record),
         "pause" => Some(CtlOp::Pause),
+        "stream" => Some(CtlOp::Stream),
+        "replay" => Some(CtlOp::Replay),
         "scene" => Some(CtlOp::Scene),
         "chapter" => Some(CtlOp::Chapter),
         "preview" => Some(CtlOp::Preview),
@@ -1363,7 +1418,7 @@ fn mcp_tools(full: bool) -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "scene", "chapter", "preview", "window", "clip", "apply_profile"]
+                        "enum": ["status", "audio", "doctor", "repair", "record", "pause", "stream", "replay", "scene", "chapter", "preview", "window", "clip", "apply_profile"]
                     },
                     "arg": {"type": "string"},
                     "args": {"type": "object"}
@@ -1637,6 +1692,26 @@ fn mcp_ctl(session: &mut McpSession, args: &Value) -> Result<String, String> {
         CtlOp::Pause => session
             .with_ws(|ws| record_action_with_demo_force(ws, "pause", false, false))
             .map(|v| v.to_string()),
+        CtlOp::Stream => {
+            let mode = arg_str(&sub, "action")
+                .or_else(|| arg_str(&sub, "mode"))
+                .or(arg)
+                .unwrap_or_else(|| "state".into());
+            let mode = mode.trim().to_string();
+            session
+                .with_ws(|ws| stream_action_with(ws, &mode))
+                .map(|v| v.to_string())
+        }
+        CtlOp::Replay => {
+            let mode = arg_str(&sub, "action")
+                .or_else(|| arg_str(&sub, "mode"))
+                .or(arg)
+                .unwrap_or_else(|| "state".into());
+            let mode = mode.trim().to_string();
+            session
+                .with_ws(|ws| replay_action_with(ws, &mode))
+                .map(|v| v.to_string())
+        }
         CtlOp::Scene => mcp_scene(session, &sub, arg.as_deref()),
         CtlOp::Chapter => {
             let label = arg_str(&sub, "label")
@@ -1831,8 +1906,9 @@ fn mcp_main(full: bool) -> i32 {
 }
 
 const USAGE: &str = "usage: obs-ws [info|list|settings [input]|props [input]|toggle-record|\n\
-       start-record|stop-record|chapter <label>|pause|scene [name]|sources [scene]|source-toggle <item_id> [--on|--off]|mute [input] [--on|--off]|\n\
-       req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]";
+       start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|\n\
+       replay [start|stop|toggle|save|state|last]|scene [name]|sources [scene]|source-toggle <item_id> [--on|--off]|\n\
+       mute [input] [--on|--off]|req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -2000,11 +2076,19 @@ mod tests {
         }
         let ctl = &tools[0];
         let props = &ctl["inputSchema"]["properties"];
-        assert!(props["op"]["enum"].as_array().unwrap().len() == 12);
+        assert!(props["op"]["enum"].as_array().unwrap().len() == 14);
         assert!(props["op"]["enum"]
             .as_array()
             .unwrap()
             .contains(&json!("audio")));
+        assert!(props["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("stream")));
+        assert!(props["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replay")));
         assert!(props["op"]["enum"]
             .as_array()
             .unwrap()
@@ -2062,6 +2146,14 @@ mod tests {
         assert!(text.contains("demo:true"));
         assert!(text.contains("default x264-1080"), "{text}");
         assert!(text.contains("vaapi-hevc = no-game iGPU path"), "{text}");
+        assert!(text.contains("stream [start|stop|toggle|state]"), "{text}");
+        assert!(
+            text.contains("replay [start|stop|toggle|save|state|last]"),
+            "{text}"
+        );
+        assert!(text.contains("saved_path"), "{text}");
+        assert!(USAGE.contains("stream [start|stop|toggle|state]"));
+        assert!(USAGE.contains("replay [start|stop|toggle|save|state|last]"));
         assert!(!text.contains("default vaapi-hevc"), "{text}");
         let r = rpc_call(
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"obs_help","arguments":{}}}"#,
@@ -2173,6 +2265,9 @@ mod tests {
         assert_eq!(ctl_op("repair"), Some(CtlOp::Repair));
         assert_eq!(ctl_op("record"), Some(CtlOp::Record));
         assert_eq!(ctl_op("pause"), Some(CtlOp::Pause));
+        assert_eq!(ctl_op("stream"), Some(CtlOp::Stream));
+        assert_eq!(ctl_op("replay"), Some(CtlOp::Replay));
+        assert_eq!(ctl_op(" STREAM "), Some(CtlOp::Stream));
         assert_eq!(ctl_op("scene"), Some(CtlOp::Scene));
         assert_eq!(ctl_op("chapter"), Some(CtlOp::Chapter));
         assert_eq!(ctl_op("preview"), Some(CtlOp::Preview));

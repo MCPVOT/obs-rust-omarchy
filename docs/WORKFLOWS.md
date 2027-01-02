@@ -39,12 +39,15 @@
    `obs-rust apply-profile` write it from `videos_dir`). The repo `HUD Game` profile ships
    the **`x264-1080` gameplay default** (CPU x264 veryfast CRF 18 high, `obs_x264`, NV12,
    1920×1080 output from a 2560×1440 base — see the iGPU-starvation note in
-   `notes/pitfalls.md`). Prefer a generated encoder preset over copying the profile? Run
+   `notes/pitfalls.md`) and enables the replay buffer in both `[AdvOut]` and `[SimpleOutput]`
+   (`RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay`). Prefer a generated
+   encoder preset over copying the profile? Run
    `obs-rust apply-profile --preset x264-1080` (or `vaapi-hevc` / `vaapi-h264` / `nvenc`)
    while OBS is closed — it writes `basic.ini` + `recordEncoder.json` into the active
    profile, backs up existing files to `*.bak-<unix_ts>` and refuses while OBS is running
    (`--dry-run` reports `obs_running` without writing; a profile that already matches the
-   preset is a semantic no-op).
+   preset is a semantic no-op). `--replay-buffer <sec>` overrides the replay lookback
+   (default 60 s with `x264-1080`).
 5. `user.ini`: `FirstRun=false`, `[Basic] Profile=HUD Game`, `ProfileDir=HUD_Game`
    (must match the folder name under `basic/profiles/`; if they disagree OBS silently
    creates a fresh default profile — see G), `[Appearance]
@@ -126,12 +129,34 @@
    long bundle/clip runs, its clip row shows `clipping… OP · Ns` with elapsed seconds instead
    of a silent list.
 
+## C2. Replay buffer & stream control
+
+- `obs-ws replay start|stop|toggle|save|state|last` (JSON; default `state`):
+  `state` → `{outputActive, outputBytes}`, `save` → `SaveReplayBuffer` then
+  `GetLastReplayBufferReplay` and prints `saved_path`, `last` → the last saved path.
+  Saving writes `Replay <timestamp>.mkv` (or OBS's container) into the recording dir
+  (`~/Videos/OBS-Rust`) using `RecRBPrefix=Replay`.
+- The replay buffer must be enabled in the profile (`RecRB=true`, `RecRBTime`, `RecRBSize`,
+  `RecRBPrefix` in **both** `[AdvOut]` and `[SimpleOutput]`) and OBS must be restarted after
+  the profile change; `obs-rust apply-profile --preset x264-1080` writes the 60 s / 1024 MB
+  defaults while OBS is closed. On a profile with `RecRB=false`, `obs-ws replay start`
+  fails — report the requestStatus and enable the profile keys first.
+- HUD: 1-click **SAVE REPLAY** next to RECORD calls the replay save path; it is disabled
+  with a hint (`Replay buffer is off — start it with obs-ws replay start`) unless
+  `get_state.replay.outputActive` is true.
+- `obs-ws stream start|stop|toggle|state` (JSON; default `state` → `outputActive`,
+  `outputReconnecting`, `outputTimecode`, `outputDuration`, `outputCongestion`,
+  `outputBytes`, `outputSkippedFrames`, `outputTotalFrames`; start/stop/toggle return a
+  short receipt). `get_state` carries `stream` and `replay` responseData snapshots.
+
 ## D. Tune things (no rebuild)
 
 | What | How |
 |---|---|
 | UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, live: upserts `--font_base_value` in `themes/CyanHUD.ovt` inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true` — set by `obs-rust setup`; instant, works while recording; `--restart` or missing AutoReload falls back to `FontScale` + OBS restart) |
-| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (`--preset` omitted → `x264-1080`; OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default, `vaapi-hevc` = no-game iGPU 1440p60 GPU Main10) |
+| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (`--preset` omitted → `x264-1080`; OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default with replay buffer on, `vaapi-hevc` = no-game iGPU 1440p60 GPU Main10); `--replay-buffer <sec>` overrides `RecRBTime` (default 60) |
+| Replay buffer | `obs-ws replay start\|stop\|toggle\|save\|state\|last` (JSON; `save` prints `saved_path`); HUD **SAVE REPLAY**; profile keys `RecRB`/`RecRBTime`/`RecRBSize`/`RecRBPrefix` in `[AdvOut]` + `[SimpleOutput]` |
+| Stream control | `obs-ws stream start\|stop\|toggle\|state` (JSON; `state` has 8 stream fields; `get_state.stream`) |
 | Recording dir / profile reset | `obs-ws doctor` → `encoders.profile_dir`, `record_dir`, `record_dir_ok`; repair per G |
 | Demo DND backend | `omarchy-shell notifications setDnd on\|off` (Omarchy 4.6), fallback `makoctl` → `dunstctl`; HUD checkbox disabled if `dnd_supported:false` |
 | OBS window size | `obs-size small\|medium\|large\|full\|+\|-` (instant, transform-aware) |
@@ -189,9 +214,11 @@ Fix (OBS closed — `obs-close`):
    profile dir and `obs_running` without writing; a matching profile is a semantic no-op).
 2. Run it for real: writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
    `config.toml` `videos_dir`, `[Video] ColorFormat=NV12` and `OutputCX/OutputCY=1920/1080`
-   for `x264-1080`; or `ColorFormat=P010` + 1440p output + integer `"profile": 2` VAAPI HEVC
-   Main10 CQP 20 2 s keyint for `vaapi-hevc`) into the **active** profile dir, backing up to
-   `*.bak-<unix_ts>`.
+   for `x264-1080`, plus the replay buffer keys `RecRB=true`, `RecRBTime=60`,
+   `RecRBSize=1024`, `RecRBPrefix=Replay` in both `[AdvOut]` and `[SimpleOutput]` — override
+   the lookback with `--replay-buffer <sec>`; or `ColorFormat=P010` + 1440p output +
+   integer `"profile": 2` VAAPI HEVC Main10 CQP 20 2 s keyint for `vaapi-hevc`) into the
+   **active** profile dir, backing up to `*.bak-<unix_ts>`.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your real
    absolute path.

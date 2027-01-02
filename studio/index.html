@@ -346,6 +346,7 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
       <div class="transport">
         <div class="trow" role="group" aria-label="Recording transport">
           <button id="btnRec" class="rec" onclick="toggleRecord()" title="Start/stop recording (key R)">● RECORD</button>
+          <button id="btnSaveReplay" onclick="saveReplay()" title="Save the replay buffer clip">⏺ SAVE REPLAY</button>
           <button id="btnPause" onclick="act('pause')" title="Pause/resume recording (key P)">⏸ PAUSE</button>
           <label class="chip ctl" title="Optional auto-stop: stop recording after N minutes (Off = disabled)">
             <span class="k">AUTO-STOP</span>
@@ -504,7 +505,7 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,stream:{outputActive:false},replay:{outputActive:false,outputBytes:0},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
 const lastOut={sheet:'',output:'',label:'',chapters:''};
 let lbPath='';
 const actionLog=[];
@@ -540,6 +541,13 @@ function fixEncoderDecision(st){
     return {hidden:false, preset:'x264-1080', title:'Close OBS first, then apply the x264 1080p gameplay profile'};
   }
   return {hidden:true, preset:'', title:''};
+}
+function replaySaveDecision(st){
+  const offline=!st||!st.reachable;
+  const replayActive=!!(st&&st.replay&&st.replay.outputActive===true);
+  if(offline) return {disabled:true, title:'Launch OBS first'};
+  if(!replayActive) return {disabled:true, title:'Replay buffer is off — start it with obs-ws replay start'};
+  return {disabled:false, title:'Save the replay buffer clip now'};
 }
 /* HUD_DECISION_END */
 
@@ -594,7 +602,7 @@ function logStamp(){
 function outputPathFrom(j){
   const d=(j&&j.data)||null;
   if(!d||typeof d!=='object') return '';
-  for(const k of ['output','outputPath','output_path','web_mp4','vertical_mp4','srt','sheet_png','chapters_md']){
+  for(const k of ['output','outputPath','output_path','saved_path','web_mp4','vertical_mp4','srt','sheet_png','chapters_md']){
     const v=d[k];
     if(typeof v==='string'&&v.trim()) return v.trim();
   }
@@ -699,7 +707,7 @@ async function act(action,extra={},opts={}){
       toast(cleanDetail(j&&j.detail, action+' ok'));
       if(!opts.noLog) logAction(action.replace(/_/g,' '), j, action+' ok');
       setTimeout(refreshState,350);
-      if(action==='clip'||action==='record') setTimeout(refreshClips,1200);
+      if(action==='clip'||action==='record'||action==='replay') setTimeout(refreshClips,1200);
     }
     return j;
   }catch(e){
@@ -832,6 +840,18 @@ function toggleRecord(){
   const maxEl=document.getElementById('autoStopMin');
   const maxMin=maxEl?Math.max(0,Number(maxEl.value)||0):0;
   act('record',{mode:'toggle',demo:dnd,max_minutes:maxMin});
+}
+function saveReplay(){
+  if(!lastState.reachable){
+    toast('OBS offline — launch OBS first',true);
+    return;
+  }
+  const rs=replaySaveDecision(lastState);
+  if(rs.disabled){
+    toast(rs.title,true);
+    return;
+  }
+  act('replay',{mode:'save'});
 }
 function clipBusyText(op,seconds){
   const base='clipping…';
@@ -1007,6 +1027,9 @@ function applyControls(st){
     }
   }
 
+  const rp=replaySaveDecision(st);
+  setBtn(document.getElementById('btnSaveReplay'), rp.disabled, rp.title, rp.title);
+
   setBtn(document.getElementById('btnChapter'), offline||!rec,
     offline?'Launch OBS first':'Start recording to drop chapter markers',
     'Drop a chapter marker at the current time');
@@ -1069,11 +1092,15 @@ async function refreshState(){
     const cap=d.capture||{};
     const w=Math.round(cap.width||0), h=Math.round(cap.height||0);
     const hasStream=!!d.reachable && w>0 && h>0;
+    const stStream=d.stream||{};
+    const stReplay=d.replay||{};
 
     lastState.reachable=!!d.reachable;
     lastState.recording=active;
     lastState.paused=paused;
     lastState.hasStream=hasStream;
+    lastState.stream={outputActive:stStream.outputActive===true};
+    lastState.replay={outputActive:stReplay.outputActive===true,outputBytes:Number(stReplay.outputBytes)||0};
     lastState.diskLow=!!d.disk_low;
     lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
     lastState.profilePreset=typeof d.profile_preset==='string'?d.profile_preset.trim():null;
@@ -1249,6 +1276,8 @@ async function refreshState(){
     lastState.profilePreset=null;
     lastState.dndSupported=true;
     lastState.dndActive=false;
+    lastState.stream={outputActive:false};
+    lastState.replay={outputActive:false,outputBytes:0};
     const rdWarnOff=document.getElementById('recDirWarn');
     if(rdWarnOff){ rdWarnOff.hidden=true; rdWarnOff.removeAttribute('title'); }
     document.getElementById('recState').textContent='OFFLINE';

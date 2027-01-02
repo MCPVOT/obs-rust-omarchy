@@ -1234,7 +1234,7 @@ pub fn profile_preset_telemetry() -> String {
     PROFILE_PRESETS
         .iter()
         .copied()
-        .find(|p| profile_matches_preset_in(&basic, &recorder, p, &videos))
+        .find(|p| profile_matches_preset_in(&basic, &recorder, p, &videos, None))
         .unwrap_or("")
         .to_string()
 }
@@ -1250,6 +1250,35 @@ pub const DEFAULT_PROFILE_NAME: &str = "HUD_Game";
 pub const OBS_RUNNING_APPLY_ERR: &str = "Close OBS before applying encoder profile";
 /// Fallback DRM render node when `/dev/dri/by-path` has no `*-render` entry.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+/// Replay buffer defaults written by the `x264-1080` preset (both `[AdvOut]`
+/// and `[SimpleOutput]`): 60 s lookback, 1024 MB, prefix `Replay`.
+pub const REPLAY_BUFFER_DEFAULT_SECS: u64 = 60;
+pub const REPLAY_BUFFER_SIZE_MB: u64 = 1024;
+pub const REPLAY_BUFFER_PREFIX: &str = "Replay";
+
+/// Replay lookback seconds to enable for `preset`: an explicit
+/// `--replay-buffer <sec>` wins; otherwise `x264-1080` enables 60 s and the
+/// other presets leave the replay keys untouched.
+fn effective_replay_buffer_secs(preset: &str, explicit: Option<u64>) -> Option<u64> {
+    explicit.or(if preset == "x264-1080" {
+        Some(REPLAY_BUFFER_DEFAULT_SECS)
+    } else {
+        None
+    })
+}
+
+/// Write `RecRB=true`, `RecRBTime`, `RecRBSize` and `RecRBPrefix` into both
+/// `[AdvOut]` and `[SimpleOutput]` (only these four replay keys).
+fn apply_replay_buffer_ini(out: &str, secs: u64) -> String {
+    let mut s = out.to_string();
+    for section in ["AdvOut", "SimpleOutput"] {
+        s = ini_set(&s, section, "RecRB", "true");
+        s = ini_set(&s, section, "RecRBTime", &secs.to_string());
+        s = ini_set(&s, section, "RecRBSize", &REPLAY_BUFFER_SIZE_MB.to_string());
+        s = ini_set(&s, section, "RecRBPrefix", REPLAY_BUFFER_PREFIX);
+    }
+    s
+}
 
 /// Canonical preset name: trimmed, lowercased, empty → `x264-1080`.
 pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
@@ -1351,7 +1380,12 @@ fn preset_color_format(preset: &str) -> &'static str {
 
 /// `basic.ini` after applying `preset`: Advanced output, hardware Read encoder,
 /// MKV container and `$HOME/Videos/OBS-Rust` (or the configured videos dir).
-fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> String {
+fn basic_ini_for_preset(
+    existing: &str,
+    preset: &str,
+    videos_dir: &Path,
+    replay_buffer: Option<u64>,
+) -> String {
     let (stream_encoder, rec_encoder) = preset_encoders(preset);
     let color_format = preset_color_format(preset);
     let dir = videos_dir.display().to_string();
@@ -1376,6 +1410,9 @@ fn basic_ini_for_preset(existing: &str, preset: &str, videos_dir: &Path) -> Stri
         out = ini_set(&out, "Video", "OutputCX", "1920");
         out = ini_set(&out, "Video", "OutputCY", "1080");
     }
+    if let Some(secs) = effective_replay_buffer_secs(preset, replay_buffer) {
+        out = apply_replay_buffer_ini(&out, secs);
+    }
     out
 }
 
@@ -1393,7 +1430,13 @@ fn json_values_equal_text(a: &str, b: &str) -> bool {
 
 /// Whether `basic.ini` + `recordEncoder.json` already express `preset` on the
 /// recording path (recording-relevant keys + semantic recordEncoder match).
-fn profile_matches_preset_in(basic: &str, recorder: &str, preset: &str, videos_dir: &Path) -> bool {
+fn profile_matches_preset_in(
+    basic: &str,
+    recorder: &str,
+    preset: &str,
+    videos_dir: &Path,
+    replay_buffer: Option<u64>,
+) -> bool {
     let (_, rec_encoder) = preset_encoders(preset);
     let dir = videos_dir.display().to_string();
     let eq = |section: &str, key: &str, want: &str| {
@@ -1413,6 +1456,19 @@ fn profile_matches_preset_in(basic: &str, recorder: &str, preset: &str, videos_d
         && (!eq("Video", "OutputCX", "1920") || !eq("Video", "OutputCY", "1080"))
     {
         return false;
+    }
+    if let Some(secs) = effective_replay_buffer_secs(preset, replay_buffer) {
+        let secs_s = secs.to_string();
+        let size_s = REPLAY_BUFFER_SIZE_MB.to_string();
+        for section in ["AdvOut", "SimpleOutput"] {
+            if !eq(section, "RecRB", "true")
+                || !eq(section, "RecRBTime", &secs_s)
+                || !eq(section, "RecRBSize", &size_s)
+                || !eq(section, "RecRBPrefix", REPLAY_BUFFER_PREFIX)
+            {
+                return false;
+            }
+        }
     }
     let planned = record_encoder_settings(preset, Some(&vaapi_device()));
     json_values_equal_text(recorder, &planned.to_string())
@@ -1474,10 +1530,37 @@ pub fn apply_profile_in(
     obs_running: bool,
     now_secs: u64,
 ) -> Result<serde_json::Value, String> {
+    apply_profile_with_replay_in(
+        config_dir,
+        videos_dir,
+        preset,
+        dry_run,
+        obs_running,
+        now_secs,
+        None,
+    )
+}
+
+/// Same as [`apply_profile_in`] with an optional explicit replay-buffer
+/// lookback (`--replay-buffer <sec>`). `None` means the preset default:
+/// `x264-1080` enables 60 s; other presets leave the replay keys untouched.
+pub fn apply_profile_with_replay_in(
+    config_dir: &Path,
+    videos_dir: &Path,
+    preset: &str,
+    dry_run: bool,
+    obs_running: bool,
+    now_secs: u64,
+    replay_buffer: Option<u64>,
+) -> Result<serde_json::Value, String> {
     let preset = normalize_preset(preset)?;
+    if replay_buffer == Some(0) {
+        return Err("--replay-buffer must be a positive number of seconds".to_string());
+    }
     if obs_running && !dry_run {
         return Err(OBS_RUNNING_APPLY_ERR.to_string());
     }
+    let replay_secs = effective_replay_buffer_secs(preset, replay_buffer);
 
     let user_ini_path = config_dir.join("user.ini");
     let user_ini_existing = std::fs::read_to_string(&user_ini_path).unwrap_or_default();
@@ -1499,7 +1582,7 @@ pub fn apply_profile_in(
     let basic_path = profile_dir.join("basic.ini");
     let recorder_path = profile_dir.join("recordEncoder.json");
     let basic_existing = std::fs::read_to_string(&basic_path).unwrap_or_default();
-    let basic_new = basic_ini_for_preset(&basic_existing, preset, videos_dir);
+    let basic_new = basic_ini_for_preset(&basic_existing, preset, videos_dir, replay_buffer);
     let recorder_new = format!(
         "{}\n",
         record_encoder_settings(preset, Some(&vaapi_device()))
@@ -1512,6 +1595,7 @@ pub fn apply_profile_in(
         recorder_existing.as_deref().unwrap_or(""),
         preset,
         videos_dir,
+        replay_buffer,
     );
     let mut planned: Vec<(PathBuf, String)> = Vec::new();
     if let Some(ini_new) = &user_ini_new {
@@ -1555,6 +1639,7 @@ pub fn apply_profile_in(
             "updated_files": planned_paths,
             "record_encoder": planned_settings,
             "color_format": planned_color_format,
+            "replay_buffer_secs": replay_secs,
         }));
     }
 
@@ -1583,19 +1668,30 @@ pub fn apply_profile_in(
         "updated_files": updated_files,
         "record_encoder": planned_settings,
         "color_format": planned_color_format,
+        "replay_buffer_secs": replay_secs,
     }))
 }
 
 /// Apply an encoder preset to the live OBS config (`obs_config_dir()`,
 /// `videos_dir()`, real `obs_pids()` guard, wall-clock timestamp).
 pub fn apply_profile(preset: &str, dry_run: bool) -> Result<serde_json::Value, String> {
-    apply_profile_in(
+    apply_profile_with_replay(preset, dry_run, None)
+}
+
+/// Live [`apply_profile`] with an explicit `--replay-buffer <sec>` lookback.
+pub fn apply_profile_with_replay(
+    preset: &str,
+    dry_run: bool,
+    replay_buffer: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    apply_profile_with_replay_in(
         &obs_config_dir(),
         &videos_dir(),
         preset,
         dry_run,
         !obs_pids().is_empty(),
         unix_now_secs(),
+        replay_buffer,
     )
 }
 
@@ -2660,6 +2756,199 @@ pub fn record_action_force(mode: &str, force: bool) -> Result<serde_json::Value,
     record_action_with_force(&mut ws, mode, force)
 }
 
+/* ---------------- stream / replay buffer (obs-websocket v5) ---------------- */
+
+/// `obs-ws stream` action: `start|stop|toggle|state` (default `state`).
+pub fn parse_stream_mode(mode: Option<&str>) -> Result<String, String> {
+    let m = mode.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let m = if m.is_empty() { "state".to_string() } else { m };
+    match m.as_str() {
+        "start" | "stop" | "toggle" | "state" => Ok(m),
+        other => Err(format!(
+            "unknown stream action {other:?} (use start|stop|toggle|state)"
+        )),
+    }
+}
+
+/// `obs-ws replay` action: `start|stop|toggle|save|state|last` (default `state`).
+pub fn parse_replay_mode(mode: Option<&str>) -> Result<String, String> {
+    let m = mode.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let m = if m.is_empty() { "state".to_string() } else { m };
+    match m.as_str() {
+        "start" | "stop" | "toggle" | "save" | "state" | "last" => Ok(m),
+        other => Err(format!(
+            "unknown replay action {other:?} (use start|stop|toggle|save|state|last)"
+        )),
+    }
+}
+
+/// Project a `GetStreamStatus` reply to the documented 8-field state JSON.
+pub fn stream_state_from_response(r: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if !obs_ok(r) {
+        return Err(format!("GetStreamStatus failed: {}", obs_request_status(r)));
+    }
+    let rd = r
+        .get("responseData")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let b = |k: &str| rd.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let s = |k: &str| rd.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| rd.get(k).cloned().unwrap_or_else(|| serde_json::json!(0));
+    Ok(serde_json::json!({
+        "outputActive": b("outputActive"),
+        "outputReconnecting": b("outputReconnecting"),
+        "outputTimecode": s("outputTimecode"),
+        "outputDuration": n("outputDuration"),
+        "outputCongestion": n("outputCongestion"),
+        "outputBytes": n("outputBytes"),
+        "outputSkippedFrames": n("outputSkippedFrames"),
+        "outputTotalFrames": n("outputTotalFrames"),
+    }))
+}
+
+/// Short JSON receipt for `StartStream` / `StopStream` / `ToggleStream`.
+pub fn stream_action_receipt(ty: &str, r: &serde_json::Value) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "ok": obs_ok(r),
+        "action": ty,
+        "requestType": ty,
+        "requestStatus": obs_request_status(r),
+    });
+    if let Some(active) = r.pointer("/responseData/outputActive") {
+        out["outputActive"] = active.clone();
+    }
+    out
+}
+
+/// Run a stream action (`start|stop|toggle|state`) against a live WS session.
+pub fn stream_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
+    let m = parse_stream_mode(Some(mode))?;
+    if m == "state" {
+        let r = obs_req(ws, "GetStreamStatus", serde_json::json!({}))?;
+        return stream_state_from_response(&r);
+    }
+    let ty = match m.as_str() {
+        "start" => "StartStream",
+        "stop" => "StopStream",
+        _ => "ToggleStream",
+    };
+    let r = obs_req(ws, ty, serde_json::json!({}))?;
+    Ok(stream_action_receipt(ty, &r))
+}
+
+/// Project a `GetReplayBufferState` reply to `{outputActive, outputBytes}`.
+pub fn replay_state_from_response(r: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if !obs_ok(r) {
+        return Err(format!(
+            "GetReplayBufferState failed: {}",
+            obs_request_status(r)
+        ));
+    }
+    let rd = r
+        .get("responseData")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok(serde_json::json!({
+        "outputActive": rd.get("outputActive").and_then(|v| v.as_bool()).unwrap_or(false),
+        "outputBytes": rd.get("outputBytes").cloned().unwrap_or_else(|| serde_json::json!(0)),
+    }))
+}
+
+/// `savedReplayPath` from a `GetLastReplayBufferReplay` reply (`None` on failure).
+pub fn last_replay_path_from_response(r: &serde_json::Value) -> Option<String> {
+    if !obs_ok(r) {
+        return None;
+    }
+    r.pointer("/responseData/savedReplayPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Short JSON receipt for `StartReplayBuffer` / `StopReplayBuffer` / `ToggleReplayBuffer`.
+pub fn replay_action_receipt(ty: &str, r: &serde_json::Value) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "ok": obs_ok(r),
+        "action": ty,
+        "requestType": ty,
+        "requestStatus": obs_request_status(r),
+    });
+    if let Some(active) = r.pointer("/responseData/outputActive") {
+        out["outputActive"] = active.clone();
+    }
+    out
+}
+
+/// `SaveReplayBuffer` receipt: includes `saved_path` from a following
+/// `GetLastReplayBufferReplay` reply when that request is available.
+pub fn replay_save_receipt(
+    save_r: &serde_json::Value,
+    last_r: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let ok = obs_ok(save_r);
+    let saved_path = if ok {
+        last_r.and_then(last_replay_path_from_response)
+    } else {
+        None
+    };
+    serde_json::json!({
+        "ok": ok,
+        "action": "SaveReplayBuffer",
+        "requestType": "SaveReplayBuffer",
+        "saved_path": saved_path,
+        "requestStatus": obs_request_status(save_r),
+    })
+}
+
+/// `GetLastReplayBufferReplay` receipt: keeps the raw reply and lifts
+/// `saved_path` to the top level.
+pub fn replay_last_receipt(r: &serde_json::Value) -> serde_json::Value {
+    let ok = obs_ok(r);
+    let saved_path = last_replay_path_from_response(r);
+    let mut out = r.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".into(), serde_json::json!(ok));
+        obj.insert("saved_path".into(), serde_json::json!(saved_path));
+        obj.entry("requestType")
+            .or_insert_with(|| serde_json::json!("GetLastReplayBufferReplay"));
+    }
+    out
+}
+
+/// Run a replay-buffer action (`start|stop|toggle|save|state|last`) on a live WS.
+pub fn replay_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
+    let m = parse_replay_mode(Some(mode))?;
+    match m.as_str() {
+        "state" => {
+            let r = obs_req(ws, "GetReplayBufferState", serde_json::json!({}))?;
+            replay_state_from_response(&r)
+        }
+        "start" | "stop" | "toggle" => {
+            let ty = match m.as_str() {
+                "start" => "StartReplayBuffer",
+                "stop" => "StopReplayBuffer",
+                _ => "ToggleReplayBuffer",
+            };
+            let r = obs_req(ws, ty, serde_json::json!({}))?;
+            Ok(replay_action_receipt(ty, &r))
+        }
+        "save" => {
+            let save = obs_req(ws, "SaveReplayBuffer", serde_json::json!({}))?;
+            let last = if obs_ok(&save) {
+                obs_req(ws, "GetLastReplayBufferReplay", serde_json::json!({})).ok()
+            } else {
+                None
+            };
+            Ok(replay_save_receipt(&save, last.as_ref()))
+        }
+        _ => {
+            let r = obs_req(ws, "GetLastReplayBufferReplay", serde_json::json!({}))?;
+            Ok(replay_last_receipt(&r))
+        }
+    }
+}
+
 pub fn scene_action_with(ws: &mut Ws, scene: Option<&str>) -> Result<serde_json::Value, String> {
     match scene.map(str::trim).filter(|s| !s.is_empty()) {
         None => {
@@ -2997,6 +3286,8 @@ pub fn state_snapshot_offline(portal_stale: bool, tctl_c: Option<f64>) -> serde_
         "tctl_c": tctl_c,
         "font_scale": obs_font_scale(),
         "record": {},
+        "stream": {},
+        "replay": {},
         "stats": {},
         "current_scene": "",
         "scenes": [],
@@ -3043,6 +3334,24 @@ pub fn state_snapshot_with_env(
         .get("responseData")
         .cloned()
         .unwrap_or(serde_json::json!({}));
+    let stream_v = obs_req(ws, "GetStreamStatus", serde_json::json!({}))?;
+    let stream = if obs_ok(&stream_v) {
+        stream_v
+            .get("responseData")
+            .cloned()
+            .unwrap_or(serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    let replay_v = obs_req(ws, "GetReplayBufferState", serde_json::json!({}))?;
+    let replay = if obs_ok(&replay_v) {
+        replay_v
+            .get("responseData")
+            .cloned()
+            .unwrap_or(serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
     let stats_v = obs_req(ws, "GetStats", serde_json::json!({}))?;
     let stats = stats_v
         .get("responseData")
@@ -3105,6 +3414,8 @@ pub fn state_snapshot_with_env(
         "tctl_c": tctl_c,
         "font_scale": obs_font_scale(),
         "record": record,
+        "stream": stream,
+        "replay": replay,
         "stats": stats,
         "current_scene": current_scene,
         "scenes": scenes,
@@ -6098,7 +6409,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     #[test]
     fn basic_ini_output_size_only_for_x264_1080() {
         let ini = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=2560\nOutputCY=1440\nColorFormat=P010\n";
-        let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"));
+        let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"), None);
         assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
         assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1080"));
         assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
@@ -6108,7 +6419,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             Some("NV12")
         );
         for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
-            let out = basic_ini_for_preset(ini, preset, Path::new("/v/OBS-Rust"));
+            let out = basic_ini_for_preset(ini, preset, Path::new("/v/OBS-Rust"), None);
             assert_eq!(
                 ini_get(&out, "Video", "OutputCX").as_deref(),
                 Some("2560"),
@@ -6125,11 +6436,11 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         // while leaving BaseCX/BaseCY alone.
         let bare = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\n";
         for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
-            let out = basic_ini_for_preset(bare, preset, Path::new("/v/OBS-Rust"));
+            let out = basic_ini_for_preset(bare, preset, Path::new("/v/OBS-Rust"), None);
             assert!(ini_get(&out, "Video", "OutputCX").is_none(), "{preset}");
             assert!(ini_get(&out, "Video", "OutputCY").is_none(), "{preset}");
         }
-        let out = basic_ini_for_preset(bare, "x264-1080", Path::new("/v/OBS-Rust"));
+        let out = basic_ini_for_preset(bare, "x264-1080", Path::new("/v/OBS-Rust"), None);
         assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
         assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1080"));
         assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
@@ -6184,6 +6495,19 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             Some("1080")
         );
         assert_eq!(ini_get(&basic, "Video", "BaseCX").as_deref(), Some("2560"));
+        // x264-1080 enables the replay buffer in both output sections.
+        for section in ["AdvOut", "SimpleOutput"] {
+            assert_eq!(ini_get(&basic, section, "RecRB").as_deref(), Some("true"));
+            assert_eq!(ini_get(&basic, section, "RecRBTime").as_deref(), Some("60"));
+            assert_eq!(
+                ini_get(&basic, section, "RecRBSize").as_deref(),
+                Some("1024")
+            );
+            assert_eq!(
+                ini_get(&basic, section, "RecRBPrefix").as_deref(),
+                Some("Replay")
+            );
+        }
         let rec: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),
         )
@@ -6219,14 +6543,20 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         )
         .unwrap();
         let basic = format!(
-            "[General]\nName=HUD Game\n\n[Output]\nMode=Advanced\n\n[SimpleOutput]\nFilePath={v}\nRecFormat2=hybrid_mp4\n\n[AdvOut]\nEncoder=ffmpeg_vaapi_tex\nRecFilePath={v}\nRecFormat2=mkv\nRecEncoder=obs_x264\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=1920\nOutputCY=1080\nColorFormat=NV12\n",
+            "[General]\nName=HUD Game\n\n[Output]\nMode=Advanced\n\n[SimpleOutput]\nFilePath={v}\nRecFormat2=hybrid_mp4\nRecRB=true\nRecRBTime=60\nRecRBSize=1024\nRecRBPrefix=Replay\n\n[AdvOut]\nEncoder=ffmpeg_vaapi_tex\nRecFilePath={v}\nRecFormat2=mkv\nRecEncoder=obs_x264\nRecRB=true\nRecRBTime=60\nRecRBSize=1024\nRecRBPrefix=Replay\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=1920\nOutputCY=1080\nColorFormat=NV12\n",
             v = videos.display()
         );
         let rec = r#"{"rate_control": "CRF", "crf": 18, "preset": "veryfast", "profile": "high", "keyint_sec": 2, "tune": ""}"#;
         std::fs::write(pdir.join("basic.ini"), &basic).unwrap();
         std::fs::write(pdir.join("recordEncoder.json"), rec).unwrap();
 
-        assert!(profile_matches_preset_in(&basic, rec, "x264-1080", &videos));
+        assert!(profile_matches_preset_in(
+            &basic,
+            rec,
+            "x264-1080",
+            &videos,
+            None
+        ));
         let plan =
             apply_profile_in(&cfg, &videos, "x264-1080", true, false, 1_700_000_000).unwrap();
         assert_eq!(plan["preset"], "x264-1080");
@@ -6248,7 +6578,8 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             &sized_down,
             rec,
             "x264-1080",
-            &videos
+            &videos,
+            None
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6602,5 +6933,228 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             Duration::ZERO
         ));
         assert_eq!(tries, 8);
+    }
+
+    #[test]
+    fn stream_modes_and_state_shape_from_mock_replies() {
+        assert_eq!(parse_stream_mode(None).unwrap(), "state");
+        assert_eq!(parse_stream_mode(Some("")).unwrap(), "state");
+        assert_eq!(parse_stream_mode(Some(" START ")).unwrap(), "start");
+        assert_eq!(parse_stream_mode(Some("stop")).unwrap(), "stop");
+        assert_eq!(parse_stream_mode(Some("toggle")).unwrap(), "toggle");
+        assert!(parse_stream_mode(Some("bogus"))
+            .unwrap_err()
+            .contains("unknown stream action"));
+
+        // Mock GetStreamStatus WS reply: state projects exactly the 8 fields.
+        let ws_reply = serde_json::json!({
+            "requestType": "GetStreamStatus",
+            "requestId": "r1",
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {
+                "outputActive": true,
+                "outputReconnecting": false,
+                "outputTimecode": "00:01:02.500",
+                "outputDuration": 62500,
+                "outputCongestion": 0.25,
+                "outputBytes": 123456,
+                "outputSkippedFrames": 3,
+                "outputTotalFrames": 3750,
+                "ignoredExtra": "drop me"
+            }
+        });
+        let st = stream_state_from_response(&ws_reply).unwrap();
+        assert_eq!(
+            st,
+            serde_json::json!({
+                "outputActive": true,
+                "outputReconnecting": false,
+                "outputTimecode": "00:01:02.500",
+                "outputDuration": 62500,
+                "outputCongestion": 0.25,
+                "outputBytes": 123456,
+                "outputSkippedFrames": 3,
+                "outputTotalFrames": 3750,
+            })
+        );
+        assert!(stream_state_from_response(&serde_json::json!({
+            "requestStatus": {"result": false, "code": 600},
+        }))
+        .unwrap_err()
+        .contains("GetStreamStatus failed"));
+
+        // Start/stop/toggle short receipts.
+        let ok_reply = serde_json::json!({
+            "requestType": "StartStream",
+            "requestStatus": {"result": true, "code": 100}
+        });
+        let r = stream_action_receipt("StartStream", &ok_reply);
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["action"], "StartStream");
+        assert_eq!(r["requestType"], "StartStream");
+        assert!(r.get("outputActive").is_none());
+        let tog = serde_json::json!({
+            "requestType": "ToggleStream",
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {"outputActive": false}
+        });
+        let r = stream_action_receipt("ToggleStream", &tog);
+        assert_eq!(r["outputActive"], false);
+        let failed = stream_action_receipt(
+            "StopStream",
+            &serde_json::json!({"requestStatus": {"result": false, "code": 500}}),
+        );
+        assert_eq!(failed["ok"], false);
+    }
+
+    #[test]
+    fn replay_modes_state_save_and_last_shapes_from_mock_replies() {
+        assert_eq!(parse_replay_mode(None).unwrap(), "state");
+        assert_eq!(parse_replay_mode(Some("save")).unwrap(), "save");
+        assert_eq!(parse_replay_mode(Some("LAST")).unwrap(), "last");
+        for m in ["start", "stop", "toggle", "save", "state", "last"] {
+            assert_eq!(parse_replay_mode(Some(m)).unwrap(), m);
+        }
+        assert!(parse_replay_mode(Some("replay"))
+            .unwrap_err()
+            .contains("unknown replay action"));
+
+        let state_reply = serde_json::json!({
+            "requestType": "GetReplayBufferState",
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {"outputActive": true, "outputBytes": 512000, "extra": 1}
+        });
+        assert_eq!(
+            replay_state_from_response(&state_reply).unwrap(),
+            serde_json::json!({"outputActive": true, "outputBytes": 512000})
+        );
+        assert!(replay_state_from_response(&serde_json::json!({
+            "requestStatus": {"result": false, "code": 600}
+        }))
+        .is_err());
+
+        let save_ok = serde_json::json!({
+            "requestType": "SaveReplayBuffer",
+            "requestStatus": {"result": true, "code": 100}
+        });
+        let last_ok = serde_json::json!({
+            "requestType": "GetLastReplayBufferReplay",
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {"savedReplayPath": "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4"}
+        });
+        let r = replay_save_receipt(&save_ok, Some(&last_ok));
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["action"], "SaveReplayBuffer");
+        assert_eq!(
+            r["saved_path"],
+            "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4"
+        );
+        // GetLastReplayBufferReplay unavailable → save still ok, saved_path null.
+        let r = replay_save_receipt(&save_ok, None);
+        assert_eq!(r["ok"], true);
+        assert!(r["saved_path"].is_null());
+        // Failed SaveReplayBuffer ignores any last reply.
+        let save_bad = serde_json::json!({"requestStatus": {"result": false, "code": 600}});
+        let r = replay_save_receipt(&save_bad, Some(&last_ok));
+        assert_eq!(r["ok"], false);
+        assert!(r["saved_path"].is_null());
+
+        let last = replay_last_receipt(&last_ok);
+        assert_eq!(last["ok"], true);
+        assert_eq!(
+            last["saved_path"],
+            "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4"
+        );
+        assert_eq!(last["responseData"]["savedReplayPath"], last["saved_path"]);
+        assert_eq!(last["requestType"], "GetLastReplayBufferReplay");
+        let last_bad =
+            replay_last_receipt(&serde_json::json!({"requestStatus": {"result": false}}));
+        assert_eq!(last_bad["ok"], false);
+        assert!(last_bad["saved_path"].is_null());
+        assert_eq!(
+            last_replay_path_from_response(&last_ok).as_deref(),
+            Some("/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4")
+        );
+
+        let toggle = replay_action_receipt(
+            "ToggleReplayBuffer",
+            &serde_json::json!({
+                "requestStatus": {"result": true, "code": 100},
+                "responseData": {"outputActive": true}
+            }),
+        );
+        assert_eq!(toggle["ok"], true);
+        assert_eq!(toggle["outputActive"], true);
+    }
+
+    #[test]
+    fn apply_profile_replay_buffer_flag_and_preset_keys() {
+        // x264-1080 enables the replay buffer with 60 s default in both sections.
+        let ini = "[Output]\nMode=Advanced\n\n[SimpleOutput]\nFilePath=/v\nRecRB=false\nRecRBTime=20\nRecRBSize=512\nRecRBPrefix=Old\n\n[AdvOut]\nRecRB=false\nRecRBTime=20\nRecRBSize=512\n";
+        let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"), None);
+        for section in ["AdvOut", "SimpleOutput"] {
+            assert_eq!(ini_get(&out, section, "RecRB").as_deref(), Some("true"));
+            assert_eq!(ini_get(&out, section, "RecRBTime").as_deref(), Some("60"));
+            assert_eq!(ini_get(&out, section, "RecRBSize").as_deref(), Some("1024"));
+            assert_eq!(
+                ini_get(&out, section, "RecRBPrefix").as_deref(),
+                Some("Replay")
+            );
+        }
+        // Explicit lookback overrides RecRBTime only.
+        let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"), Some(30));
+        assert_eq!(ini_get(&out, "AdvOut", "RecRBTime").as_deref(), Some("30"));
+        assert_eq!(
+            ini_get(&out, "SimpleOutput", "RecRBTime").as_deref(),
+            Some("30")
+        );
+        // Non-x264 presets leave replay keys untouched unless explicit.
+        let out = basic_ini_for_preset(ini, "vaapi-hevc", Path::new("/v/OBS-Rust"), None);
+        assert_eq!(ini_get(&out, "AdvOut", "RecRB").as_deref(), Some("false"));
+        assert_eq!(ini_get(&out, "AdvOut", "RecRBTime").as_deref(), Some("20"));
+        let out = basic_ini_for_preset(ini, "vaapi-hevc", Path::new("/v/OBS-Rust"), Some(45));
+        assert_eq!(ini_get(&out, "AdvOut", "RecRB").as_deref(), Some("true"));
+        assert_eq!(
+            ini_get(&out, "SimpleOutput", "RecRBTime").as_deref(),
+            Some("45")
+        );
+        // A profile without replay keys no longer matches x264-1080.
+        let no_replay = "[Output]\nMode=Advanced\n\n[AdvOut]\nRecFilename=/v/OBS-Rust\n";
+        assert!(!profile_matches_preset_in(
+            no_replay,
+            "",
+            "x264-1080",
+            Path::new("/v/OBS-Rust"),
+            None
+        ));
+    }
+
+    #[test]
+    fn apply_profile_replay_buffer_in_dry_run_reports_secs() {
+        let (cfg, videos, root) = apply_profile_fixture("replay");
+        let plan = apply_profile_with_replay_in(
+            &cfg,
+            &videos,
+            "x264-1080",
+            true,
+            false,
+            1_700_000_000,
+            Some(90),
+        )
+        .unwrap();
+        assert_eq!(plan["replay_buffer_secs"], 90);
+        assert_eq!(plan["preset"], "x264-1080");
+        let err = apply_profile_with_replay_in(
+            &cfg,
+            &videos,
+            "x264-1080",
+            true,
+            false,
+            1_700_000_000,
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(err.contains("positive"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

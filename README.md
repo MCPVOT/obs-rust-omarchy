@@ -129,11 +129,12 @@ what the bar widget and `obs-ws selftest` read back. Guards: `disk_low` under 10
 ## Encoder presets
 
 `obs-rust apply-profile --preset <name>` (OBS must be closed; `--dry-run` previews; existing
-files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`):
+files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`;
+`--replay-buffer <sec>` overrides the replay lookback, default 60 s for `x264-1080`):
 
 | Preset | Recorder encoder | Settings | When |
 |---|---|---|---|
-| `x264-1080` | `obs_x264` (CPU) | CRF 18 · veryfast · high · 1920×1080 output from the 2560×1440 base · NV12 | default — safe while a game runs |
+| `x264-1080` | `obs_x264` (CPU) | CRF 18 · veryfast · high · 1920×1080 output from the 2560×1440 base · NV12 · replay buffer on (60 s, 1024 MB, prefix `Replay` in `[AdvOut]` + `[SimpleOutput]`) | default — safe while a game runs |
 | `vaapi-hevc` | `hevc_ffmpeg_vaapi_tex` | HEVC Main10 (integer `"profile": 2`) · CQP 20 · P010 · 60 fps at the base canvas | AMD/Intel iGPU with nothing else on it |
 | `vaapi-h264` | `ffmpeg_vaapi_tex` | H.264 CBR 30 Mbps · 2 s keyint · NV12 | AMD/Intel iGPU, 8-bit-clean delivery |
 | `nvenc` | `jim_nvenc` | CQP 18 · p5 · NV12 | NVIDIA GPUs |
@@ -148,7 +149,9 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
 - `profiles/HUD Game/` — Advanced output, **`x264-1080` gameplay default** (`obs_x264`,
   `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high","keyint_sec":2,
   "tune":""}`, MKV → `~/Videos/OBS-Rust`, `[Video]` 2560×1440 base / 1920×1080 output,
-  ColorFormat=NV12, 60 fps, 48 kHz AAC 256k); `obs-rust apply-profile --preset vaapi-hevc`
+  ColorFormat=NV12, 60 fps, 48 kHz AAC 256k, replay buffer enabled: `RecRB=true`,
+  `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay` in both `[AdvOut]` and
+  `[SimpleOutput]`); `obs-rust apply-profile --preset vaapi-hevc`
   switches to VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames,
   2560×1440@60 P010/BT.709. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets
   it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export
@@ -167,9 +170,11 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
     [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]` writes an encoder preset into the
     active OBS profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run`
     reports `obs_running` without failing; `--preset` defaults to `x264-1080`, `vaapi-hevc`
-    is the no-game iGPU path)
+    is the no-game iGPU path; `--replay-buffer <sec>` overrides the replay lookback — default
+    60 s with the `x264-1080` preset)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
-    `start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|`
+    `start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|`
+    `replay [start|stop|toggle|save|state|last]|scene [name]|mute [input] [--on|--off]|`
     `req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]`
     (`doctor` is a read-only redacted JSON probe including stale-portal detection; `repair`
     restarts only a stale portal, fits canvas `OBS_BOUNDS_SCALE_INNER`, opens the picker +
@@ -210,7 +215,10 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
   `chapters.md` panel via the confined `get_chapters_md` IPC command, `textContent` only,
   auto-opened on bundle/autocut receipts) and **OPEN OUTPUT** (`open_path`), clip rows that
   show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
-  `get_state.clip_progress` for MCP-started clips), `OPEN FOLDER`, whisper readiness pill,
+  `get_state.clip_progress` for MCP-started clips), 1-click **SAVE REPLAY** next to RECORD
+  (calls the replay save path; disabled with a clear hint when the replay buffer is off),
+  `get_state` stream/replay state (`stream.outputActive`, `replay.outputActive` /
+  `replay.outputBytes`), `OPEN FOLDER`, whisper readiness pill,
   live OBS text-scale zoom (theme override, works while recording — no guard/restart) and
   keyboard shortcuts.
   Build locally yourself (`cargo build --release --manifest-path studio-app/Cargo.toml` once
@@ -249,7 +257,7 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
 | Skill | `skills/obs-rust-omarchy/SKILL.md` (also in `NousResearch/hermes-agent` optional-skills PR) |
 | Agent templates | `docs/AGENT_TEMPLATES.md` — 6 paste-ready tasks (theme, encoder tune, plugin/keybind, upstream PR, bug report, HUD/Studio) |
 | Agent guide | `AGENTS.md` — ground rules, layout, commands, hardware safety |
-| Automation | every action is a CLI call: `obs-ws doctor`, `obs-ws selftest`, `obs-ws mcp` and `obs-ws req` emit JSON; `obs-clip …` and `obs-size …` print JSON receipts; `obs-ws` `settings`, `props`, `start-record`, `stop-record`, `scene`, `chapter`, `pause`, `mute` and `repair` print JSON; `obs-ws info`, `list` and `toggle-record` are human-readable text (use `obs-ws req`/`doctor` for machine parsing). Recording toggle by keybind, bar widget or HUD |
+| Automation | every action is a CLI call: `obs-ws doctor`, `obs-ws selftest`, `obs-ws mcp` and `obs-ws req` emit JSON; `obs-clip …` and `obs-size …` print JSON receipts; `obs-ws` `settings`, `props`, `start-record`, `stop-record`, `stream`, `replay`, `scene`, `chapter`, `pause`, `mute` and `repair` print JSON; `obs-ws info`, `list` and `toggle-record` are human-readable text (use `obs-ws req`/`doctor` for machine parsing). Recording toggle by keybind, bar widget or HUD |
 
 ## Engineering maps & docs
 

@@ -5,9 +5,9 @@
 //! `window.__TAURI__.core.invoke` and calls these six commands:
 //!
 //!   get_state             -> {reachable, ws_address, portal_stale, tctl_c, font_scale,
-//!                             record, stats, current_scene, scenes, capture, audio,
-//!                             disk_free_gb, disk_low, profile_preset, whisper_ready,
-//!                             clip_progress}
+//!                             record, stream, replay, stats, current_scene, scenes,
+//!                             capture, audio, disk_free_gb, disk_low, profile_preset,
+//!                             whisper_ready, clip_progress}
 //!   get_preview_data_url  -> "data:image/png;base64,..." (empty string when offline/0x0)
 //!   get_image_data_url    -> "data:image/<mime>;base64,..." for a confined image in videos_dir
 //!   get_chapters_md       -> chapters.md text for a confined `.md` file in videos_dir
@@ -29,13 +29,13 @@ use obs_rust_cli::{
     chapter_action_with, clip_action_args, confine_to_videos_dir, current_scene_name,
     demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported, find_scene_source,
     grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
-    open_videos_folder, parse_max_minutes, portal_status, profile_encoder_telemetry,
-    profile_preset_telemetry, record_action_with_force, record_dir_ok_in, record_output_dir,
-    remaining_auto_stop_s, repair_offline_message, repair_portal, repair_session_with_portal,
-    resize_obs_window, run_sibling, scene_action_with, scene_sources, set_source_enabled,
-    spawn_detached, state_snapshot_offline, state_snapshot_with_env, tctl_c, toggle_input_mute,
-    truthy_value, videos_dir, whisper_ready, window_close, window_move, window_open, xdg_open_bin,
-    xdg_open_command, zoom_obs_font, WsPool,
+    open_videos_folder, parse_max_minutes, parse_replay_mode, portal_status,
+    profile_encoder_telemetry, profile_preset_telemetry, record_action_with_force,
+    record_dir_ok_in, record_output_dir, remaining_auto_stop_s, repair_offline_message,
+    repair_portal, repair_session_with_portal, replay_action_with, resize_obs_window, run_sibling,
+    scene_action_with, scene_sources, set_source_enabled, spawn_detached, state_snapshot_offline,
+    state_snapshot_with_env, tctl_c, toggle_input_mute, truthy_value, videos_dir, whisper_ready,
+    window_close, window_move, window_open, xdg_open_bin, xdg_open_command, zoom_obs_font, WsPool,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -756,6 +756,35 @@ fn record_detail(mode: &str, v: &Value) -> String {
     }
 }
 
+fn replay_detail(mode: &str, v: &Value) -> String {
+    if let Some(d) = explicit_detail(v) {
+        return d;
+    }
+    let path = value_str(v, "saved_path")
+        .map(basename_of)
+        .filter(|n| !n.is_empty());
+    match match mode.trim() {
+        "" => "save",
+        other => other,
+    } {
+        "save" => match path {
+            Some(name) => format!("Saved replay {name}"),
+            None => "Replay save requested".into(),
+        },
+        "start" => "Replay buffer started".into(),
+        "stop" => "Replay buffer stopped".into(),
+        "last" => match path {
+            Some(name) => format!("Last replay {name}"),
+            None => "No replay saved yet".into(),
+        },
+        "state" => match v.get("outputActive").and_then(|x| x.as_bool()) {
+            Some(true) => "Replay buffer active".into(),
+            _ => "Replay buffer off".into(),
+        },
+        _ => "Replay buffer toggled".into(),
+    }
+}
+
 fn pause_detail(was_paused: Option<bool>, v: &Value) -> String {
     if let Some(d) = explicit_detail(v) {
         return d;
@@ -936,6 +965,7 @@ fn action_detail(action: &str, payload: &Value, v: &Value) -> String {
     };
     match action {
         "record" => record_detail(&s("mode"), v),
+        "replay" => replay_detail(&s("mode"), v),
         "scene" => scene_detail(&s("name"), v),
         "chapter" => chapter_detail(&s("label"), v),
         "mute" => mute_detail(&s("input"), v),
@@ -1090,6 +1120,28 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
                     }
                     let detail = record_detail(&mode, &val);
                     ActionOutcome::ok_data(detail, val)
+                }
+                Err(e) => ActionOutcome::Failed(e),
+            }
+        }
+        "replay" => {
+            let raw = s("mode")
+                .or_else(|| s("action"))
+                .or_else(|| s("arg"))
+                .unwrap_or_else(|| "save".into());
+            let mode = match parse_replay_mode(Some(&raw)) {
+                Ok(m) => m,
+                Err(e) => return ActionOutcome::BadRequest(e),
+            };
+            match state.ws.with_ws(|ws| replay_action_with(ws, &mode)) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                    if ok {
+                        let detail = replay_detail(&mode, &val);
+                        ActionOutcome::ok_data(detail, val)
+                    } else {
+                        failed_from_value(&val)
+                    }
                 }
                 Err(e) => ActionOutcome::Failed(e),
             }
@@ -1331,6 +1383,8 @@ mod tests {
         assert_eq!(v["tctl_c"], 57.5);
         assert!(v["font_scale"].is_i64());
         assert!(v["record"].is_object());
+        assert!(v["stream"].is_object());
+        assert!(v["replay"].is_object());
         assert!(v["stats"].is_object());
         assert_eq!(v["current_scene"], "");
         assert_eq!(v["scenes"].as_array().map(Vec::len), Some(0));
@@ -2489,6 +2543,63 @@ mod tests {
     }
 
     #[test]
+    fn replay_detail_and_action_validation_match_hud_contract() {
+        let saved = json!({
+            "ok": true,
+            "action": "SaveReplayBuffer",
+            "saved_path": "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mkv"
+        });
+        assert_eq!(
+            replay_detail("save", &saved),
+            "Saved replay Replay 2027-01-02 09-00-00.mkv"
+        );
+        assert_eq!(
+            replay_detail("", &saved),
+            "Saved replay Replay 2027-01-02 09-00-00.mkv"
+        );
+        assert_eq!(
+            replay_detail("save", &json!({"ok": true, "saved_path": null})),
+            "Replay save requested"
+        );
+        assert_eq!(
+            replay_detail("start", &json!({"ok": true})),
+            "Replay buffer started"
+        );
+        assert_eq!(
+            replay_detail("stop", &json!({"ok": true})),
+            "Replay buffer stopped"
+        );
+        assert_eq!(
+            replay_detail("state", &json!({"outputActive": true})),
+            "Replay buffer active"
+        );
+        assert_eq!(
+            replay_detail("state", &json!({"outputActive": false})),
+            "Replay buffer off"
+        );
+        assert_eq!(
+            replay_detail("last", &json!({"saved_path": "/v/Replay x.mkv"})),
+            "Last replay Replay x.mkv"
+        );
+        assert_eq!(
+            action_detail("replay", &json!({"mode": "save"}), &saved),
+            "Saved replay Replay 2027-01-02 09-00-00.mkv"
+        );
+
+        // Unknown replay action is rejected before any websocket connect.
+        let outcome = dispatch_action(
+            &AppState::default(),
+            &json!({"action": "replay", "mode": "bogus"}),
+        );
+        let resp = action_response(outcome);
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown replay action"));
+    }
+
+    #[test]
     fn hud_profile_preset_is_attached_to_state() {
         let out = attach_profile_preset(
             json!({"profile": "HUD_Game", "encoder": "obs_x264"}),
@@ -2511,6 +2622,13 @@ mod tests {
         assert!(html.contains("Change OBS text scale (live, no restart)"));
         assert!(html.contains("function zoomControlState(st)"));
         assert!(html.contains("function fixEncoderDecision(st)"));
+        assert!(html.contains("function replaySaveDecision(st)"));
+        assert!(html.contains("id=\"btnSaveReplay\""));
+        assert!(html.contains("SAVE REPLAY"));
+        assert!(html.contains("saveReplay()"));
+        assert!(html.contains("act('replay',{mode:'save'})"));
+        assert!(html.contains("d.replay"));
+        assert!(html.contains("d.stream"));
         assert!(!html.contains("offline||rec"));
         let start = html.find("/* HUD_DECISION_START */").unwrap();
         let end = html.find("/* HUD_DECISION_END */").unwrap();
@@ -2546,6 +2664,15 @@ eq(d.hidden, true);
 // Healthy hardware encoder -> hidden.
 d = fixEncoderDecision({{reachable:true, encoder:'hevc_ffmpeg_vaapi_tex', profilePreset:'vaapi-hevc'}});
 eq(d.hidden, true);
+// SAVE REPLAY: enabled only when reachable and the replay buffer is active.
+let rp = replaySaveDecision({{reachable:false, replay:{{outputActive:true}}}});
+eq(rp.disabled, true); eq(rp.title, 'Launch OBS first');
+rp = replaySaveDecision({{reachable:true}});
+eq(rp.disabled, true); eq(rp.title.includes('Replay buffer is off'), true);
+rp = replaySaveDecision({{reachable:true, replay:{{outputActive:false}}}});
+eq(rp.disabled, true); eq(rp.title.includes('obs-ws replay start'), true);
+rp = replaySaveDecision({{reachable:true, replay:{{outputActive:true}}}});
+eq(rp.disabled, false); eq(rp.title.includes('Save the replay buffer clip'), true);
 console.log('hud decision ok');
 "#
         );

@@ -78,6 +78,18 @@
   only (never `innerHTML`). Long `obs-clip` bundles show a busy `clipping… OP · Ns` status
   in the matching clip row (elapsed ticker on click plus backend `clip_progress` from
   `get_state`, so MCP/Hermes-started clips also show progress); unit-tested without OBS.
+- **Replay buffer + stream control (Wave 19)**: `obs-ws stream [start|stop|toggle|state]`
+  (JSON; `state` projects the 8 `GetStreamStatus` fields; start/stop/toggle short receipt)
+  and `obs-ws replay [start|stop|toggle|save|state|last]` (`state` = `outputActive`/
+  `outputBytes`; `save` calls `SaveReplayBuffer` then `GetLastReplayBufferReplay` and prints
+  `saved_path`; `last` returns the last saved path); both wired through the 2-tool MCP
+  `obs_ctl` (`stream`, `replay`) with `obs_help`, `get_state.stream`/`get_state.replay`
+  snapshots, and unit tests from mocked WS replies. `x264-1080` preset and
+  `profiles/HUD Game/basic.ini` enable the replay buffer (`RecRB=true`, `RecRBTime=60`,
+  `RecRBSize=1024`, `RecRBPrefix=Replay` in both `[AdvOut]` and `[SimpleOutput]`);
+  `obs-rust apply-profile --replay-buffer <sec>` overrides `RecRBTime`. HUD adds a 1-click
+  **SAVE REPLAY** control next to RECORD (disabled with a hint when the replay buffer is
+  off) with node-tested `replaySaveDecision`.
 - **Bar widget state sync on every record surface**: `record_action_with` is the single
   `obs-rec.state` write point for `obs-rec`, `obs-ws start-record`/`stop-record`, the HUD
   `record` toggle and MCP `obs_ctl record` (CLI/MCP/HUD all sync the Omarchy indicator);

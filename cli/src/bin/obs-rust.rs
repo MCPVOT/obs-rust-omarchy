@@ -31,6 +31,7 @@ const HUD_DESKTOP: &str = include_str!("../../../desktop/obs-studio-hud.desktop"
 const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
        obs-rust setup [--dry-run]\n\
        obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
+                              [--replay-buffer <sec>]\n\
   launches the newest ~/Applications/OBS-Studio-Rust-*.AppImage in obs.slice\n\
   overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
   --print  resolve and print the launch plan (JSON) without starting OBS\n\
@@ -40,10 +41,12 @@ const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
   setup --dry-run  print the JSON install plan without writing anything\n\
   apply-profile    write an encoder preset into the active OBS profile (backups first,\n\
                    refuses while OBS is running); --dry-run only reports the plan;\n\
-                   --preset defaults to x264-1080 (vaapi-hevc = no-game iGPU path)";
+                   --preset defaults to x264-1080 (vaapi-hevc = no-game iGPU path);\n\
+                   --replay-buffer <sec> sets RecRBTime (default 60 for x264-1080)";
 
 const APPLY_PROFILE_USAGE: &str =
     "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
+                              [--replay-buffer <sec>]\n\
   Applies an encoder preset to the active OBS profile (user.ini ProfileDir,\n\
   else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
   recordEncoder.json. --preset defaults to x264-1080 (CPU x264 CRF 18 veryfast high,\n\
@@ -51,7 +54,9 @@ const APPLY_PROFILE_USAGE: &str =
   gameplay default when the iGPU is saturated); vaapi-hevc is the no-game iGPU path\n\
   (VAAPI HEVC Main10 CQP 20 (constant quality), integer \"profile\": 2, keyint 2,\n\
   0 B-frames, ColorFormat=P010, 1440p60); vaapi-h264: CBR 30000; nvenc: CQP 18.\n\
-  Existing files are backed up to *.bak-<unix_ts> before an atomic write. Refuses to\n\
+  x264-1080 also enables the replay buffer (RecRB=true, RecRBTime=60, RecRBSize=1024,\n\
+  RecRBPrefix=Replay in both [AdvOut] and [SimpleOutput]); --replay-buffer <sec> overrides\n\
+  RecRBTime. Existing files are backed up to *.bak-<unix_ts> before an atomic write. Refuses to\n\
   write while OBS is running; --dry-run reports obs_running without failing and prints\n\
   the plan as compact JSON.";
 
@@ -449,10 +454,21 @@ fn run_setup(dry_run: bool) -> i32 {
 
 /* ---------------- apply-profile (encoder presets) ---------------- */
 
-/// Parse `apply-profile` flags into `(preset, dry_run)`; `Err` is a usage error.
-fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool), String> {
+/// Parse `apply-profile` flags into `(preset, dry_run, replay_buffer)`;
+/// `Err` is a usage error.
+fn parse_replay_buffer_secs(raw: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(v) if v > 0 => Ok(v),
+        _ => Err(format!(
+            "--replay-buffer requires a positive number of seconds (got {raw:?})"
+        )),
+    }
+}
+
+fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool, Option<u64>), String> {
     let mut dry_run = false;
     let mut preset = String::new();
+    let mut replay_buffer: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -470,14 +486,29 @@ fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool), String> {
                     }
                 }
             }
+            "--replay-buffer" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => replay_buffer = Some(parse_replay_buffer_secs(v)?),
+                    None => return Err(
+                        "--replay-buffer requires a value in seconds (default 60 for x264-1080)"
+                            .into(),
+                    ),
+                }
+            }
             other if other.starts_with("--preset=") => {
                 preset = other["--preset=".len()..].to_string();
+            }
+            other if other.starts_with("--replay-buffer=") => {
+                replay_buffer = Some(parse_replay_buffer_secs(
+                    &other["--replay-buffer=".len()..],
+                )?);
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
     }
-    Ok((preset, dry_run))
+    Ok((preset, dry_run, replay_buffer))
 }
 
 fn run_apply_profile(args: &[String]) -> i32 {
@@ -485,14 +516,14 @@ fn run_apply_profile(args: &[String]) -> i32 {
         println!("{APPLY_PROFILE_USAGE}");
         return 0;
     }
-    let (preset, dry_run) = match parse_apply_profile_args(args) {
+    let (preset, dry_run, replay_buffer) = match parse_apply_profile_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("obs-rust apply-profile: {e}");
             return 2;
         }
     };
-    match obs_rust_cli::apply_profile(&preset, dry_run) {
+    match obs_rust_cli::apply_profile_with_replay(&preset, dry_run, replay_buffer) {
         Ok(v) => {
             print_compact(&v);
             0
@@ -1088,25 +1119,37 @@ mod tests {
         let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         assert_eq!(
             parse_apply_profile_args(&args(&[])).unwrap(),
-            (String::new(), false)
+            (String::new(), false, None)
         );
         assert_eq!(
             parse_apply_profile_args(&args(&["--dry-run"])).unwrap(),
-            (String::new(), true)
+            (String::new(), true, None)
         );
         assert_eq!(
             parse_apply_profile_args(&args(&["-n"])).unwrap(),
-            (String::new(), true)
+            (String::new(), true, None)
         );
         assert_eq!(
             parse_apply_profile_args(&args(&["--preset", "nvenc", "--dry-run"])).unwrap(),
-            ("nvenc".to_string(), true)
+            ("nvenc".to_string(), true, None)
         );
         assert_eq!(
             parse_apply_profile_args(&args(&["--preset=vaapi-h264"])).unwrap(),
-            ("vaapi-h264".to_string(), false)
+            ("vaapi-h264".to_string(), false, None)
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--replay-buffer", "30"])).unwrap(),
+            (String::new(), false, Some(30))
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--replay-buffer=90", "--preset", "x264-1080"]))
+                .unwrap(),
+            ("x264-1080".to_string(), false, Some(90))
         );
         assert!(parse_apply_profile_args(&args(&["--preset"])).is_err());
+        assert!(parse_apply_profile_args(&args(&["--replay-buffer"])).is_err());
+        assert!(parse_apply_profile_args(&args(&["--replay-buffer", "0"])).is_err());
+        assert!(parse_apply_profile_args(&args(&["--replay-buffer", "abc"])).is_err());
         assert!(parse_apply_profile_args(&args(&["--bogus"])).is_err());
 
         // Empty preset resolves to the x264-1080 default in the shared lib.
@@ -1126,5 +1169,8 @@ mod tests {
         assert!(APPLY_PROFILE_USAGE.contains("--preset defaults to x264-1080"));
         assert!(APPLY_PROFILE_USAGE.contains("vaapi-hevc is the no-game iGPU path"));
         assert!(APPLY_PROFILE_USAGE.contains("1440p60"));
+        assert!(USAGE.contains("--replay-buffer <sec>"));
+        assert!(APPLY_PROFILE_USAGE.contains("--replay-buffer <sec>"));
+        assert!(APPLY_PROFILE_USAGE.contains("RecRBTime"));
     }
 }

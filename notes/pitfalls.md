@@ -160,3 +160,28 @@
   and F2 -> `obs-ws stop-record`, then `hyprctl reload` and confirm with `hyprctl binds -j`.
   Hyprland consumes F1/F2 for every app (games never see them).
 
+
+## Replay buffer notes (Wave 19 live check, 2027-01-02)
+
+- **`RecRB=false` makes the replay buffer unavailable** — with the current live profile
+  (`HUD_Game/basic.ini` has `RecRB=false` in `[AdvOut]` and `[SimpleOutput]`),
+  `StartReplayBuffer` / `StopReplayBuffer` / `ToggleReplayBuffer` / `SaveReplayBuffer` /
+  `GetLastReplayBufferReplay` all return `code 604 "Replay buffer is not available."`, and
+  `GetReplayBufferState` returns `code 204 "Your request type is not valid."` (the output is
+  not registered so the websocket rejects the state request). `obs-ws replay start` exits 1
+  with `{"ok":false,...,"requestStatus":{"code":604,...}}`.
+- **Starting a recording does NOT create/activate the replay buffer** — in the live check a
+  20.7 s `obs-ws start-record` take (`~3.2 MB`, `~/Videos/OBS-Rust/2027-01-02 11-52-01.mkv`)
+  ran with `GetRecordStatus.outputActive: true`; during it `replay start`, `replay state`,
+  `replay save` and `replay last` still returned the same 604/204 responses and no `Replay*`
+  file was written. Enable the replay keys in the active profile (OBS closed) first:
+  `RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay` in **both**
+  `[AdvOut]` and `[SimpleOutput]` — `obs-rust apply-profile --preset x264-1080` writes them
+  (override lookback with `--replay-buffer <sec>`), then restart OBS.
+- **Saving on an enabled profile** — `obs-ws replay save` calls `SaveReplayBuffer` then
+  `GetLastReplayBufferReplay` and prints `saved_path` (null when the follow-up is
+  unavailable); saved clips use `RecRBPrefix=Replay` in the recording dir
+  (`~/Videos/OBS-Rust`). `obs-ws replay state` returns only `outputActive`/`outputBytes`.
+- `obs-ws stream state` works while idle (`outputActive:false`, all counters 0) and returns
+  the 8-field `GetStreamStatus` projection; streaming itself was not tested (no stream
+  service configured).
