@@ -13,8 +13,8 @@ lead the fork upstream.
 
 ## Ground rules for agents working here
 
-- **Hardware safety first.** No heavy build on this machine without `safe-build`
-  (CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
+- **Hardware safety first.** No heavy build on this machine without a CPU-capped wrapper
+  (`evox2-build-run`; CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
   the guard. OBS renders on the iGPU (OpenGL EGL); the gameplay recording profile is
   x264-1080 (CPU x264 veryfast, 1080p60, CRF 18) because VAAPI HEVC 1440p60 starves when a
   game saturates the iGPU (58 % skipped frames with a game running) — `--preset vaapi-hevc` keeps
