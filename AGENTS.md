@@ -17,7 +17,8 @@ lead the fork upstream.
 - **Hardware safety first.** No heavy build on this machine without a CPU-capped wrapper
   (`evox2-build-run`; CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
   the guard. OBS renders on the iGPU (OpenGL EGL); the gameplay recording profile is
-  x264-1080 (CPU x264 veryfast, 1080p60, CRF 18) because VAAPI HEVC 1440p60 starves when a
+  x264-1080 (CPU x264 veryfast, 1080p60, CRF 18), desktop/demo capture is `x264-1440` (same
+  encoder settings, Output at Base 2560×1440), because VAAPI HEVC 1440p60 starves when a
   game saturates the iGPU (58 % skipped frames with a game running) — `--preset vaapi-hevc` keeps
   the iGPU VAAPI path for capture without a game.
 - **Never restart OBS while the owner is clicking in it.** Use `obs-close` (graceful) then
