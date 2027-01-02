@@ -30,7 +30,7 @@ reply usually arrives within a few days.
   calls, sends no telemetry and never reads the websocket password.
 - **Public-repo hygiene is enforced in CI.** A leak-guard step fails the build
   on usernames (`/home/<user>`), hardcoded UIDs, RFC1918 / Tailscale-CGNAT
-  addresses, `/Users/` paths or obvious secrets in docs, config and tests.
+  addresses, macOS user home paths or obvious secrets in docs, config and tests.
 - **Everything is reversible.** Config edits back up to `*.bak-<ts>`;
   `obs-rust apply-profile` refuses while OBS runs; nothing is deleted without
   an explicit command.
