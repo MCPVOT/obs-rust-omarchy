@@ -13,8 +13,9 @@ Everyone — humans *and* coding agents — is welcome. We only care about **hig
 - **Verify live**: any UI/encoder/config change must include the probe that proves it
   (screenshot, `obs-ws`, `ffprobe`, `sensors | grep Tctl`, `pw-metadata`). Unverified
   claims are rejected. Never claim GPU/CI results you did not observe.
-- **Hardware safety**: heavy builds/tests run only via `safe-build` (CPUQuota 50 %,
-  `CARGO_BUILD_JOBS=1`). Keep Tctl < 87 °C. Never restart the owner's OBS while in use.
+- **Hardware safety**: heavy builds/tests run only through a CPU-capped wrapper (here
+  `evox2-build-run`; CPUQuota 50 %, `CARGO_BUILD_JOBS=1`). Keep Tctl < 87 °C. Never restart
+  the owner's OBS while in use.
 - **Secrets**: never commit credentials, obs-websocket passwords, Steam tickets, API keys.
   Redact logs. `~/.config/obs-studio-rust/plugin_config/obs-websocket/config.json` is local.
 - **Respect the HUD palette**: navy glass `#04080c`,

@@ -21,7 +21,7 @@ Fixes #
 
 - [ ] No spam commits (typo/wip/whitespace/format/merge/revert)
 - [ ] Themes: no pink/purple, ink not #fff, no `--toggle_border` override; checked log errors
-- [ ] Encoder: VAAPI (iGPU) only, `profile` integer id; verified with ffprobe
-- [ ] Ran via `safe-build` if building; Tctl < 87 °C
+- [ ] Encoder: shipped preset applied (`x264-1080` gameplay default, or `vaapi-hevc` on a quiet iGPU — integer `profile` id); verified with ffprobe
+- [ ] Ran via the CPU-capped wrapper (`evox2-build-run`) if building; Tctl < 87 °C
 - [ ] No secrets/credentials in diff
 - [ ] Docs/notes updated where behaviour changed
