@@ -18,10 +18,13 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
 2. Confirm the encoder is intentional: `obs-ws doctor` reports the configured encoder. On
    Strix Halo the safe gameplay default is `x264-1080` (`obs_x264`, veryfast CRF 18 1080p60);
    with a game running the iGPU hits its 85 W cap and VAAPI HEVC 1440p60 drops ~58 % of
-   frames. If the encoder is missing/`none`, close OBS and run
-   `obs-rust apply-profile --preset x264-1080` (gameplay default; or `--preset vaapi-hevc`
-   for the no-game iGPU / `vaapi-h264` / `nvenc`; backs up the active profile files, refuses
-   while OBS runs; a matching profile is a no-op).
+   frames. For desk/demo capture on a quiet machine (no game), `--preset x264-1440` keeps
+   x264 at the 2560×1440 base canvas (no rescale, no replay buffer). If the encoder is
+   missing/`none`, close OBS and run
+   `obs-rust apply-profile --preset x264-1080` (gameplay default; or `--preset x264-1440`
+   for desktop/demo capture, `vaapi-hevc` for the no-game iGPU / `vaapi-h264` / `nvenc`;
+   backs up the active profile files, refuses while OBS runs; a matching profile is a
+   no-op).
    The HUD shows the active profile/encoder badge with a 1-click **FIX ENCODER** button
    (missing/none → default preset; `obs_x264` → `x264-1080` only when the profile does not
    match; hidden when it already matches; disabled while OBS runs). The profile must be
@@ -66,8 +69,8 @@ obs-ws chapter "RETAKE — bad take"     # removed automatically by autocut/bund
 obs-ws pause
 ```
 
-PAUSE works **only** on the tuned profile (`Mode=Advanced`, `RecFormat2=mkv` — `x264-1080`
-or VAAPI HEVC). With a default Simple/hybrid profile `ToggleRecordPause` reports success but
+PAUSE works **only** on the tuned profile (`Mode=Advanced`, `RecFormat2=mkv` — `x264-1080`,
+`x264-1440` or VAAPI HEVC). With a default Simple/hybrid profile `ToggleRecordPause` reports success but
 `GetRecordStatus` keeps `outputPaused=false` and `outputBytes` keeps growing (an OBS
 limitation) — Wave 12 `obs-ws pause` returns an error in that case. Verify a real pause with
 `obs-ws req GetRecordStatus` (`outputPaused:true` and `outputBytes` frozen).

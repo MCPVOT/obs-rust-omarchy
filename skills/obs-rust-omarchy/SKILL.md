@@ -49,7 +49,7 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
   - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `stream` returns the 8-field `GetStreamStatus` JSON state or a short start/stop/toggle receipt; `replay` controls the replay buffer (`state` = outputActive/outputBytes, `save` returns `saved_path`); `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
   - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
-  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080] [--replay-buffer <sec>]` (`--preset` defaults to `x264-1080`, the safe gameplay default on Strix Halo; `vaapi-hevc` = no-game iGPU path; `--replay-buffer` sets `RecRBTime`, default 60 for `x264-1080`)), `obs-leaderboard`.
+  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440] [--replay-buffer <sec>]` (`--preset` defaults to `x264-1080`, the safe gameplay default on Strix Halo; `vaapi-hevc` = no-game iGPU path; `x264-1440` = desktop/demo 1440p capture on a quiet machine (OutputCX/CY 2560×1440 = base, no rescale, no replay buffer); `--replay-buffer` sets `RecRBTime`, default 60 for `x264-1080`)), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
   zero-port desktop app using direct in-process Rust IPC (`get_state`, `get_preview_data_url`,
   `get_image_data_url({path})`, `get_chapters_md({path})`, `get_clips`, `run_action`;
@@ -87,8 +87,26 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Guides:** `AGENTS.md`, `docs/AGENT-WORKFLOWS.md`, `docs/AI-CUSTOMIZATION.md`,
   `docs/STUDIO-WORKFLOW.md`, `docs/ARCHITECTURE.md`, `docs/DIAGRAMS.md`, `notes/pitfalls.md`.
 
+## Preset by content ("record anything")
+
+| You are recording… | Preset |
+|---|---|
+| a game (iGPU busy) | `x264-1080` (default) — CPU x264, 1920×1080 output from the 2560×1440 base |
+| a desktop walkthrough, browser / CRM demo, Hermes/agent session | `x264-1440` — CPU x264 CRF 18 veryfast high, NV12, 2560×1440 output = base canvas (no rescale), no replay buffer |
+| a quiet-iGPU take at 1440p60 | `vaapi-hevc` — VAAPI HEVC Main10 (integer profile 2), CQP 20, P010 |
+| anything on an NVIDIA GPU | `nvenc` — NVENC CQP 18 |
+
 ## Workflow recipes
 
+- **Record an app demo (Hermes / CRM / browser):** pre-flight `sensors | grep Tctl` (cool
+  machine, no game), `obs-ws doctor` (disk, `record_dir_ok`, encoder), DND on
+  (`obs-rec --demo` / `dnd_on_record` / HUD DEMO DND); pick the preset by content (table
+  above; `obs-rust apply-profile --preset x264-1440 --dry-run` then for real with OBS
+  closed); **privacy: never record a screen showing tokens, passwords or customer data —
+  use a test profile/demo account, close secret windows, redact with `obs-clip blur`, and
+  confirm with the owner before recording their screen**. Start **F1** → `obs-ws chapter
+  "Intro"` labels → stop **F2** → `obs-clip probe <clip.mkv>` → `obs-clip web <clip.mkv>`
+  (or `obs-clip bundle`). Full recipe: `docs/AGENT-WORKFLOWS.md` §7.
 - **Fix black preview:** `obs-ws doctor` (read-only) → if `0×0` or
   `portal_stale_after_pipewire_restart: true`, `obs-ws repair` → in the OBS Properties
   dialog click **Open Selector → Outputs → display thumbnail → Share → OK** (human click) →
@@ -104,11 +122,13 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   `obs-clip captions <clip.mkv> [--burn]` for subtitles; verify with `obs-clip probe`.
 - **Apply-profile repair:** when `doctor` shows the wrong profile dir/encoder or clips land
   in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset x264-1080 --dry-run`
-  (or `vaapi-hevc`; a matching profile is a semantic no-op) → run for real → confirm
+  (or `vaapi-hevc` / `x264-1440`; a matching profile is a semantic no-op) → run for real → confirm
   `profiles/<ProfileDir>/basic.ini` is `Mode=Advanced`, `RecFormat2=mkv`, an absolute
   `RecFilePath`, and for `x264-1080`: `[Video] ColorFormat=NV12`, `OutputCX/CY=1920/1080`
   (BaseCX/CY untouched) and `recordEncoder.json = {"rate_control":"CRF","crf":18,
-  "preset":"veryfast","profile":"high","keyint_sec":2,"tune":""}`; for `vaapi-hevc`:
+  "preset":"veryfast","profile":"high","keyint_sec":2,"tune":""}`; for `x264-1440`:
+  the same JSON and NV12 with `OutputCX/CY=2560/1440` (base canvas, no rescale, no replay
+  keys); for `vaapi-hevc`:
   `ColorFormat=P010` + integer `"profile": 2` (VAAPI HEVC Main10, CQP 20, 2 s keyint) →
   reopen OBS → `obs-ws doctor` shows the tuned `profile_dir` and `record_dir_ok: true`.
 - **HUD operator:** run `obs-studio-hud` (or `obs-ws mcp` → `obs_ctl {op:"window",
@@ -158,7 +178,9 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   `[Video] ColorFormat=NV12`, `OutputCX/CY=1920/1080` (BaseCX/CY stays 2560×1440),
   `recordEncoder.json = {"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
   "keyint_sec":2,"tune":""}`. Keep VAAPI/NVENC for non-game scenes; `x264-1080` is the
-  intentional CPU exception on this GPU-starved workflow.
+  intentional CPU exception on this GPU-starved workflow. On a **quiet machine** (no
+  game), `x264-1440` keeps those x264 settings at the full 2560×1440 base canvas (no
+  rescale, no replay buffer) for desktop / browser / CRM / Hermes demos.
 - **VAAPI HEVC needs an integer `"profile": 2` (Main10)** in `recordEncoder.json` — string
   names parse to `0` → `No usable encoding profile found`. Use `obs-rust apply-profile --preset
   vaapi-hevc` with OBS closed (backs up to `*.bak-<ts>`; refuses while OBS runs). Recording
@@ -190,8 +212,10 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   path (enabled whenever OBS is reachable, no guard/restart); only an explicit `--restart`
   fallback is guarded. OBS rewrites `user.ini` on exit, so edit it only while closed.
 - **OutputCX/CY vs BaseCX/BaseCY:** `BaseCX/BaseCY` (2560×1440) is the capture canvas;
-  `OutputCX/OutputCY` (1920×1080 for `x264-1080`) is the scaled recording output. Only
-  `x264-1080` writes `OutputCX/CY`; `BaseCX/CY` is never changed by any preset.
+  `OutputCX/OutputCY` is the recording output — `1920×1080` for `x264-1080` (scaled) and
+  `2560×1440` for `x264-1440` (equals Base, no rescale). Only the two x264 presets write
+  `OutputCX/CY`; other presets leave it untouched and `BaseCX/CY` is never changed by any
+  preset.
 - **Replay buffer needs both `[AdvOut]` and `[SimpleOutput]` keys in the active profile** —
   `RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay` (written by the
   `x264-1080` preset and `obs-rust apply-profile`; `--replay-buffer <sec>` overrides the

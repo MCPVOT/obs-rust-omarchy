@@ -537,7 +537,7 @@ function fixEncoderDecision(st){
     return {hidden:false, preset:'x264-1080', title:'Close OBS first, then apply the x264 1080p default preset'};
   }
   if(enc==='obs_x264'){
-    if(!known||preset==='x264-1080') return {hidden:true, preset:'', title:''};
+    if(!known||preset==='x264-1080'||preset==='x264-1440') return {hidden:true, preset:'', title:''};
     return {hidden:false, preset:'x264-1080', title:'Close OBS first, then apply the x264 1080p gameplay profile'};
   }
   return {hidden:true, preset:'', title:''};

@@ -25,15 +25,17 @@ Repository: obs-rust-omarchy.
 Run `obs-ws doctor` (read-only) and `obs-ws selftest` first; record a 10 s test clip with the
 current profile (obs-rec twice), then ffprobe it. On the Strix Halo reference the gameplay
 default is `x264-1080`: 1920x1080 60/1 h264 High, CRF 18 veryfast, `obs_x264`, NV12,
-OutputCX/CY 1920x1080 (BaseCX/CY 2560x1440), MKV + aac 48k stereo; `vaapi-hevc` is
+OutputCX/CY 1920x1080 (BaseCX/CY 2560x1440), MKV + aac 48k stereo; `x264-1440` is the
+same x264 settings at OutputCX/CY 2560x1440 = base canvas (no rescale, no replay buffer)
+for desktop/demo capture on a quiet machine; `vaapi-hevc` is
 2560x1440 60/1 hevc Main10 (profile 2), CQP 20 constant quality, P010, 2 s keyint, MKV.
 Capture obs-ws req GetStats (activeFps, averageFrameRenderTime) and `sensors` Tctl rows
 during the clip. Rules: with a game running the iGPU hits its 85 W cap and VAAPI HEVC
 1440p60 CQP 20 dropped 4421/7628 frames (58.0 % encoding lag, 7.0 % render lag); x264
 veryfast 1080p60 CRF 18 is the safe gameplay default (5.4× realtime idle, 0 skipped frames
 in a 6 s test). If the encoder is missing/none cite `obs-ws doctor` and propose `obs-rust
-apply-profile --preset x264-1080` (gameplay default; or `--preset vaapi-hevc` for the
-no-game iGPU) with OBS closed (it backs
+apply-profile --preset x264-1080` (gameplay default; or `--preset x264-1440` for
+desktop/demo capture, `--preset vaapi-hevc` for the no-game iGPU) with OBS closed (it backs
 up existing files; --dry-run reports obs_running and planned files first; a matching
 profile is a no-op); verify Mic/Aux is muted via `obs-ws mute`;
 never VAAPI HEVC 1440p60 while a game saturates the iGPU; OBS stays in obs.slice; Tctl must
@@ -99,7 +101,8 @@ CLOSE, OPEN FILE via open_path), last-output bar (VIEW SHEET / VIEW CHAPTERS / O
 clip-row "clipping…" busy/progress state for long bundles (elapsed ticker + clip_progress),
 Audio Mixer, Disk chip, FIX ENCODER button
 (visible for encoder none/missing → default preset; `obs_x264` → `x264-1080` only when
-`profile_preset` is not `x264-1080`; enabled only while OBS is closed), Demo DND cleanup,
+`profile_preset` is neither `x264-1080` nor `x264-1440`; enabled only while OBS is
+closed), Demo DND cleanup,
 offline repair, and live zoom buttons enabled whenever OBS is reachable (tooltip "Change OBS
 text scale (live, no restart)", no recording guard).
 Verify: node --check on the extracted <script> block, dispatch-action payload tests in

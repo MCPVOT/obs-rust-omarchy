@@ -60,15 +60,16 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   separately while OBS is closed: `themes/CyanHUD.ovt` → `~/.config/obs-studio-rust/themes/`,
   the `HUD Game` profile → `~/.config/obs-studio-rust/basic/profiles/`, `hypr/obs.lua` →
   `~/.config/hypr/obs.lua` (required from `hyprland.lua`).
-- **Encoder presets**: `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`
+- **Encoder presets**: `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440]`
   writes `basic.ini` + `recordEncoder.json` into the active OBS profile (from `user.ini`
   `ProfileDir`, else creates the default profile), backing up existing files to
   `*.bak-<unix_ts>` and writing atomically. It refuses while OBS is running; `--dry-run`
   reports `obs_running` without failing; a profile that already matches the preset
   (recording-relevant keys + semantic recordEncoder JSON) is a no-op. `--preset` defaults
   to `x264-1080`, the safe gameplay default on Strix Halo (obs_x264 veryfast CRF 18 high,
-  NV12, OutputCX/CY 1920/1080 with BaseCX/CY untouched); `vaapi-hevc` is the no-game iGPU
-  path.
+  NV12, OutputCX/CY 1920/1080 with BaseCX/CY untouched); `x264-1440` keeps the same x264
+  settings at OutputCX/CY 2560/1440 = the base canvas for desktop/demo capture on a quiet
+  machine (no rescale, no replay buffer); `vaapi-hevc` is the no-game iGPU path.
 - **Capture**: OBS `pipewire-screen-capture-source` → portal `org.freedesktop.portal.ScreenCast`
   (`xdg-desktop-portal-hyprland`). Needs a one-time user monitor pick (**Open Selector →
   Outputs → monitor → Share → OK**); the `RestoreToken` makes later sessions automatic.
@@ -82,7 +83,9 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   gameplay default (`obs_x264` CPU x264 veryfast, CRF 18, profile high, NV12, 2 s keyint,
   1920×1080 `OutputCX/OutputCY` on the 2560×1440 base canvas, MKV → `~/Videos/OBS-Rust`;
   `recordEncoder.json`: `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
-  "keyint_sec":2,"tune":""}`). `--preset vaapi-hevc` switches to the no-game iGPU path:
+  "keyint_sec":2,"tune":""}`). `--preset x264-1440` is the desktop/demo variant on the
+  same encoder settings (2560×1440 output = base, no rescale, no replay buffer).
+  `--preset vaapi-hevc` switches to the no-game iGPU path:
   `hevc_ffmpeg_vaapi_tex` (VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s
   keyint, P010, 1440p60; `"profile": 2` = HEVC Main10 integer id, rate_control CQP, qp 20,
   keyint_sec 2, bframes 0) → iGPU VCN. 10-bit needs `[Video] ColorFormat=P010`

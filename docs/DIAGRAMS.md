@@ -31,7 +31,7 @@ flowchart LR
 
   subgraph OBS[OBS-Studio-Rust 1.1.3-beta · obs.slice 150% CPU]
     SRC --> GTH[obs_graphics_thread<br/>OpenGL EGL · GPU render]
-    GTH --> ENC[encoder preset<br/>x264-1080 default · vaapi-hevc · nvenc]
+    GTH --> ENC[encoder preset<br/>x264-1080 default · x264-1440 · vaapi-hevc · nvenc]
     GTH --> PRV[Preview]
     ENC --> MKV[(~/Videos/OBS-Rust/*.mkv)]
     AU[Desktop Audio monitor<br/>Mic/Aux muted] --> ENC
@@ -46,7 +46,7 @@ flowchart LR
   subgraph Setup[obs-rust installer]
     SETUP[obs-rust setup<br/>config.toml · obs.slice · portal drop-in · HUD desktop] -.-> PTL
     SETUP -.-> SLICE[obs.slice]
-    AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc · x264-1080] -->|backup + write| ENC
+    AP[obs-rust apply-profile<br/>vaapi-hevc · vaapi-h264 · nvenc · x264-1080 · x264-1440] -->|backup + write| ENC
   end
 
   WS[obs-websocket<br/>loopback · env > config.toml ws_host/ws_port > config.json] -.-> OBS
@@ -116,7 +116,7 @@ stateDiagram-v2
   Recording --> Encoding: encoder thread
   state Encoding {
     [*] --> Video
-    Video: x264-1080 gameplay CRF 18 / VAAPI HEVC Main10 profile=2 CQP 20 / NVENC
+    Video: x264-1080 gameplay CRF 18 / x264-1440 desktop CRF 18 / VAAPI HEVC Main10 profile=2 CQP 20 / NVENC
     Video --> Audio: 48k stereo, Desktop Audio
     Audio --> MKV: adv_file_output + active-chapters.json
   }
@@ -168,7 +168,7 @@ flowchart LR
 ```mermaid
 flowchart TB
   subgraph "Hot path — GPU render + encoder preset"
-    GL[OpenGL render] --> VCN[encoder preset<br/>x264-1080 default · vaapi-hevc / nvenc]
+    GL[OpenGL render] --> VCN[encoder preset<br/>x264-1080 default · x264-1440 · vaapi-hevc / nvenc]
   end
   subgraph "CPU — capped"
     SL[obs.slice CPUQuota 150% weight 50] --> OBS[OBS-Studio-Rust]

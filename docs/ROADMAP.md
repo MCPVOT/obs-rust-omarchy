@@ -23,9 +23,14 @@
   no-game iGPU path (`--preset vaapi-hevc`). 10-bit needs `[Video] ColorFormat=P010`
   (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
   `obs-clip web` export re-encodes to H.264 8-bit for publishing.
+- **x264-1440 desktop/demo preset (Wave 20)**: `--preset x264-1440` writes `obs_x264`
+  with the same `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
+  "keyint_sec":2,"tune":""}` JSON and NV12, but `OutputCX/OutputCY=2560/1440` (the base
+  canvas, no rescale) and no replay-buffer keys — for desktop / browser / CRM / Hermes
+  demos on a quiet machine. `x264-1080` stays `DEFAULT_PROFILE_PRESET`.
 - `obs.slice` cap (150 % / weight 50 / 6 G) + Rust launcher in the slice; idempotent
   `obs-rust setup [--dry-run]` installer (config.toml, obs.slice, portal drop-in, HUD desktop
-  entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`
+  entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440]`
   (backups first, refuses while OBS runs; semantic no-op when the profile already matches).
 - obs-websocket enabled + **100% Rust CLI** (`obs-ws`, `obs-rec`, `obs-open`, `obs-close`,
   `obs-move`, `obs-zoom`, `obs-size`, `obs-clip`, `obs-leaderboard`, `obs-rust`), Hyprland

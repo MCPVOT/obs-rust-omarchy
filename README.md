@@ -29,7 +29,8 @@ loopback obs-websocket on `127.0.0.1:4455`).
 
 Reference setup: Omarchy 4.6 / Hyprland on an AMD Radeon 8060S-class iGPU (gameplay
 default x264-1080: CPU x264 veryfast CRF 18 high, 1920×1080 output from a 2560×1440 base;
-VAAPI HEVC 1440p60 available via `--preset vaapi-hevc`). Nothing is tied to it: swap the
+x264-1440 keeps the same x264 settings at 2560×1440 for desktop/demo capture on a quiet
+machine; VAAPI HEVC 1440p60 available via `--preset vaapi-hevc`). Nothing is tied to it: swap the
 encoder/device in `profiles/` and the paths in `config.toml` — theme, keybinds, plugins, CLI,
 Studio HUD and docs stay the same.
 
@@ -135,9 +136,28 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
 | Preset | Recorder encoder | Settings | When |
 |---|---|---|---|
 | `x264-1080` | `obs_x264` (CPU) | CRF 18 · veryfast · high · 1920×1080 output from the 2560×1440 base · NV12 · replay buffer on (60 s, 1024 MB, prefix `Replay` in `[AdvOut]` + `[SimpleOutput]`) | default — safe while a game runs |
-| `vaapi-hevc` | `hevc_ffmpeg_vaapi_tex` | HEVC Main10 (integer `"profile": 2`) · CQP 20 · P010 · 60 fps at the base canvas | AMD/Intel iGPU with nothing else on it |
+| `x264-1440` | `obs_x264` (CPU) | CRF 18 · veryfast · high · 2560×1440 output = the 2560×1440 base canvas (no rescale) · NV12 · no replay buffer | desktop / browser / CRM demos on a quiet machine (no game) |
+| `vaapi-hevc` | `hevc_ffmpeg_vaapi_tex` | HEVC Main10 (integer `"profile": 2`) · CQP 20 · P010 · 60 fps at the base canvas | quiet iGPU capture (no game on the iGPU) |
 | `vaapi-h264` | `ffmpeg_vaapi_tex` | H.264 CBR 30 Mbps · 2 s keyint · NV12 | AMD/Intel iGPU, 8-bit-clean delivery |
 | `nvenc` | `jim_nvenc` | CQP 18 · p5 · NV12 | NVIDIA GPUs |
+
+### Which preset for what ("record anything")
+
+| You are recording… | Preset | Why |
+|---|---|---|
+| a game (GPU/iGPU busy) | `x264-1080` | CPU x264 keeps 1080p60 with 0 skipped frames while the game owns the iGPU |
+| a desktop walkthrough, browser / CRM demo, Hermes/agent session | `x264-1440` | quiet machine: full 2560×1440 canvas, no rescale, no GPU contention |
+| a quiet-iGPU take at 1440p60 | `vaapi-hevc` | offloads encoding to VCN when no game is running |
+| anything on an NVIDIA box | `nvenc` | NVENC CQP 18 |
+
+**Record a non-game demo (app, browser, CRM, Hermes):** switch OBS closed to `x264-1440`
+(`obs-rust apply-profile --preset x264-1440 --dry-run` then for real; skip if the profile
+already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label sections with
+`obs-ws chapter "Intro"` while recording → stop with **F2** → inspect the clip with
+`obs-clip probe <clip.mkv>` → publish with `obs-clip web <clip.mkv>` (1080p H.264 MP4) or
+`obs-clip bundle <clip.mkv>` (web MP4 + contact sheet + rebased `chapters.md`; add
+`--vertical` for 9:16 and `obs-clip captions` for subtitles). Full agent recipe:
+`docs/AGENT-WORKFLOWS.md` §7.
 
 ## What's inside
 
@@ -151,9 +171,10 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
   "tune":""}`, MKV → `~/Videos/OBS-Rust`, `[Video]` 2560×1440 base / 1920×1080 output,
   ColorFormat=NV12, 60 fps, 48 kHz AAC 256k, replay buffer enabled: `RecRB=true`,
   `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay` in both `[AdvOut]` and
-  `[SimpleOutput]`); `obs-rust apply-profile --preset vaapi-hevc`
-  switches to VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, 0 B-frames,
-  2560×1440@60 P010/BT.709. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets
+  `[SimpleOutput]`); `obs-rust apply-profile --preset x264-1440` keeps x264 at the
+  2560×1440 base canvas for desktop/demo capture (no rescale, no replay buffer), and
+  `--preset vaapi-hevc` switches to VAAPI HEVC Main10 (profile 2), CQP 20 constant
+  quality, 2 s keyint, 0 B-frames, 2560×1440@60 P010/BT.709. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets
   it); HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export
   re-encodes to H.264 8-bit for publishing. See `notes/pitfalls.md` for the iGPU starvation
   numbers that made `x264-1080` the gameplay default.
@@ -167,11 +188,11 @@ files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`
     `obs-studio-hud.desktop` entry into the XDG dirs and ensures
     `[Appearance] AutoReload=true` in `~/.config/obs-studio-rust/user.ini` (patched in place,
     never duplicated; enables live theme reload for `obs-zoom`); `obs-rust apply-profile [--dry-run]
-    [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]` writes an encoder preset into the
+    [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440]` writes an encoder preset into the
     active OBS profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run`
     reports `obs_running` without failing; `--preset` defaults to `x264-1080`, `vaapi-hevc`
-    is the no-game iGPU path; `--replay-buffer <sec>` overrides the replay lookback — default
-    60 s with the `x264-1080` preset)
+    is the no-game iGPU path, `x264-1440` is the desktop/demo 1440p path; `--replay-buffer
+    <sec>` overrides the replay lookback — default 60 s with the `x264-1080` preset)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
     `start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|`
     `replay [start|stop|toggle|save|state|last]|scene [name]|mute [input] [--on|--off]|`

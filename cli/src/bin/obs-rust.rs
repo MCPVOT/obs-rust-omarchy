@@ -30,7 +30,7 @@ const HUD_DESKTOP: &str = include_str!("../../../desktop/obs-studio-hud.desktop"
 
 const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
        obs-rust setup [--dry-run]\n\
-       obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
+       obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440]\n\
                               [--replay-buffer <sec>]\n\
   launches the newest ~/Applications/OBS-Studio-Rust-*.AppImage in obs.slice\n\
   overrides: OBS_APPIMAGE env, else `appimage = \"...\"` in ~/.config/obs-rust-omarchy/config.toml\n\
@@ -41,11 +41,12 @@ const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
   setup --dry-run  print the JSON install plan without writing anything\n\
   apply-profile    write an encoder preset into the active OBS profile (backups first,\n\
                    refuses while OBS is running); --dry-run only reports the plan;\n\
-                   --preset defaults to x264-1080 (vaapi-hevc = no-game iGPU path);\n\
+                   --preset defaults to x264-1080 (vaapi-hevc = no-game iGPU path;\n\
+                   x264-1440 = desktop/demo 1440p capture on a quiet machine);\n\
                    --replay-buffer <sec> sets RecRBTime (default 60 for x264-1080)";
 
 const APPLY_PROFILE_USAGE: &str =
-    "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
+    "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440]\n\
                               [--replay-buffer <sec>]\n\
   Applies an encoder preset to the active OBS profile (user.ini ProfileDir,\n\
   else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
@@ -53,7 +54,9 @@ const APPLY_PROFILE_USAGE: &str =
   1080p output: OutputCX/CY 1920x1080, BaseCX/CY untouched, ColorFormat=NV12 — safe\n\
   gameplay default when the iGPU is saturated); vaapi-hevc is the no-game iGPU path\n\
   (VAAPI HEVC Main10 CQP 20 (constant quality), integer \"profile\": 2, keyint 2,\n\
-  0 B-frames, ColorFormat=P010, 1440p60); vaapi-h264: CBR 30000; nvenc: CQP 18.\n\
+  0 B-frames, ColorFormat=P010, 1440p60); x264-1440 is the desktop/demo preset for a\n\
+  quiet machine (same obs_x264 CRF 18 veryfast high NV12, OutputCX/CY 2560x1440 = the\n\
+  base canvas, no rescale, no replay buffer); vaapi-h264: CBR 30000; nvenc: CQP 18.\n\
   x264-1080 also enables the replay buffer (RecRB=true, RecRBTime=60, RecRBSize=1024,\n\
   RecRBPrefix=Replay in both [AdvOut] and [SimpleOutput]); --replay-buffer <sec> overrides\n\
   RecRBTime. Existing files are backed up to *.bak-<unix_ts> before an atomic write. Refuses to\n\
@@ -480,7 +483,7 @@ fn parse_apply_profile_args(args: &[String]) -> Result<(String, bool, Option<u64
                     Some(v) => preset = v.clone(),
                     None => {
                         return Err(
-                            "--preset requires a value (vaapi-hevc|vaapi-h264|nvenc|x264-1080)"
+                            "--preset requires a value (vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440)"
                                 .into(),
                         )
                     }
@@ -1163,11 +1166,24 @@ mod tests {
             obs_rust_cli::normalize_preset(" VAAPI-HEVC ").unwrap(),
             "vaapi-hevc"
         );
-        // Usage/help strings document the new default and the vaapi-hevc no-game path.
+        assert_eq!(
+            obs_rust_cli::normalize_preset(" X264-1440 ").unwrap(),
+            "x264-1440"
+        );
+        assert_eq!(
+            parse_apply_profile_args(&args(&["--preset=x264-1440"])).unwrap(),
+            ("x264-1440".to_string(), false, None)
+        );
+        // Usage/help strings document the default, the no-game iGPU path and the
+        // desktop/demo 1440p preset.
         assert!(USAGE.contains("--preset defaults to x264-1080"));
         assert!(USAGE.contains("vaapi-hevc = no-game iGPU path"));
+        assert!(USAGE.contains("x264-1440 = desktop/demo 1440p capture"));
+        assert!(USAGE.contains("x264-1080|x264-1440"));
         assert!(APPLY_PROFILE_USAGE.contains("--preset defaults to x264-1080"));
         assert!(APPLY_PROFILE_USAGE.contains("vaapi-hevc is the no-game iGPU path"));
+        assert!(APPLY_PROFILE_USAGE.contains("x264-1440 is the desktop/demo preset"));
+        assert!(APPLY_PROFILE_USAGE.contains("x264-1080|x264-1440"));
         assert!(APPLY_PROFILE_USAGE.contains("1440p60"));
         assert!(USAGE.contains("--replay-buffer <sec>"));
         assert!(APPLY_PROFILE_USAGE.contains("--replay-buffer <sec>"));

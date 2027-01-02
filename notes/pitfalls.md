@@ -148,10 +148,16 @@
   "keyint_sec":2,"tune":""}`. Keep VAAPI HEVC 1440p60 for non-game scenes or when the iGPU
   budget allows (preview off, bitrate/keyint tuning).
 - **OutputCX/OutputCY vs BaseCX/BaseCY** — `BaseCX/BaseCY` (2560×1440) is the capture canvas;
-  `OutputCX/OutputCY` (1920×1080 for `x264-1080`) is the scaled output OBS encodes and
-  records. `apply-profile --preset x264-1080` sets only `OutputCX/OutputCY` and leaves
-  `BaseCX/BaseCY` untouched; other presets leave `OutputCX/OutputCY` as they are. Do not
-  shrink BaseCX/BaseCY to get 1080p — that changes the canvas and the capture transform.
+  `OutputCX/OutputCY` is the recording output OBS encodes and records: `1920×1080` for
+  `x264-1080` (scaled) and `2560×1440` for `x264-1440` (equals Base, no rescale).
+  `apply-profile --preset x264-1080` / `x264-1440` set only `OutputCX/OutputCY` and leave
+  `BaseCX/BaseCY` untouched; the VAAPI/NVENC presets leave `OutputCX/OutputCY` as they are.
+  Do not shrink BaseCX/BaseCY to get 1080p — that changes the canvas and the capture transform.
+- **x264-1440 desktop/demo preset (Wave 20)** — same `obs_x264` JSON as `x264-1080`
+  (`CRF 18 veryfast high`, NV12, 2 s keyint) but `OutputCX/OutputCY=2560/1440` (base, no
+  rescale) and **no replay-buffer keys** — use it for desktop / browser / CRM / Hermes
+  demos on a quiet machine (no game on the iGPU); `x264-1080` remains the gameplay default
+  and `DEFAULT_PROFILE_PRESET`.
 - **Global record keys F1/F2 must be Hyprland binds, not OBS hotkeys** — on Wayland OBS's own
   hotkeys (`[Hotkeys] OBSBasic.StartRecording/StopRecording` in `basic.ini`) only fire while
   the OBS window has keyboard focus, so pressing F1/F2 during a game does nothing. Add

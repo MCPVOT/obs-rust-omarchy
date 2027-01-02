@@ -2219,6 +2219,12 @@ mod tests {
         );
         assert_eq!(
             apply_profile_detail(
+                &json!({"ok": true, "dry_run": true, "preset": "x264-1440", "updated_files": ["a"]})
+            ),
+            "Dry run: x264-1440 would update 1 file(s)"
+        );
+        assert_eq!(
+            apply_profile_detail(
                 &json!({"ok": true, "dry_run": false, "preset": "vaapi-hevc", "updated_files": []})
             ),
             "Encoder preset vaapi-hevc already applied"
@@ -2607,6 +2613,11 @@ mod tests {
         );
         assert_eq!(out["profile"], "HUD_Game");
         assert_eq!(out["profile_preset"], "x264-1080");
+        let desktop = attach_profile_preset(
+            json!({"profile": "HUD_Game", "encoder": "obs_x264"}),
+            "x264-1440",
+        );
+        assert_eq!(desktop["profile_preset"], "x264-1440");
         let empty = attach_profile_preset(json!({}), "");
         assert_eq!(empty["profile_preset"], "");
     }
@@ -2654,6 +2665,9 @@ d = fixEncoderDecision({{reachable:true, encoder:'none'}});
 eq(d.hidden, false); eq(d.preset, 'x264-1080');
 // obs_x264 already matching x264-1080 -> hidden (intentional gameplay config).
 d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:'x264-1080'}});
+eq(d.hidden, true); eq(d.preset, '');
+// obs_x264 already matching x264-1440 -> hidden (intentional desktop/demo config).
+d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:'x264-1440'}});
 eq(d.hidden, true); eq(d.preset, '');
 // obs_x264 not matching x264-1080 -> apply x264-1080, never VAAPI.
 d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:''}});

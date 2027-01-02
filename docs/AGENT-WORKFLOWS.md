@@ -62,8 +62,10 @@ localhost obs-websocket session with single-line JSON responses:
     trim | bundle | captions` with args `{op, path?, region?, res?, start?, end?, web?,
     vertical?, burn?, model?}` (`model` passes a `ggml-*.bin` path to `captions`).
   - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc |
-    x264-1080` (default `x264-1080` = safe gameplay default on Strix Halo: `obs_x264`
-    veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080; `vaapi-hevc` = no-game iGPU path)
+    x264-1080 | x264-1440` (default `x264-1080` = safe gameplay default on Strix Halo:
+    `obs_x264` veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080; `x264-1440` = same x264
+    settings at OutputCX/CY 2560/1440 = base canvas for desktop/demo capture on a quiet
+    machine, no rescale, no replay buffer; `vaapi-hevc` = no-game iGPU path)
     into the active OBS profile with `*.bak-<ts>` backups; args `{preset?, dry_run?}`;
     refuses while OBS is running; a matching profile is a semantic no-op.
 - `obs_help` — terse `obs_ctl` usage and examples (lazy reference; no schema bloat).
@@ -192,12 +194,13 @@ default profile because `user.ini` `ProfileDir=HUD_Game` did not match the tuned
 `HUD Game/` folder. Fix:
 1. `obs-close` (OBS rewrites `user.ini`/profile on exit; `apply-profile` refuses while OBS
    runs).
-2. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`) → then run for
-   real (backups to `*.bak-<ts>`; a matching profile is a semantic no-op). It writes
-   `basic.ini` (Advanced, MKV, absolute `RecFilePath` from `videos_dir`) +
+2. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc` / `x264-1440`)
+   → then run for real (backups to `*.bak-<ts>`; a matching profile is a semantic no-op).
+   It writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from `videos_dir`) +
    `recordEncoder.json` for the chosen preset: `x264-1080` = `obs_x264` CRF 18 veryfast
-   high, NV12, OutputCX/CY 1920/1080 (BaseCX/CY untouched); `vaapi-hevc` = VAAPI HEVC
-   Main10 integer profile 2, CQP 20, P010, 2 s keyint, 1440p.
+   high, NV12, OutputCX/CY 1920/1080 (BaseCX/CY untouched); `x264-1440` = same x264
+   settings at OutputCX/CY 2560/1440 = base canvas (no rescale, no replay buffer);
+   `vaapi-hevc` = VAAPI HEVC Main10 integer profile 2, CQP 20, P010, 2 s keyint, 1440p.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into the live
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your
    absolute path.
@@ -216,3 +219,48 @@ black → pick scene + `R` to record → `P` to pause (tuned profile only) → `
 `gio`). Demo DND checkbox is greyed out when no notification backend is present
 (`dnd_supported: false`; on Omarchy 4.6 notifications are Quickshell: `omarchy-shell
 notifications setDnd on|off`).
+
+### 7. Record an app demo (Hermes / CRM / browser)
+
+Which preset for what:
+
+| You are recording… | Preset | Notes |
+|---|---|---|
+| a game (iGPU busy) | `x264-1080` (default) | CPU x264, 1920×1080 output from the 2560×1440 base |
+| a desktop walkthrough, browser / CRM demo, Hermes/agent session | `x264-1440` | quiet machine: CPU x264 CRF 18 veryfast high, NV12, OutputCX/CY 2560×1440 = base canvas (no rescale), no replay buffer |
+| a quiet-iGPU take at 1440p60 | `vaapi-hevc` | VAAPI HEVC Main10 (integer profile 2), CQP 20, P010 |
+| anything on an NVIDIA GPU | `nvenc` | NVENC CQP 18 |
+
+Pre-flight (agent, read-only):
+1. **Thermals:** `sensors | grep Tctl` — start on a cool machine (no game running for a
+   1440p x264 take); keep well under `thermal_guard_c` (default 87 °C) and stop the take if
+   the host heats up.
+2. **Disk:** `obs_ctl {op:"doctor"}` (or `obs-ws doctor`) → `disk_low: false`,
+   `record_dir_ok: true`, and the encoder matches the preset you intend to use. Under
+   10 GiB free `StartRecord` is refused unless forced.
+3. **DND on:** `obs-rec --demo`, `[demo] dnd_on_record = true` in `config.toml`, or the HUD
+   **DEMO DND** checkbox (CLI: `omarchy-shell notifications setDnd on`, fallbacks `makoctl`
+   → `dunstctl`); stop restores DND only if demo armed it.
+4. **Pick the preset by content** (table above). To switch: close OBS (`obs-close`) →
+   `obs-rust apply-profile --preset x264-1440 --dry-run` → run for real → reopen OBS
+   (`obs-open`). A matching profile is a semantic no-op; never run `apply-profile` while
+   OBS is running.
+5. **Privacy rule (non-negotiable):** never record a screen showing tokens, passwords, API
+   keys, or customer data. Use a test profile / demo account, close secret windows and
+   tabs, or redact afterwards with `obs-clip blur <clip.mkv> x:y:w:h` (HUD `BLUR` drawer).
+   **Confirm with the owner before recording their screen** — if you cannot confirm, do not
+   record.
+
+Record → chapters → stop → probe → export:
+6. Optional scene/size: `obs_ctl {op:"scene", arg:"Demo"}`, `obs-size medium`.
+7. Start: **F1** (global Hyprland bind, fires with any window focused) or `obs-rec`, HUD
+   `R`, or `obs_ctl {op:"record", arg:"start"}`.
+8. Label sections live: `obs_ctl {op:"chapter", arg:"Intro"}` / `obs-ws chapter "Feature
+   walkthrough"`; mark mistakes `RETAKE — …` (autocut/bundle drops them automatically).
+9. Stop: **F2** or `obs_ctl {op:"record", arg:"stop"}`. The file lands in
+   `~/Videos/OBS-Rust` with its `<stem>.chapters.json` sidecar.
+10. Probe: `obs-clip probe <clip.mkv>` (or `obs_ctl {op:"clip", args:{op:"probe", path}}`)
+    → confirm 2560×1440/60 H.264, fps, duration and audio before publishing.
+11. Export web: `obs-clip web <clip.mkv>` → 1080p H.264 MP4 for publishing, or
+    `obs-clip bundle <clip.mkv>` → web MP4 + contact sheet + rebased `chapters.md`
+    (`--vertical` for 9:16, `obs-clip captions <clip.mkv> [--burn]` for subtitles).

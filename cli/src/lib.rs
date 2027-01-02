@@ -1223,7 +1223,7 @@ pub fn profile_encoder_telemetry() -> (String, String) {
 }
 
 /// Active preset name when the on-disk profile matches a known preset
-/// (`vaapi-hevc` / `vaapi-h264` / `nvenc` / `x264-1080`), else `""`.
+/// (`vaapi-hevc` / `vaapi-h264` / `nvenc` / `x264-1080` / `x264-1440`), else `""`.
 pub fn profile_preset_telemetry() -> String {
     let Some(dir) = profile_dir() else {
         return String::new();
@@ -1242,7 +1242,13 @@ pub fn profile_preset_telemetry() -> String {
 /* ---------------- encoder profile presets (apply-profile) ---------------- */
 
 /// Preset names accepted by `apply-profile` / the HUD / `obs_ctl`.
-pub const PROFILE_PRESETS: [&str; 4] = ["vaapi-hevc", "vaapi-h264", "nvenc", "x264-1080"];
+pub const PROFILE_PRESETS: [&str; 5] = [
+    "vaapi-hevc",
+    "vaapi-h264",
+    "nvenc",
+    "x264-1080",
+    "x264-1440",
+];
 pub const DEFAULT_PROFILE_PRESET: &str = "x264-1080";
 /// Profile directory created when `user.ini` has no `[Basic] ProfileDir`.
 pub const DEFAULT_PROFILE_NAME: &str = "HUD_Game";
@@ -1294,7 +1300,7 @@ pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
         .find(|p| *p == name)
         .ok_or_else(|| {
             format!(
-                "unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc|x264-1080; default x264-1080)"
+                "unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440; default x264-1080)"
             )
         })
 }
@@ -1340,7 +1346,7 @@ pub fn record_encoder_settings(preset: &str, device: Option<&str>) -> serde_json
             "bf": 0,
             "preset": "p5",
         }),
-        "x264-1080" => serde_json::json!({
+        "x264-1080" | "x264-1440" => serde_json::json!({
             "rate_control": "CRF",
             "crf": 18,
             "preset": "veryfast",
@@ -1364,7 +1370,7 @@ fn preset_encoders(preset: &str) -> (&'static str, &'static str) {
     match preset {
         "vaapi-h264" => ("ffmpeg_vaapi_tex", "ffmpeg_vaapi_tex"),
         "nvenc" => ("jim_nvenc", "jim_nvenc"),
-        "x264-1080" => ("obs_x264", "obs_x264"),
+        "x264-1080" | "x264-1440" => ("obs_x264", "obs_x264"),
         _ => ("ffmpeg_vaapi_tex", "hevc_ffmpeg_vaapi_tex"),
     }
 }
@@ -1405,10 +1411,18 @@ fn basic_ini_for_preset(
     }
     out = ini_set(&out, "Video", "ColorFormat", color_format);
     // x264-1080 records 1080p on the CPU; keep the 1440p base canvas and
-    // scale the output. Other presets leave OutputCX/CY untouched.
-    if preset == "x264-1080" {
-        out = ini_set(&out, "Video", "OutputCX", "1920");
-        out = ini_set(&out, "Video", "OutputCY", "1080");
+    // scale the output. x264-1440 records at the base canvas (2560x1440,
+    // no rescale). Other presets leave OutputCX/CY untouched.
+    match preset {
+        "x264-1080" => {
+            out = ini_set(&out, "Video", "OutputCX", "1920");
+            out = ini_set(&out, "Video", "OutputCY", "1080");
+        }
+        "x264-1440" => {
+            out = ini_set(&out, "Video", "OutputCX", "2560");
+            out = ini_set(&out, "Video", "OutputCY", "1440");
+        }
+        _ => {}
     }
     if let Some(secs) = effective_replay_buffer_secs(preset, replay_buffer) {
         out = apply_replay_buffer_ini(&out, secs);
@@ -1452,10 +1466,15 @@ fn profile_matches_preset_in(
     {
         return false;
     }
-    if preset == "x264-1080"
-        && (!eq("Video", "OutputCX", "1920") || !eq("Video", "OutputCY", "1080"))
-    {
-        return false;
+    let want_output = match preset {
+        "x264-1080" => Some(("1920", "1080")),
+        "x264-1440" => Some(("2560", "1440")),
+        _ => None,
+    };
+    if let Some((cx, cy)) = want_output {
+        if !eq("Video", "OutputCX", cx) || !eq("Video", "OutputCY", cy) {
+            return false;
+        }
     }
     if let Some(secs) = effective_replay_buffer_secs(preset, replay_buffer) {
         let secs_s = secs.to_string();
@@ -6365,16 +6384,20 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
-    fn normalize_preset_accepts_x264_1080_and_error_lists_all_presets() {
+    fn normalize_preset_accepts_x264_presets_and_error_lists_all_presets() {
         assert_eq!(DEFAULT_PROFILE_PRESET, "x264-1080");
         assert!(PROFILE_PRESETS.contains(&DEFAULT_PROFILE_PRESET));
+        assert_eq!(PROFILE_PRESETS.len(), 5);
+        assert!(PROFILE_PRESETS.contains(&"x264-1440"));
         assert_eq!(normalize_preset("").unwrap(), "x264-1080");
         assert_eq!(normalize_preset("").unwrap(), DEFAULT_PROFILE_PRESET);
         assert_eq!(normalize_preset(" X264-1080 ").unwrap(), "x264-1080");
+        assert_eq!(normalize_preset(" X264-1440 ").unwrap(), "x264-1440");
+        assert_eq!(normalize_preset("x264-1440").unwrap(), "x264-1440");
         assert_eq!(normalize_preset(" VAAPI-HEVC ").unwrap(), "vaapi-hevc");
         let err = normalize_preset("bogus").unwrap_err();
         assert!(
-            err.contains("use vaapi-hevc|vaapi-h264|nvenc|x264-1080"),
+            err.contains("use vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440"),
             "{err}"
         );
         assert!(err.contains("default x264-1080"), "{err}");
@@ -6407,7 +6430,37 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
-    fn basic_ini_output_size_only_for_x264_1080() {
+    fn record_encoder_settings_x264_1440_matches_x264_shape_and_nv12() {
+        let v1440 = record_encoder_settings("x264-1440", Some("/dev/dri/renderD128"));
+        assert_eq!(
+            v1440,
+            serde_json::json!({
+                "rate_control": "CRF",
+                "crf": 18,
+                "preset": "veryfast",
+                "profile": "high",
+                "keyint_sec": 2,
+                "tune": "",
+            })
+        );
+        assert_eq!(v1440.as_object().map(|o| o.len()), Some(6));
+        assert!(v1440.get("vaapi_device").is_none());
+        assert_eq!(
+            v1440,
+            record_encoder_settings("x264-1080", Some("/dev/dri/renderD128"))
+        );
+        assert_eq!(preset_encoders("x264-1440"), ("obs_x264", "obs_x264"));
+        assert_eq!(preset_color_format("x264-1440"), "NV12");
+        // x264-1440 is a desktop preset: no replay buffer default.
+        assert_eq!(effective_replay_buffer_secs("x264-1440", None), None);
+        assert_eq!(
+            effective_replay_buffer_secs("x264-1080", None),
+            Some(REPLAY_BUFFER_DEFAULT_SECS)
+        );
+    }
+
+    #[test]
+    fn basic_ini_output_size_for_x264_presets() {
         let ini = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=2560\nOutputCY=1440\nColorFormat=P010\n";
         let out = basic_ini_for_preset(ini, "x264-1080", Path::new("/v/OBS-Rust"), None);
         assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
@@ -6418,6 +6471,25 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             ini_get(&out, "Video", "ColorFormat").as_deref(),
             Some("NV12")
         );
+        // x264-1440 keeps the output at the base canvas (no rescale).
+        let out = basic_ini_for_preset(ini, "x264-1440", Path::new("/v/OBS-Rust"), None);
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1440"));
+        assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
+        assert_eq!(
+            ini_get(&out, "Video", "ColorFormat").as_deref(),
+            Some("NV12")
+        );
+        // Switching from a 1080p profile back to x264-1440 restores the base size.
+        let scaled = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=1920\nOutputCY=1080\nColorFormat=NV12\n";
+        let out = basic_ini_for_preset(scaled, "x264-1440", Path::new("/v/OBS-Rust"), None);
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1440"));
+        assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
+        assert!(ini_get(&out, "AdvOut", "RecRB").is_none());
+        assert!(ini_get(&out, "SimpleOutput", "RecRB").is_none());
         for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
             let out = basic_ini_for_preset(ini, preset, Path::new("/v/OBS-Rust"), None);
             assert_eq!(
@@ -6433,7 +6505,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
         }
         // Absent output size: non-x264 presets must not add it; x264-1080 adds 1080p
-        // while leaving BaseCX/BaseCY alone.
+        // while x264-1440 adds the 2560x1440 base size, leaving BaseCX/BaseCY alone.
         let bare = "[Output]\nMode=Advanced\n\n[Video]\nBaseCX=2560\nBaseCY=1440\n";
         for preset in ["vaapi-hevc", "vaapi-h264", "nvenc"] {
             let out = basic_ini_for_preset(bare, preset, Path::new("/v/OBS-Rust"), None);
@@ -6443,6 +6515,11 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         let out = basic_ini_for_preset(bare, "x264-1080", Path::new("/v/OBS-Rust"), None);
         assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("1920"));
         assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1080"));
+        assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
+        let out = basic_ini_for_preset(bare, "x264-1440", Path::new("/v/OBS-Rust"), None);
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&out, "Video", "OutputCY").as_deref(), Some("1440"));
         assert_eq!(ini_get(&out, "Video", "BaseCX").as_deref(), Some("2560"));
         assert_eq!(ini_get(&out, "Video", "BaseCY").as_deref(), Some("1440"));
     }
@@ -6581,6 +6658,202 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             &videos,
             None
         ));
+        // A live-style 1080p profile does NOT match x264-1440: the desktop
+        // preset must re-plan OutputCX/CY (never an accidental no-op).
+        assert!(!profile_matches_preset_in(
+            &basic,
+            rec,
+            "x264-1440",
+            &videos,
+            None
+        ));
+        let plan1440 =
+            apply_profile_in(&cfg, &videos, "x264-1440", true, false, 1_700_000_000).unwrap();
+        assert_eq!(plan1440["preset"], "x264-1440");
+        assert_eq!(plan1440["color_format"], "NV12");
+        assert_eq!(
+            json_strings(&plan1440, "updated_files"),
+            vec![pdir.join("basic.ini").display().to_string()]
+        );
+        assert_eq!(
+            json_strings(&plan1440, "backups"),
+            vec![pdir.join("basic.ini.bak-1700000000").display().to_string()]
+        );
+        // Still untouched (dry run only).
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("basic.ini")).unwrap(),
+            basic
+        );
+        // Restoring OutputCX/CY to the 2560x1440 base makes it an x264-1440
+        // match and breaks the x264-1080 match.
+        let sized_up = basic
+            .replace("OutputCX=1920", "OutputCX=2560")
+            .replace("OutputCY=1080", "OutputCY=1440");
+        assert!(profile_matches_preset_in(
+            &sized_up,
+            rec,
+            "x264-1440",
+            &videos,
+            None
+        ));
+        assert!(!profile_matches_preset_in(
+            &sized_up,
+            rec,
+            "x264-1080",
+            &videos,
+            None
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_x264_1440_dry_run_plans_without_writing() {
+        let (cfg, videos, root) = apply_profile_fixture("x264-1440-dry");
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic_path = pdir.join("basic.ini");
+        let rec_path = pdir.join("recordEncoder.json");
+        let before_basic = std::fs::read_to_string(&basic_path).unwrap();
+        let before_rec = std::fs::read_to_string(&rec_path).unwrap();
+
+        let v = apply_profile_in(&cfg, &videos, "x264-1440", true, false, 1_700_000_000).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["preset"], "x264-1440");
+        assert_eq!(v["color_format"], "NV12");
+        assert_eq!(v["obs_running"], false);
+        assert!(v["replay_buffer_secs"].is_null(), "{v}");
+        assert_eq!(
+            v["record_encoder"],
+            serde_json::json!({
+                "rate_control": "CRF",
+                "crf": 18,
+                "preset": "veryfast",
+                "profile": "high",
+                "keyint_sec": 2,
+                "tune": "",
+            })
+        );
+        assert_eq!(
+            json_strings(&v, "updated_files"),
+            vec![
+                basic_path.display().to_string(),
+                rec_path.display().to_string()
+            ]
+        );
+        // Nothing was written and no backup file appeared.
+        assert_eq!(std::fs::read_to_string(&basic_path).unwrap(), before_basic);
+        assert_eq!(std::fs::read_to_string(&rec_path).unwrap(), before_rec);
+        assert!(!pdir.join("basic.ini.bak-1700000000").exists());
+        assert!(!pdir.join("recordEncoder.json.bak-1700000000").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_profile_x264_1440_writes_desktop_shape_and_is_idempotent() {
+        let (cfg, videos, root) = apply_profile_fixture("x264-1440");
+        let v = apply_profile_in(&cfg, &videos, "x264-1440", false, false, 1_700_000_000).unwrap();
+        assert_eq!(v["preset"], "x264-1440");
+        assert_eq!(v["color_format"], "NV12");
+        assert!(v["replay_buffer_secs"].is_null(), "{v}");
+        assert_eq!(
+            v["record_encoder"],
+            serde_json::json!({
+                "rate_control": "CRF",
+                "crf": 18,
+                "preset": "veryfast",
+                "profile": "high",
+                "keyint_sec": 2,
+                "tune": "",
+            })
+        );
+        let pdir = cfg.join("basic/profiles/HUD_Game");
+        let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "Encoder").as_deref(),
+            Some("obs_x264")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecEncoder").as_deref(),
+            Some("obs_x264")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFormat2").as_deref(),
+            Some("mkv")
+        );
+        assert_eq!(
+            ini_get(&basic, "AdvOut", "RecFilePath").map(PathBuf::from),
+            Some(videos.clone())
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "ColorFormat").as_deref(),
+            Some("NV12")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCX").as_deref(),
+            Some("2560")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCY").as_deref(),
+            Some("1440")
+        );
+        assert_eq!(ini_get(&basic, "Video", "BaseCX").as_deref(), Some("2560"));
+        // x264-1440 does not enable the replay buffer.
+        for section in ["AdvOut", "SimpleOutput"] {
+            assert!(
+                ini_get(&basic, section, "RecRB").is_none(),
+                "{section} must not gain RecRB keys"
+            );
+        }
+        let rec: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pdir.join("recordEncoder.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["rate_control"], "CRF");
+        assert_eq!(rec["crf"], 18);
+        assert_eq!(rec["preset"], "veryfast");
+        assert_eq!(rec["profile"], "high");
+        assert_eq!(rec["keyint_sec"], 2);
+        assert_eq!(rec["tune"], "");
+        assert!(rec.get("vaapi_device").is_none());
+
+        // A second run is a no-op (nothing updated, no extra backups).
+        let again =
+            apply_profile_in(&cfg, &videos, "x264-1440", false, false, 1_700_000_001).unwrap();
+        assert!(json_strings(&again, "updated_files").is_empty());
+        assert!(json_strings(&again, "backups").is_empty());
+
+        // Switching to x264-1080 caps the output at 1920x1080 and enables the
+        // replay buffer; switching back restores 2560x1440.
+        let to1080 =
+            apply_profile_in(&cfg, &videos, "x264-1080", false, false, 1_700_000_002).unwrap();
+        assert!(!json_strings(&to1080, "updated_files").is_empty());
+        let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCX").as_deref(),
+            Some("1920")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCY").as_deref(),
+            Some("1080")
+        );
+        assert_eq!(ini_get(&basic, "Video", "BaseCX").as_deref(), Some("2560"));
+        assert_eq!(ini_get(&basic, "AdvOut", "RecRB").as_deref(), Some("true"));
+        let back =
+            apply_profile_in(&cfg, &videos, "x264-1440", false, false, 1_700_000_003).unwrap();
+        assert_eq!(
+            json_strings(&back, "updated_files"),
+            vec![pdir.join("basic.ini").display().to_string()]
+        );
+        let basic = std::fs::read_to_string(pdir.join("basic.ini")).unwrap();
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCX").as_deref(),
+            Some("2560")
+        );
+        assert_eq!(
+            ini_get(&basic, "Video", "OutputCY").as_deref(),
+            Some("1440")
+        );
+        assert_eq!(ini_get(&basic, "Video", "BaseCX").as_deref(), Some("2560"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7112,6 +7385,15 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         let out = basic_ini_for_preset(ini, "vaapi-hevc", Path::new("/v/OBS-Rust"), None);
         assert_eq!(ini_get(&out, "AdvOut", "RecRB").as_deref(), Some("false"));
         assert_eq!(ini_get(&out, "AdvOut", "RecRBTime").as_deref(), Some("20"));
+        // x264-1440 is a desktop preset: replay keys stay untouched too.
+        let out = basic_ini_for_preset(ini, "x264-1440", Path::new("/v/OBS-Rust"), None);
+        assert_eq!(ini_get(&out, "AdvOut", "RecRB").as_deref(), Some("false"));
+        assert_eq!(ini_get(&out, "AdvOut", "RecRBTime").as_deref(), Some("20"));
+        assert_eq!(
+            ini_get(&out, "SimpleOutput", "RecRB").as_deref(),
+            Some("false")
+        );
+        assert_eq!(ini_get(&out, "Video", "OutputCX").as_deref(), Some("2560"));
         let out = basic_ini_for_preset(ini, "vaapi-hevc", Path::new("/v/OBS-Rust"), Some(45));
         assert_eq!(ini_get(&out, "AdvOut", "RecRB").as_deref(), Some("true"));
         assert_eq!(

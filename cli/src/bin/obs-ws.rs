@@ -1185,8 +1185,9 @@ ops:
                              args: {op, path?, region? (x:y:w:h for blur), res? (web 720|1080|1440|2160),
                                     start?, end? (trim SS|MM:SS|HH:MM:SS), web? (autocut/trim bool),
                                     vertical? (bundle bool), burn? (captions bool), model? (captions path)}
-  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc|x264-1080
-                             (default x264-1080 gameplay-safe; vaapi-hevc = no-game iGPU path)
+  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440
+                             (default x264-1080 gameplay-safe; vaapi-hevc = no-game iGPU path;
+                             x264-1440 = desktop/demo 1440p capture on a quiet machine)
                              into the active profile; args {preset?, dry_run?}; refuses while OBS runs
 examples:
   {op:\"status\"}
@@ -2146,6 +2147,11 @@ mod tests {
         assert!(text.contains("demo:true"));
         assert!(text.contains("default x264-1080"), "{text}");
         assert!(text.contains("vaapi-hevc = no-game iGPU path"), "{text}");
+        assert!(text.contains("x264-1080|x264-1440"), "{text}");
+        assert!(
+            text.contains("x264-1440 = desktop/demo 1440p capture on a quiet machine"),
+            "{text}"
+        );
         assert!(text.contains("stream [start|stop|toggle|state]"), "{text}");
         assert!(
             text.contains("replay [start|stop|toggle|save|state|last]"),

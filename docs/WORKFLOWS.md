@@ -42,7 +42,8 @@
    `notes/pitfalls.md`) and enables the replay buffer in both `[AdvOut]` and `[SimpleOutput]`
    (`RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay`). Prefer a generated
    encoder preset over copying the profile? Run
-   `obs-rust apply-profile --preset x264-1080` (or `vaapi-hevc` / `vaapi-h264` / `nvenc`)
+   `obs-rust apply-profile --preset x264-1080` (or `x264-1440` for desktop/demo capture on
+   a quiet machine, `vaapi-hevc` / `vaapi-h264` / `nvenc`)
    while OBS is closed — it writes `basic.ini` + `recordEncoder.json` into the active
    profile, backs up existing files to `*.bak-<unix_ts>` and refuses while OBS is running
    (`--dry-run` reports `obs_running` without writing; a profile that already matches the
@@ -149,12 +150,38 @@
   `outputBytes`, `outputSkippedFrames`, `outputTotalFrames`; start/stop/toggle return a
   short receipt). `get_state` carries `stream` and `replay` responseData snapshots.
 
+## C3. Record an app demo (Hermes / CRM / browser)
+
+Preset by content:
+
+| You are recording… | Preset |
+|---|---|
+| a game (iGPU busy) | `x264-1080` (default) — CPU x264, 1920×1080 output from the 2560×1440 base |
+| a desktop walkthrough, browser / CRM demo, Hermes/agent session | `x264-1440` — CPU x264 CRF 18 veryfast high, NV12, 2560×1440 output = base canvas (no rescale), no replay buffer |
+| a quiet-iGPU take at 1440p60 | `vaapi-hevc` — VAAPI HEVC Main10 (integer profile 2), CQP 20, P010 |
+| anything on an NVIDIA GPU | `nvenc` — NVENC CQP 18 |
+
+1. Pre-flight: `sensors | grep Tctl` (cool machine, no game for a 1440p x264 take),
+   `obs-ws doctor` (`disk_low: false`, `record_dir_ok: true`, expected encoder), DND on
+   (`obs-rec --demo`, `[demo] dnd_on_record = true`, HUD **DEMO DND**, or
+   `omarchy-shell notifications setDnd on`).
+2. Switch preset when OBS is closed: `obs-rust apply-profile --preset x264-1440 --dry-run`
+   → run for real → reopen OBS (`obs-open`). A matching profile is a semantic no-op.
+3. Privacy: never record a screen showing tokens, passwords, or customer data — use a test
+   profile / demo account, close secret windows, or redact with `obs-clip blur <clip.mkv>
+   x:y:w:h`; confirm with the owner before recording their screen.
+4. Start with **F1** (or HUD `R` / `obs-rec`), label sections with `obs-ws chapter "Intro"`,
+   stop with **F2**.
+5. `obs-clip probe <clip.mkv>` → `obs-clip web <clip.mkv>` (publishing 1080p H.264 MP4) or
+   `obs-clip bundle <clip.mkv>` (web MP4 + contact sheet + `chapters.md`; `--vertical`,
+   `captions`). Full agent recipe: `docs/AGENT-WORKFLOWS.md` §7.
+
 ## D. Tune things (no rebuild)
 
 | What | How |
 |---|---|
 | UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, live: upserts `--font_base_value` in `themes/CyanHUD.ovt` inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true` — set by `obs-rust setup`; instant, works while recording; `--restart` or missing AutoReload falls back to `FontScale` + OBS restart) |
-| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (`--preset` omitted → `x264-1080`; OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default with replay buffer on, `vaapi-hevc` = no-game iGPU 1440p60 GPU Main10); `--replay-buffer <sec>` overrides `RecRBTime` (default 60) |
+| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080\|x264-1440` (`--preset` omitted → `x264-1080`; OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default with replay buffer on, `x264-1440` = desktop/demo 1440p CPU x264 at the base canvas (no rescale, no replay buffer), `vaapi-hevc` = no-game iGPU 1440p60 GPU Main10); `--replay-buffer <sec>` overrides `RecRBTime` (default 60) |
 | Replay buffer | `obs-ws replay start\|stop\|toggle\|save\|state\|last` (JSON; `save` prints `saved_path`); HUD **SAVE REPLAY**; profile keys `RecRB`/`RecRBTime`/`RecRBSize`/`RecRBPrefix` in `[AdvOut]` + `[SimpleOutput]` |
 | Stream control | `obs-ws stream start\|stop\|toggle\|state` (JSON; `state` has 8 stream fields; `get_state.stream`) |
 | Recording dir / profile reset | `obs-ws doctor` → `encoders.profile_dir`, `record_dir`, `record_dir_ok`; repair per G |
@@ -163,6 +190,7 @@
 | Studio HUD size | preview `S / M / L / WIDE`, HUD zoom `+ / - / 0` |
 | Recording bitrate | `obs-rust apply-profile --preset …` (semantic no-op if profile matches) or edit `profiles/HUD Game/recordEncoder.json` → restart OBS |
 | Gameplay capture | use `x264-1080` while the game runs (iGPU 85 W cap starves VAAPI HEVC 1440p60: 58 % skipped); see `notes/pitfalls.md` |
+| Desktop / app demo capture | use `x264-1440` on a quiet machine (2560×1440 x264 CRF 18 veryfast high, no rescale); see C3 / `docs/AGENT-WORKFLOWS.md` §7 |
 | Audio mute | `obs-ws mute` (list) / `obs-ws mute Mic/Aux --on` (or HUD Audio Mixer) |
 | Move OBS screen | `SUPER+ALT+M` (`obs-move`, left↔right, centred) |
 | Close / focus / launch | `SUPER+ALT+SHIFT+O` / `SUPER+ALT+K` / `obs-open` |
@@ -210,13 +238,15 @@ creates a fresh default `HUD_Game/` profile (1920×1080@30 / 1280×720 output, S
 bad output path`.
 
 Fix (OBS closed — `obs-close`):
-1. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`; reports the target
-   profile dir and `obs_running` without writing; a matching profile is a semantic no-op).
+1. `obs-rust apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc` / `x264-1440`;
+   reports the target profile dir and `obs_running` without writing; a matching profile is
+   a semantic no-op).
 2. Run it for real: writes `basic.ini` (Advanced, MKV, absolute `RecFilePath` from
    `config.toml` `videos_dir`, `[Video] ColorFormat=NV12` and `OutputCX/OutputCY=1920/1080`
    for `x264-1080`, plus the replay buffer keys `RecRB=true`, `RecRBTime=60`,
    `RecRBSize=1024`, `RecRBPrefix=Replay` in both `[AdvOut]` and `[SimpleOutput]` — override
-   the lookback with `--replay-buffer <sec>`; or `ColorFormat=P010` + 1440p output +
+   the lookback with `--replay-buffer <sec>`; `x264-1440` = `OutputCX/OutputCY=2560/1440`
+   (base canvas, no rescale) and no replay keys; or `ColorFormat=P010` + 1440p output +
    integer `"profile": 2` VAAPI HEVC Main10 CQP 20 2 s keyint for `vaapi-hevc`) into the
    **active** profile dir, backing up to `*.bak-<unix_ts>`.
 3. Or copy `profiles/HUD Game/basic.ini` + `recordEncoder.json` into
