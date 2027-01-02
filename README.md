@@ -303,6 +303,7 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
 - `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes, agent control plane (six flowgraphs; animated versions: `assets/flow.svg`, `assets/lifecycle.svg`)
 - `docs/WORKFLOWS.md` — install (`obs-rust setup`), preview recovery (the Share step), recording stint, tuning, publish
 - `docs/ROADMAP.md` — live UI zoom theme override, Omarchy plugin packaging, upstream PRs, fork build
+- `docs/CATALOG.md` — exact `plugin-catalog/obs-rust.yaml` draft for `NousResearch/hermes-agent` (sha-pinned, screenshots, validation evidence)
 - `docs/SKILL-AUDIT.md` — public/local boundary & cross-agent builder/reviewer pattern
 - `notes/pitfalls.md` — traps learned the hard way (VAAPI profile id, PipeWire restart side
   effects, `hyprbars:no_bar`, theme var sizes, live zoom theme override + restart fallback,
