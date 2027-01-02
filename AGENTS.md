@@ -1,7 +1,8 @@
 # AGENTS.md — obs-rust-omarchy
 
-> **Hardware note**: the reference bench (Radeon 8060S iGPU; recording default `x264-1080`,
-> VAAPI HEVC via `--preset vaapi-hevc` when no game is on the iGPU) described here is the
+> **Hardware note**: the reference bench (Radeon 8060S iGPU; recording default `x264-1080`
+> for gameplay, `x264-1440` for desktop/demo capture, VAAPI HEVC via `--preset vaapi-hevc`
+> when no game is on the iGPU) described here is the
 > reference. On other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via
 > `obs-nvenc`, VAAPI H.264/AV1 for AMD/Intel, or x264 fallback) — the theme, plugins,
 > keybinds and docs are hardware-neutral.
