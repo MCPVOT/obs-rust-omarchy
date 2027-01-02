@@ -10,6 +10,8 @@
 - Idle cost (8060S, 1.1.3-beta.20261230): ~8% CPU of one core, RSS ~220 MB, gpu_busy 6–7%
   with preview ON; PreviewEnabled=false in [BasicWindow] → CPU ~6.2%.
 - Never restart OBS while the owner is clicking inside it.
+- Never disable input devices (`hl.device enabled=false`) in demo/screenshot scripts — it
+  locks the owner out; use the uinput FIFO pointer only, or re-enable in an EXIT trap.
 
 ## Verified live capture (2026-12-31 05:58)
 

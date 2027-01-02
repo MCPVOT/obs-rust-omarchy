@@ -38,7 +38,7 @@ Studio HUD and docs stay the same.
   <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → encoder preset (x264-1080 default) → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
 </p>
 
-**Jump to:** [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [Recording lifecycle](#recording-lifecycle) ·
+**Jump to:** [Screenshots](#screenshots) · [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [Recording lifecycle](#recording-lifecycle) ·
 [Encoder presets](#encoder-presets) · [What's inside](#whats-inside) ·
 [Omarchy integration](#omarchy-integration) · [Hermes integration](#hermes-integration--fine-tuned-for-agentic-work) ·
 [Engineering maps & docs](#engineering-maps--docs) · [Contributing](#contributing--leaderboard)
@@ -112,6 +112,20 @@ obs-open && obs-ws doctor
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,
 `1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the
 contact-sheet lightbox.
+
+## Screenshots
+
+<p align="center">
+  <img src="assets/shots/hud.png" width="72%" alt="Studio HUD (obs-studio-hud): STATE IDLE, live preview of the PipeWire capture, RECORD / SAVE REPLAY / PAUSE transport, chapter marker row, window/scenes/telemetry panel, audio mixer and live telemetry — OBS-Studio-Rust on the x264-1080 preset">
+</p>
+<p align="center"><sub><b>Studio HUD</b> (<code>obs-studio-hud</code>) — zero-port Tauri v2 desktop app: live preview, transport, window/scene/audio controls and telemetry over in-process IPC. The small thumbnail inside PREVIEW is OBS's own program output (screen-in-screen).</sub></p>
+
+<p align="center">
+  <img src="assets/shots/obs-cyanhud.png" width="72%" alt="OBS-Studio-Rust with the CyanHUD.ovt theme: dark teal panels and cyan accents, 60 fps preview of the captured display, Audio Mixer, Scene Transitions and Controls">
+</p>
+<p align="center"><sub><b>OBS-Studio-Rust with CyanHUD</b> — <code>themes/CyanHUD.ovt</code> applied (reloads live with <code>[Appearance] AutoReload=true</code>).</sub></p>
+
+> Both stills are real captures from the reference Omarchy/Hyprland box (cropped to the app window, metadata stripped). An animated lifecycle clip (record → chapter → zoom → SAVE REPLAY → stop) is not embedded yet — it needs a quiet desktop session.
 
 ## Recording lifecycle
 
@@ -254,7 +268,8 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
 - `assets/` — four animated SVGs: `hero.svg` (pipeline), `flow.svg` (zero-port control plane),
   `quickstart.svg` (terminal walkthrough), `lifecycle.svg` (recording state walk) — SMIL
   `<animate>` / `<animateMotion>` pulses, cyan/green HUD palette, pulses hidden under
-  `prefers-reduced-motion`
+  `prefers-reduced-motion`; plus real app captures in `assets/shots/`: `hud.png` (Studio HUD)
+  and `obs-cyanhud.png` (OBS-Studio-Rust with CyanHUD), cropped to the window and stripped.
 - `skills/obs-rust-omarchy/` — Hermes skill; `docs/`, `notes/`, `AGENTS.md` — AI customization,
   agent/MCP/computer-use workflows (`docs/AGENT-WORKFLOWS.md`), studio demo pipeline, and maps.
 

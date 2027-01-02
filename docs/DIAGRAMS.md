@@ -17,7 +17,10 @@ in the companion stack.
 Animated versions (Mermaid cannot animate): `assets/hero.svg` (the five-stage pipeline),
 `assets/flow.svg` (zero-port control plane: data plane + control plane + guards),
 `assets/lifecycle.svg` (map 3 as a state walk with the guards) and `assets/quickstart.svg`
-(the quick-start terminal).
+(the quick-start terminal). Real app screenshots (reference Omarchy/Hyprland box, cropped
+to the window and stripped): `assets/shots/hud.png` (Studio HUD) and
+`assets/shots/obs-cyanhud.png` (OBS-Studio-Rust with the CyanHUD theme); they are embedded
+in the README **Screenshots** block above the lifecycle SVG.
 
 ## 1. System map
 
