@@ -18,11 +18,11 @@
   7.0 % render lag, 47 Mbps / 753 MB for 127 s); CPU x264 veryfast 1080p60 CRF 18 ran at
   **5.4× realtime idle with 0 skipped frames** in a 6 s test. `obs-rust apply-profile
   --preset x264-1080` is idempotent against the live profile (dry-run reports nothing to
-  change); `vaapi-hevc` stays the default for `DEFAULT_PROFILE_PRESET` and the VAAPI
-  HEVC Main10 (profile 2), CQP 20, P010 1440p60 preset remains available (`--preset
-  vaapi-hevc`). 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it); HEVC
-  Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export re-encodes to
-  H.264 8-bit for publishing.
+  change); `x264-1080` is the default for `DEFAULT_PROFILE_PRESET` and the VAAPI
+  HEVC Main10 (profile 2), CQP 20, P010 1440p60 preset remains available as the
+  no-game iGPU path (`--preset vaapi-hevc`). 10-bit needs `[Video] ColorFormat=P010`
+  (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
+  `obs-clip web` export re-encodes to H.264 8-bit for publishing.
 - `obs.slice` cap (150 % / weight 50 / 6 G) + Rust launcher in the slice; idempotent
   `obs-rust setup [--dry-run]` installer (config.toml, obs.slice, portal drop-in, HUD desktop
   entry) and `obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]`

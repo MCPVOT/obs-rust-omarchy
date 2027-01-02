@@ -65,9 +65,10 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   `ProfileDir`, else creates the default profile), backing up existing files to
   `*.bak-<unix_ts>` and writing atomically. It refuses while OBS is running; `--dry-run`
   reports `obs_running` without failing; a profile that already matches the preset
-  (recording-relevant keys + semantic recordEncoder JSON) is a no-op. `x264-1080` is the
-  safe gameplay default on Strix Halo (obs_x264 veryfast CRF 18 high, NV12, OutputCX/CY
-  1920/1080 with BaseCX/CY untouched).
+  (recording-relevant keys + semantic recordEncoder JSON) is a no-op. `--preset` defaults
+  to `x264-1080`, the safe gameplay default on Strix Halo (obs_x264 veryfast CRF 18 high,
+  NV12, OutputCX/CY 1920/1080 with BaseCX/CY untouched); `vaapi-hevc` is the no-game iGPU
+  path.
 - **Capture**: OBS `pipewire-screen-capture-source` → portal `org.freedesktop.portal.ScreenCast`
   (`xdg-desktop-portal-hyprland`). Needs a one-time user monitor pick (**Open Selector →
   Outputs → monitor → Share → OK**); the `RestoreToken` makes later sessions automatic.

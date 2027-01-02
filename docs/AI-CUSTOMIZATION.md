@@ -109,7 +109,7 @@ Never trust a blind config write. Ask the agent to verify all seven:
 
 ## Example prompts to give your agent
 
-- *"Run `obs-ws doctor` (read-only) and `obs-ws selftest`, detect my GPU and monitors, write `~/.config/obs-rust-omarchy/config.toml`, pick the right hardware encoder preset, run `obs-rust apply-profile --dry-run` then `obs-rust apply-profile --preset vaapi-hevc` with OBS closed, then `obs-rust setup --dry-run` and `obs-rust setup`, and verify with a 5 s clip."*
+- *"Run `obs-ws doctor` (read-only) and `obs-ws selftest`, detect my GPU and monitors, write `~/.config/obs-rust-omarchy/config.toml`, pick the right encoder preset (`x264-1080` gameplay default, or `vaapi-hevc` for a free iGPU), run `obs-rust apply-profile --dry-run` then `obs-rust apply-profile --preset x264-1080` with OBS closed, then `obs-rust setup --dry-run` and `obs-rust setup`, and verify with a 5 s clip."*
 - *"Create an amber-gold variant of `themes/CyanHUD.ovt` called `AmberHUD.ovt`, apply it while OBS is closed, check the OBS log for theme errors, and screenshot the window."*
 - *"Set up a clean product-demo recording workflow with two OBS scenes (`Demo-Full` and `Demo-Zoom`), live chapter markers (stored in `active-chapters.json` and finalized to `<stem>.chapters.json`), and `obs-clip bundle` + local whisper.cpp `captions` for the final export."*
 - *"Connect `obs-ws mcp` (2 tools: `obs_ctl`, `obs_help`) to my agent and prove the full loop: doctor → repair → mute check (`audio`) → record → chapters → bundle."*

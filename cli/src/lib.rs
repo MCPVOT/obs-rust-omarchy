@@ -1243,7 +1243,7 @@ pub fn profile_preset_telemetry() -> String {
 
 /// Preset names accepted by `apply-profile` / the HUD / `obs_ctl`.
 pub const PROFILE_PRESETS: [&str; 4] = ["vaapi-hevc", "vaapi-h264", "nvenc", "x264-1080"];
-pub const DEFAULT_PROFILE_PRESET: &str = "vaapi-hevc";
+pub const DEFAULT_PROFILE_PRESET: &str = "x264-1080";
 /// Profile directory created when `user.ini` has no `[Basic] ProfileDir`.
 pub const DEFAULT_PROFILE_NAME: &str = "HUD_Game";
 /// Hard guard message while an OBS process is alive.
@@ -1251,7 +1251,7 @@ pub const OBS_RUNNING_APPLY_ERR: &str = "Close OBS before applying encoder profi
 /// Fallback DRM render node when `/dev/dri/by-path` has no `*-render` entry.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 
-/// Canonical preset name: trimmed, lowercased, empty → `vaapi-hevc`.
+/// Canonical preset name: trimmed, lowercased, empty → `x264-1080`.
 pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
     let low = preset.trim().to_ascii_lowercase();
     let name = if low.is_empty() {
@@ -1264,7 +1264,9 @@ pub fn normalize_preset(preset: &str) -> Result<&'static str, String> {
         .copied()
         .find(|p| *p == name)
         .ok_or_else(|| {
-            format!("unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc|x264-1080)")
+            format!(
+                "unknown preset {name:?} (use vaapi-hevc|vaapi-h264|nvenc|x264-1080; default x264-1080)"
+            )
         })
 }
 
@@ -5791,11 +5793,12 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         let before_basic = std::fs::read_to_string(&basic_path).unwrap();
         let before_rec = std::fs::read_to_string(&rec_path).unwrap();
 
-        // Empty preset defaults to vaapi-hevc.
+        // Empty preset defaults to x264-1080.
         let v = apply_profile_in(&cfg, &videos, "", true, false, 1_700_000_000).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["dry_run"], true);
-        assert_eq!(v["preset"], "vaapi-hevc");
+        assert_eq!(v["preset"], "x264-1080");
+        assert_eq!(v["color_format"], "NV12");
         assert_eq!(v["obs_running"], false);
         assert_eq!(v["profile_dir"], pdir.display().to_string());
         assert_eq!(
@@ -5861,7 +5864,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         )
         .unwrap_err();
         assert!(err.contains("unknown preset"), "{err}");
-        assert_eq!(normalize_preset("").unwrap(), "vaapi-hevc");
+        assert_eq!(normalize_preset("").unwrap(), "x264-1080");
         assert_eq!(normalize_preset(" VAAPI-HEVC ").unwrap(), "vaapi-hevc");
         assert_eq!(normalize_preset("vaapi-h264").unwrap(), "vaapi-h264");
         assert_eq!(normalize_preset("nvenc").unwrap(), "nvenc");
@@ -6052,15 +6055,18 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
 
     #[test]
     fn normalize_preset_accepts_x264_1080_and_error_lists_all_presets() {
-        assert_eq!(DEFAULT_PROFILE_PRESET, "vaapi-hevc");
-        assert_eq!(normalize_preset("").unwrap(), "vaapi-hevc");
-        assert_eq!(normalize_preset("x264-1080").unwrap(), "x264-1080");
+        assert_eq!(DEFAULT_PROFILE_PRESET, "x264-1080");
+        assert!(PROFILE_PRESETS.contains(&DEFAULT_PROFILE_PRESET));
+        assert_eq!(normalize_preset("").unwrap(), "x264-1080");
+        assert_eq!(normalize_preset("").unwrap(), DEFAULT_PROFILE_PRESET);
         assert_eq!(normalize_preset(" X264-1080 ").unwrap(), "x264-1080");
+        assert_eq!(normalize_preset(" VAAPI-HEVC ").unwrap(), "vaapi-hevc");
         let err = normalize_preset("bogus").unwrap_err();
         assert!(
             err.contains("use vaapi-hevc|vaapi-h264|nvenc|x264-1080"),
             "{err}"
         );
+        assert!(err.contains("default x264-1080"), "{err}");
         for preset in PROFILE_PRESETS {
             assert!(err.contains(preset), "missing {preset} in {err}");
         }

@@ -62,10 +62,10 @@ localhost obs-websocket session with single-line JSON responses:
     trim | bundle | captions` with args `{op, path?, region?, res?, start?, end?, web?,
     vertical?, burn?, model?}` (`model` passes a `ggml-*.bin` path to `captions`).
   - `apply_profile [preset]` — write encoder preset `vaapi-hevc | vaapi-h264 | nvenc |
-    x264-1080` (default `vaapi-hevc`; `x264-1080` = safe gameplay default on Strix Halo:
-    `obs_x264` veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080) into the active OBS
-    profile with `*.bak-<ts>` backups; args `{preset?, dry_run?}`; refuses while OBS is
-    running; a matching profile is a semantic no-op.
+    x264-1080` (default `x264-1080` = safe gameplay default on Strix Halo: `obs_x264`
+    veryfast CRF 18 high, NV12, OutputCX/CY 1920/1080; `vaapi-hevc` = no-game iGPU path)
+    into the active OBS profile with `*.bak-<ts>` backups; args `{preset?, dry_run?}`;
+    refuses while OBS is running; a matching profile is a semantic no-op.
 - `obs_help` — terse `obs_ctl` usage and examples (lazy reference; no schema bloat).
 
 `obs-ws mcp --full` opts into 8 separate tools (`obs_doctor`, `obs_repair`, `obs_status`,

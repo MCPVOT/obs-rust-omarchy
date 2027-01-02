@@ -39,19 +39,21 @@ const USAGE: &str = "usage: obs-rust [--print] [args for OBS]\n\
            (config.toml is only created when absent)\n\
   setup --dry-run  print the JSON install plan without writing anything\n\
   apply-profile    write an encoder preset into the active OBS profile (backups first,\n\
-                   refuses while OBS is running); --dry-run only reports the plan";
+                   refuses while OBS is running); --dry-run only reports the plan;\n\
+                   --preset defaults to x264-1080 (vaapi-hevc = no-game iGPU path)";
 
 const APPLY_PROFILE_USAGE: &str =
     "usage: obs-rust apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]\n\
   Applies an encoder preset to the active OBS profile (user.ini ProfileDir,\n\
   else creates HUD_Game): basic.ini (Advanced output, MKV, $HOME/Videos/OBS-Rust) and\n\
-  recordEncoder.json (vaapi-hevc: VAAPI HEVC Main10 CQP 20 (constant quality), integer\n\
-  \"profile\": 2, keyint 2, 0 B-frames, ColorFormat=P010; vaapi-h264: CBR 30000;\n\
-  nvenc: CQP 18; x264-1080: CPU x264 CRF 18 veryfast high, 1080p output (OutputCX/CY\n\
-  1920x1080, BaseCX/CY untouched), ColorFormat=NV12 — safe gameplay default when the\n\
-  iGPU is saturated). Existing files are backed up to *.bak-<unix_ts>\n\
-  before an atomic write. Refuses to write while OBS is running; --dry-run reports\n\
-  obs_running without failing and prints the plan as compact JSON.";
+  recordEncoder.json. --preset defaults to x264-1080 (CPU x264 CRF 18 veryfast high,\n\
+  1080p output: OutputCX/CY 1920x1080, BaseCX/CY untouched, ColorFormat=NV12 — safe\n\
+  gameplay default when the iGPU is saturated); vaapi-hevc is the no-game iGPU path\n\
+  (VAAPI HEVC Main10 CQP 20 (constant quality), integer \"profile\": 2, keyint 2,\n\
+  0 B-frames, ColorFormat=P010, 1440p60); vaapi-h264: CBR 30000; nvenc: CQP 18.\n\
+  Existing files are backed up to *.bak-<unix_ts> before an atomic write. Refuses to\n\
+  write while OBS is running; --dry-run reports obs_running without failing and prints\n\
+  the plan as compact JSON.";
 
 fn apps_dir() -> PathBuf {
     PathBuf::from(home()).join(APP_DIR)
@@ -1107,10 +1109,22 @@ mod tests {
         assert!(parse_apply_profile_args(&args(&["--preset"])).is_err());
         assert!(parse_apply_profile_args(&args(&["--bogus"])).is_err());
 
-        // Empty preset resolves to the vaapi-hevc default in the shared lib.
+        // Empty preset resolves to the x264-1080 default in the shared lib.
+        assert_eq!(obs_rust_cli::DEFAULT_PROFILE_PRESET, "x264-1080");
         assert_eq!(
             obs_rust_cli::normalize_preset("").unwrap(),
             obs_rust_cli::DEFAULT_PROFILE_PRESET
         );
+        assert_eq!(obs_rust_cli::normalize_preset("").unwrap(), "x264-1080");
+        assert_eq!(
+            obs_rust_cli::normalize_preset(" VAAPI-HEVC ").unwrap(),
+            "vaapi-hevc"
+        );
+        // Usage/help strings document the new default and the vaapi-hevc no-game path.
+        assert!(USAGE.contains("--preset defaults to x264-1080"));
+        assert!(USAGE.contains("vaapi-hevc = no-game iGPU path"));
+        assert!(APPLY_PROFILE_USAGE.contains("--preset defaults to x264-1080"));
+        assert!(APPLY_PROFILE_USAGE.contains("vaapi-hevc is the no-game iGPU path"));
+        assert!(APPLY_PROFILE_USAGE.contains("1440p60"));
     }
 }

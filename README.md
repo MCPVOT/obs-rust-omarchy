@@ -129,7 +129,7 @@ what the bar widget and `obs-ws selftest` read back. Guards: `disk_low` under 10
 ## Encoder presets
 
 `obs-rust apply-profile --preset <name>` (OBS must be closed; `--dry-run` previews; existing
-files are backed up to `*.bak-<ts>`):
+files are backed up to `*.bak-<ts>`; omitting `--preset` defaults to `x264-1080`):
 
 | Preset | Recorder encoder | Settings | When |
 |---|---|---|---|
@@ -166,7 +166,8 @@ files are backed up to `*.bak-<ts>`):
     never duplicated; enables live theme reload for `obs-zoom`); `obs-rust apply-profile [--dry-run]
     [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080]` writes an encoder preset into the
     active OBS profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run`
-    reports `obs_running` without failing)
+    reports `obs_running` without failing; `--preset` defaults to `x264-1080`, `vaapi-hevc`
+    is the no-game iGPU path)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
     `start-record|stop-record|chapter <label>|pause|scene [name]|mute [input] [--on|--off]|`
     `req <Type> [json]|doctor|selftest|repair|preview [out.png]|mcp [--full]`

@@ -131,7 +131,7 @@
 | What | How |
 |---|---|
 | UI text size | `SUPER+ALT+=` / `-` / `0` (`obs-zoom`, live: upserts `--font_base_value` in `themes/CyanHUD.ovt` inside `@OBSThemeVars`; needs `[Appearance] AutoReload=true` — set by `obs-rust setup`; instant, works while recording; `--restart` or missing AutoReload falls back to `FontScale` + OBS restart) |
-| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default, `vaapi-hevc` = 1440p60 GPU Main10) |
+| Encoder preset | `obs-rust apply-profile --preset vaapi-hevc\|vaapi-h264\|nvenc\|x264-1080` (`--preset` omitted → `x264-1080`; OBS closed; backs up; `--dry-run` first; `x264-1080` = 1080p CPU x264 CRF 18 gameplay-safe default, `vaapi-hevc` = no-game iGPU 1440p60 GPU Main10) |
 | Recording dir / profile reset | `obs-ws doctor` → `encoders.profile_dir`, `record_dir`, `record_dir_ok`; repair per G |
 | Demo DND backend | `omarchy-shell notifications setDnd on\|off` (Omarchy 4.6), fallback `makoctl` → `dunstctl`; HUD checkbox disabled if `dnd_supported:false` |
 | OBS window size | `obs-size small\|medium\|large\|full\|+\|-` (instant, transform-aware) |

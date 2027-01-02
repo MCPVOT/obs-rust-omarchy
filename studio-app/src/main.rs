@@ -2516,6 +2516,10 @@ mod tests {
         let end = html.find("/* HUD_DECISION_END */").unwrap();
         assert!(start < end);
         let block = &html[start..end];
+        // FIX ENCODER's missing/none default is x264-1080, matching DEFAULT_PROFILE_PRESET.
+        assert_eq!(obs_rust_cli::DEFAULT_PROFILE_PRESET, "x264-1080");
+        assert!(block.contains("preset:'x264-1080'"));
+        assert!(!block.contains("preset:'vaapi-hevc'"));
         let js = format!(
             r#"
 {block}
@@ -2525,11 +2529,11 @@ function eq(actual, expected, msg) {{ assert.deepStrictEqual(actual, expected, m
 eq(zoomControlState({{reachable:true, recording:true}}), {{disabled:false, title:'Change OBS text scale (live, no restart)'}});
 eq(zoomControlState({{reachable:true, recording:false}}), {{disabled:false, title:'Change OBS text scale (live, no restart)'}});
 eq(zoomControlState({{reachable:false, recording:false}}), {{disabled:true, title:'Launch OBS first'}});
-// FIX ENCODER: missing/none encoder -> default preset.
+// FIX ENCODER: missing/none encoder -> default preset (x264-1080).
 let d = fixEncoderDecision({{reachable:true, encoder:''}});
-eq(d.hidden, false); eq(d.preset, 'vaapi-hevc');
+eq(d.hidden, false); eq(d.preset, 'x264-1080'); eq(d.title.includes('x264'), true);
 d = fixEncoderDecision({{reachable:true, encoder:'none'}});
-eq(d.hidden, false); eq(d.preset, 'vaapi-hevc');
+eq(d.hidden, false); eq(d.preset, 'x264-1080');
 // obs_x264 already matching x264-1080 -> hidden (intentional gameplay config).
 d = fixEncoderDecision({{reachable:true, encoder:'obs_x264', profilePreset:'x264-1080'}});
 eq(d.hidden, true); eq(d.preset, '');

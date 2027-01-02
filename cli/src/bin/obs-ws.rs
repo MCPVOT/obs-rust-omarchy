@@ -1136,7 +1136,8 @@ ops:
                              args: {op, path?, region? (x:y:w:h for blur), res? (web 720|1080|1440|2160),
                                     start?, end? (trim SS|MM:SS|HH:MM:SS), web? (autocut/trim bool),
                                     vertical? (bundle bool), burn? (captions bool), model? (captions path)}
-  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc|x264-1080 (default vaapi-hevc)
+  apply_profile [preset]     write encoder preset vaapi-hevc|vaapi-h264|nvenc|x264-1080
+                             (default x264-1080 gameplay-safe; vaapi-hevc = no-game iGPU path)
                              into the active profile; args {preset?, dry_run?}; refuses while OBS runs
 examples:
   {op:\"status\"}
@@ -2059,6 +2060,9 @@ mod tests {
         assert!(text.contains("--full"));
         assert!(text.contains("hud"));
         assert!(text.contains("demo:true"));
+        assert!(text.contains("default x264-1080"), "{text}");
+        assert!(text.contains("vaapi-hevc = no-game iGPU path"), "{text}");
+        assert!(!text.contains("default vaapi-hevc"), "{text}");
         let r = rpc_call(
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"obs_help","arguments":{}}}"#,
             false,
