@@ -48,6 +48,9 @@ lead the fork upstream.
   high, `ColorFormat=NV12`, `[Video] OutputCX/CY=1920/1080` with Base 2560×1440, MKV →
   `~/Videos/OBS-Rust`). `--preset vaapi-hevc` is the iGPU VAAPI HEVC Main10 path (integer
   `profile: 2`, CQP 20, `ColorFormat=P010`, 1440p60) — use it only with no game on the iGPU.
+  `x264-1080` also enables the replay buffer (`RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`,
+  `RecRBPrefix=Replay` in both `[AdvOut]` and `[SimpleOutput]`; `apply-profile
+  --replay-buffer <sec>` overrides the seconds; matching a x264-1080 profile requires those keys).
 - `systemd/` → `~/.config/systemd/user/`: `obs.slice` (`CPUQuota=150%`, `MemoryHigh=4G`,
   `MemoryMax=6G`) and `xdg-desktop-portal-hyprland.partof-pipewire.conf` (`PartOf=pipewire.service`
   prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
@@ -67,6 +70,7 @@ lead the fork upstream.
 | record toggle / Demo DND | `obs-rec` (SUPER+ALT+O) / `obs-rec --demo` |
 | global record keys | Hyprland binds F1 = `obs-ws start-record`, F2 = `obs-ws stop-record` (fire with any window focused) |
 | diagnostics & portal repair | `obs-ws doctor` / `obs-ws repair` |
+| stream / replay control | `obs-ws stream start\|stop\|toggle\|state` · `obs-ws replay start\|stop\|toggle\|save\|state\|last` (JSON; replay save writes `Replay <date>.mkv`; HUD SAVE REPLAY needs `outputActive`) |
 | lean 2-tool Rust MCP server | `obs-ws mcp` (`--full` for 8 tools) |
 | instant window size / move | `obs-size small\|medium\|large\|full\|+\|-` / `obs-move` |
 | bigger/smaller UI text | `obs-zoom +` / `-` / `0` (SUPER+ALT+= / - / 0) — live: upserts `--font_base_value` inside `@OBSThemeVars` of `themes/CyanHUD.ovt` (needs `[Appearance] AutoReload=true`, set by `obs-rust setup`), instant, works while recording; `--restart` falls back to FontScale + OBS restart |
