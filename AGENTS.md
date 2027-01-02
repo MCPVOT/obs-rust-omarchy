@@ -58,7 +58,7 @@ lead the fork upstream.
   prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
 - `desktop/obs-studio-hud.desktop` → `~/.local/share/applications/obs-studio-hud.desktop`.
 - `hypr/obs.lua` → `~/.config/hypr/` (float rule; required from `hyprland.lua`).
-- `omarchy-plugin/mcpvot.obs-rust/` & `hermes-plugin/` (v0.3.0) & `skills/obs-rust-omarchy/`.
+- `omarchy-plugin/mcpvot.obs-rust/` & `hermes-plugin/` (v0.4.0, Hermes SDK) & `skills/obs-rust-omarchy/`.
 - `notes/pitfalls.md` — every trap learned (read it before touching anything).
 
 ## Commands
