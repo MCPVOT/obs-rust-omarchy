@@ -167,15 +167,22 @@
   Hyprland consumes F1/F2 for every app (games never see them).
 
 
-## Replay buffer notes (Wave 19 live check, 2027-01-02)
+## Replay buffer notes (Wave 19 live check, corrected Wave 22, 2027-01-02)
 
-- **`RecRB=false` makes the replay buffer unavailable** — with the current live profile
-  (`HUD_Game/basic.ini` has `RecRB=false` in `[AdvOut]` and `[SimpleOutput]`),
+- **`RecRB=false` makes the replay buffer unavailable** — with the profile at that time
+  (`HUD_Game/basic.ini` had `RecRB=false` in `[AdvOut]` and `[SimpleOutput]`),
   `StartReplayBuffer` / `StopReplayBuffer` / `ToggleReplayBuffer` / `SaveReplayBuffer` /
-  `GetLastReplayBufferReplay` all return `code 604 "Replay buffer is not available."`, and
-  `GetReplayBufferState` returns `code 204 "Your request type is not valid."` (the output is
-  not registered so the websocket rejects the state request). `obs-ws replay start` exits 1
-  with `{"ok":false,...,"requestStatus":{"code":604,...}}`.
+  `GetLastReplayBufferReplay` all return `code 604 "Replay buffer is not available."`.
+  `obs-ws replay start` exits 1 with `{"ok":false,...,"requestStatus":{"code":604,...}}`.
+- **There is no `GetReplayBufferState` in obs-websocket v5** — the state request is
+  `GetReplayBufferStatus` (added v5.0.0) and its response has exactly **one** field,
+  `outputActive` (bool); there is no `outputBytes`. Calling `GetReplayBufferState` returns
+  `code 204 "Your request type is not valid."` whether or not the buffer is active (that
+  was the Wave 22 bug: `replay start`/`save`/`stop` worked but `replay state` always
+  failed). Events `ReplayBufferStateChanged` and `ReplayBufferSaved` exist.
+  `obs-ws replay state` now returns `{"outputActive": bool}` from
+  `GetReplayBufferStatus`; `get_state.replay` and the HUD **SAVE REPLAY** gate use that
+  bool only.
 - **Starting a recording does NOT create/activate the replay buffer** — in the live check a
   20.7 s `obs-ws start-record` take (`~3.2 MB`, `~/Videos/OBS-Rust/2027-01-02 11-52-01.mkv`)
   ran with `GetRecordStatus.outputActive: true`; during it `replay start`, `replay state`,
@@ -187,7 +194,8 @@
 - **Saving on an enabled profile** — `obs-ws replay save` calls `SaveReplayBuffer` then
   `GetLastReplayBufferReplay` and prints `saved_path` (null when the follow-up is
   unavailable); saved clips use `RecRBPrefix=Replay` in the recording dir
-  (`~/Videos/OBS-Rust`). `obs-ws replay state` returns only `outputActive`/`outputBytes`.
+  (`~/Videos/OBS-Rust`). `obs-ws replay state` returns only `{"outputActive": bool}`
+  (`GetReplayBufferStatus` — no byte counter).
 - `obs-ws stream state` works while idle (`outputActive:false`, all counters 0) and returns
   the 8-field `GetStreamStatus` projection; streaming itself was not tested (no stream
   service configured).

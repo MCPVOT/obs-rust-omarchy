@@ -505,7 +505,7 @@ let toastTimer=null;
 let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
-const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,stream:{outputActive:false},replay:{outputActive:false,outputBytes:0},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
+const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,stream:{outputActive:false},replay:{outputActive:false},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
 const lastOut={sheet:'',output:'',label:'',chapters:''};
 let lbPath='';
 const actionLog=[];
@@ -1100,7 +1100,7 @@ async function refreshState(){
     lastState.paused=paused;
     lastState.hasStream=hasStream;
     lastState.stream={outputActive:stStream.outputActive===true};
-    lastState.replay={outputActive:stReplay.outputActive===true,outputBytes:Number(stReplay.outputBytes)||0};
+    lastState.replay={outputActive:stReplay.outputActive===true};
     lastState.diskLow=!!d.disk_low;
     lastState.encoder=String(d.encoder!=null?d.encoder:'').trim();
     lastState.profilePreset=typeof d.profile_preset==='string'?d.profile_preset.trim():null;
@@ -1277,7 +1277,7 @@ async function refreshState(){
     lastState.dndSupported=true;
     lastState.dndActive=false;
     lastState.stream={outputActive:false};
-    lastState.replay={outputActive:false,outputBytes:0};
+    lastState.replay={outputActive:false};
     const rdWarnOff=document.getElementById('recDirWarn');
     if(rdWarnOff){ rdWarnOff.hidden=true; rdWarnOff.removeAttribute('title'); }
     document.getElementById('recState').textContent='OFFLINE';

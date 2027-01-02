@@ -238,8 +238,8 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
   show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
   `get_state.clip_progress` for MCP-started clips), 1-click **SAVE REPLAY** next to RECORD
   (calls the replay save path; disabled with a clear hint when the replay buffer is off),
-  `get_state` stream/replay state (`stream.outputActive`, `replay.outputActive` /
-  `replay.outputBytes`), `OPEN FOLDER`, whisper readiness pill,
+  `get_state` stream/replay state (`stream.outputActive`, `replay.outputActive` from
+  `GetReplayBufferStatus`), `OPEN FOLDER`, whisper readiness pill,
   live OBS text-scale zoom (theme override, works while recording — no guard/restart) and
   keyboard shortcuts.
   Build locally yourself (`cargo build --release --manifest-path studio-app/Cargo.toml` once

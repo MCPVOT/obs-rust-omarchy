@@ -2855,11 +2855,15 @@ pub fn stream_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
     Ok(stream_action_receipt(ty, &r))
 }
 
-/// Project a `GetReplayBufferState` reply to `{outputActive, outputBytes}`.
+/// Project a `GetReplayBufferStatus` reply to `{outputActive}`.
+///
+/// obs-websocket v5 has no `GetReplayBufferState` request (the server rejects it
+/// with code 204 "Your request type is not valid.") and no `outputBytes` field on
+/// this reply. `GetReplayBufferStatus` (v5.0.0) returns one field, `outputActive`.
 pub fn replay_state_from_response(r: &serde_json::Value) -> Result<serde_json::Value, String> {
     if !obs_ok(r) {
         return Err(format!(
-            "GetReplayBufferState failed: {}",
+            "GetReplayBufferStatus failed: {}",
             obs_request_status(r)
         ));
     }
@@ -2869,7 +2873,6 @@ pub fn replay_state_from_response(r: &serde_json::Value) -> Result<serde_json::V
         .unwrap_or_else(|| serde_json::json!({}));
     Ok(serde_json::json!({
         "outputActive": rd.get("outputActive").and_then(|v| v.as_bool()).unwrap_or(false),
-        "outputBytes": rd.get("outputBytes").cloned().unwrap_or_else(|| serde_json::json!(0)),
     }))
 }
 
@@ -2940,7 +2943,7 @@ pub fn replay_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
     let m = parse_replay_mode(Some(mode))?;
     match m.as_str() {
         "state" => {
-            let r = obs_req(ws, "GetReplayBufferState", serde_json::json!({}))?;
+            let r = obs_req(ws, "GetReplayBufferStatus", serde_json::json!({}))?;
             replay_state_from_response(&r)
         }
         "start" | "stop" | "toggle" => {
@@ -3362,7 +3365,7 @@ pub fn state_snapshot_with_env(
     } else {
         serde_json::json!({})
     };
-    let replay_v = obs_req(ws, "GetReplayBufferState", serde_json::json!({}))?;
+    let replay_v = obs_req(ws, "GetReplayBufferStatus", serde_json::json!({}))?;
     let replay = if obs_ok(&replay_v) {
         replay_v
             .get("responseData")
@@ -7293,18 +7296,27 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
             .contains("unknown replay action"));
 
         let state_reply = serde_json::json!({
-            "requestType": "GetReplayBufferState",
+            "requestType": "GetReplayBufferStatus",
             "requestStatus": {"result": true, "code": 100},
-            "responseData": {"outputActive": true, "outputBytes": 512000, "extra": 1}
+            "responseData": {"outputActive": true, "ignoredExtra": 1}
         });
+        let st = replay_state_from_response(&state_reply).unwrap();
+        assert_eq!(st, serde_json::json!({"outputActive": true}));
+        // GetReplayBufferStatus has no outputBytes field in obs-websocket v5.
+        assert!(st.get("outputBytes").is_none());
         assert_eq!(
-            replay_state_from_response(&state_reply).unwrap(),
-            serde_json::json!({"outputActive": true, "outputBytes": 512000})
+            replay_state_from_response(&serde_json::json!({
+                "requestStatus": {"result": true, "code": 100},
+                "responseData": {"outputActive": false}
+            }))
+            .unwrap(),
+            serde_json::json!({"outputActive": false})
         );
-        assert!(replay_state_from_response(&serde_json::json!({
-            "requestStatus": {"result": false, "code": 600}
+        let err = replay_state_from_response(&serde_json::json!({
+            "requestStatus": {"result": false, "code": 204}
         }))
-        .is_err());
+        .unwrap_err();
+        assert!(err.contains("GetReplayBufferStatus failed"));
 
         let save_ok = serde_json::json!({
             "requestType": "SaveReplayBuffer",

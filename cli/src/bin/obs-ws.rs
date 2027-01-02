@@ -1172,8 +1172,8 @@ ops:
   stream [start|stop|toggle|state] stream control (default state: outputActive,
                              outputReconnecting, outputTimecode, outputDuration,
                              outputCongestion, outputBytes, outputSkippedFrames, outputTotalFrames)
-  replay [start|stop|toggle|save|state|last] replay buffer control (state: outputActive/outputBytes;
-                             save returns saved_path from GetLastReplayBufferReplay)
+  replay [start|stop|toggle|save|state|last] replay buffer control (state: {outputActive} from
+                             GetReplayBufferStatus; save returns saved_path from GetLastReplayBufferReplay)
   scene [name]               switch scene (omit arg to list scenes); args {list_sources:true}
                              lists sources of current/scene arg as [{id,name,enabled}];
                              args {toggle_item_id:N, enabled?:bool} shows/hides a scene item

@@ -85,8 +85,8 @@
   `get_state`, so MCP/Hermes-started clips also show progress); unit-tested without OBS.
 - **Replay buffer + stream control (Wave 19)**: `obs-ws stream [start|stop|toggle|state]`
   (JSON; `state` projects the 8 `GetStreamStatus` fields; start/stop/toggle short receipt)
-  and `obs-ws replay [start|stop|toggle|save|state|last]` (`state` = `outputActive`/
-  `outputBytes`; `save` calls `SaveReplayBuffer` then `GetLastReplayBufferReplay` and prints
+  and `obs-ws replay [start|stop|toggle|save|state|last]` (`state` = `{outputActive}` from
+  `GetReplayBufferStatus`; `save` calls `SaveReplayBuffer` then `GetLastReplayBufferReplay` and prints
   `saved_path`; `last` returns the last saved path); both wired through the 2-tool MCP
   `obs_ctl` (`stream`, `replay`) with `obs_help`, `get_state.stream`/`get_state.replay`
   snapshots, and unit tests from mocked WS replies. `x264-1080` preset and

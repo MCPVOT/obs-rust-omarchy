@@ -133,8 +133,10 @@
 ## C2. Replay buffer & stream control
 
 - `obs-ws replay start|stop|toggle|save|state|last` (JSON; default `state`):
-  `state` → `{outputActive, outputBytes}`, `save` → `SaveReplayBuffer` then
-  `GetLastReplayBufferReplay` and prints `saved_path`, `last` → the last saved path.
+  `state` → `{outputActive}` via `GetReplayBufferStatus` (obs-websocket v5 has no
+  `GetReplayBufferState` request and no `outputBytes` on this reply), `save` →
+  `SaveReplayBuffer` then `GetLastReplayBufferReplay` and prints `saved_path`,
+  `last` → the last saved path.
   Saving writes `Replay <timestamp>.mkv` (or OBS's container) into the recording dir
   (`~/Videos/OBS-Rust`) using `RecRBPrefix=Replay`.
 - The replay buffer must be enabled in the profile (`RecRB=true`, `RecRBTime`, `RecRBSize`,

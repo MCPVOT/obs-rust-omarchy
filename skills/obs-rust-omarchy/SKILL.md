@@ -47,7 +47,7 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   — live markers, finalized to `<stem>.chapters.json` on stop; `obs-rust.log`;
   `obs-preview.png`).
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
-  - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `stream` returns the 8-field `GetStreamStatus` JSON state or a short start/stop/toggle receipt; `replay` controls the replay buffer (`state` = outputActive/outputBytes, `save` returns `saved_path`); `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
+  - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `stream` returns the 8-field `GetStreamStatus` JSON state or a short start/stop/toggle receipt; `replay` controls the replay buffer (`state` = `{outputActive}` from `GetReplayBufferStatus`, `save` returns `saved_path`); `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
   - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
   - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440] [--replay-buffer <sec>]` (`--preset` defaults to `x264-1080`, the safe gameplay default on Strix Halo; `vaapi-hevc` = no-game iGPU path; `x264-1440` = desktop/demo 1440p capture on a quiet machine (OutputCX/CY 2560×1440 = base, no rescale, no replay buffer); `--replay-buffer` sets `RecRBTime`, default 60 for `x264-1080`)), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
@@ -220,9 +220,11 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   `RecRB=true`, `RecRBTime=60`, `RecRBSize=1024`, `RecRBPrefix=Replay` (written by the
   `x264-1080` preset and `obs-rust apply-profile`; `--replay-buffer <sec>` overrides the
   lookback). A profile with `RecRB=false` fails `obs-ws replay start`; saving writes
-  `Replay <timestamp>.*` into the recording dir. `obs-ws replay state` shows
-  `outputActive`/`outputBytes`, `replay save` prints `saved_path`, and the HUD **SAVE
-  REPLAY** button is disabled with a hint while the replay buffer is off. Matching a
+  `Replay <timestamp>.*` into the recording dir. `obs-ws replay state` returns
+  `{outputActive}` from `GetReplayBufferStatus` (obs-websocket v5 has no
+  `GetReplayBufferState` request and no `outputBytes` on this reply), `replay save` prints
+  `saved_path`, and the HUD **SAVE REPLAY** button is disabled with a hint while the replay
+  buffer is off (`get_state.replay.outputActive` is false). Matching a
   `x264-1080` profile now requires those replay keys, so an old `RecRB=false` profile is
   rewritten by `obs-rust apply-profile --preset x264-1080` (OBS closed).
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns
