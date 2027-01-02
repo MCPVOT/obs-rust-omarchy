@@ -1,9 +1,10 @@
 # Roadmap — leading OBS-Studio-Rust as an Omarchy-grade app
 
-> **Hardware note**: the reference setup (Radeon 8060S / VAAPI HEVC) is only a reference. On
-> other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via `obs-nvenc`, VAAPI
-> H.264/AV1 for AMD/Intel, or x264 as a last resort) — the theme, plugins, keybinds, Rust CLI,
-> Studio HUD and docs are hardware-neutral.
+> **Hardware note**: the reference setup (Radeon 8060S iGPU; shipped `x264-1080` gameplay
+> default, `--preset vaapi-hevc` for the no-game iGPU) is only a reference. On other GPUs use
+> the matching encoder in `profiles/` (NVENC for NVIDIA via `obs-nvenc`, VAAPI H.264/AV1 for
+> AMD/Intel, or x264 as a last resort) — the theme, plugins, keybinds, Rust CLI, Studio HUD
+> and docs are hardware-neutral.
 
 ## Done (verified live, 2026-12-31)
 

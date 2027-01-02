@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" role="img" aria-labelledby="f-title f-desc">
 <title id="f-title">obs-rust-omarchy — zero-port control plane flowgraph</title>
-<desc id="f-desc">Data plane: monitor to ScreenCast portal to PipeWire to OBS-Studio-Rust to VAAPI HEVC to MKV to obs-clip. Control plane: Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and the Hermes plugin or MCP server all call the Rust CLI, which talks to OBS over the loopback obs-websocket on 127.0.0.1:4455.</desc>
+<desc id="f-desc">Data plane: monitor to ScreenCast portal to PipeWire to OBS-Studio-Rust to the x264-1080 default encoder preset to MKV to obs-clip. Control plane: Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and the Hermes plugin or MCP server all call the Rust CLI, which talks to OBS over the loopback obs-websocket on 127.0.0.1:4455.</desc>
 <defs>
 <pattern id="fgrid" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1.4" cy="1.4" r="1" fill="#0e1c24"/></pattern>
 <marker id="farrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38e8f2"/></marker>
@@ -52,8 +52,8 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",mo
 
 <rect x="610" y="88" width="172" height="76" rx="10" fill="#071019" stroke="#14313c"/>
 <path d="M622 88 H770" stroke="#a7f25a" stroke-width="1.6" opacity=".9"/>
-<text x="622" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">VAAPI HEVC</text>
-<text x="622" y="136" font-size="9.5" fill="#9fb6c2">Main10 · CQP 20 · P010</text>
+<text x="622" y="118" font-size="12.5" fill="#e6f3f8" font-weight="700">ENCODER PRESET</text>
+<text x="622" y="136" font-size="9.5" fill="#9fb6c2">x264-1080 default · NV12</text>
 <rect x="610" y="88" width="172" height="76" rx="10" class="wave" fill="none" stroke="#a7f25a" stroke-width="1.5" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.05;.1;.28;1" dur="6s" begin="3.6s" repeatCount="indefinite"/></rect>
 
 <path d="M786 126 H798" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#farrow)" opacity=".85"/>

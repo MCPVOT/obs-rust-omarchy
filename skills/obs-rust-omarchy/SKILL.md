@@ -124,12 +124,13 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   (1920×1080@30, Simple mode, `RecFilePath=/home/<user>`, x264/none). Symptoms: RECORD works
   but clips land in `~` (so `obs-clip list` / HUD clips stay empty) and PAUSE silently stops
   working. `obs-ws doctor` shows it: `encoders.profile_dir` ends in `HUD_Game` with
-  `record_encoder` not VAAPI HEVC and `record_dir` not `~/Videos/OBS-Rust`. Fix while OBS is
-  closed: copy `profiles/HUD Game/basic.ini` (with your absolute Videos path) +
+  `record_encoder` not the expected `obs_x264` (shipped `x264-1080`) or
+  `hevc_ffmpeg_vaapi_tex` (`vaapi-hevc`), and `record_dir` not `~/Videos/OBS-Rust`. Fix while
+  OBS is closed: copy `profiles/HUD Game/basic.ini` (with your absolute Videos path) +
   `recordEncoder.json` into the live `basic/profiles/<ProfileDir>/`, or run `obs-rust
-  apply-profile --preset vaapi-hevc --dry-run` then for real. Profile must be `Mode=Advanced`
-  + `MKV` for pause to work.
-- **PAUSE needs the tuned profile** (Advanced / MKV / VAAPI HEVC). With a Simple/hybrid
+  apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`) then for real. Profile must
+  be `Mode=Advanced` + `MKV` for pause to work.
+- **PAUSE needs the tuned profile** (Advanced / MKV — `x264-1080` or VAAPI HEVC). With a Simple/hybrid
   profile `ToggleRecordPause` reports success but `GetRecordStatus` stays
   `outputPaused=false` and bytes keep growing (OBS limitation). Verify with
   `obs-ws req GetRecordStatus` (`outputPaused:true`, `outputBytes` frozen). `obs-ws pause`

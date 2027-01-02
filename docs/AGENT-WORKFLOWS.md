@@ -123,13 +123,15 @@ separately) — see `docs/WORKFLOWS.md` A.
 > MP4, contact sheet, and rebased `chapters.md`, plus `obs_ctl clip captions` for local
 > subtitles."*
 
-1. `obs_ctl doctor` → confirm `record_dir_ok: true`, VAAPI HEVC encoder, `disk_low: false`.
+1. `obs_ctl doctor` → confirm `record_dir_ok: true`, the expected encoder (shipped
+   `x264-1080` → `obs_x264`; `--preset vaapi-hevc` → `hevc_ffmpeg_vaapi_tex` for the
+   no-game iGPU), `disk_low: false`.
 2. `obs_ctl {op:"window", arg:"size", args:{size:"small"}}` (or `obs-size small`),
    `obs_ctl {op:"scene", arg:"Demo"}`.
 3. `obs_ctl {op:"record", arg:"start"}` (or HUD `R`, `obs-rec --demo`). Demo DND arms
    `omarchy-shell` (then `makoctl`/`dunstctl`) when requested.
 4. `obs_ctl {op:"chapter", arg:"..."}` markers; `obs_ctl {op:"pause"}` **only works on the
-   tuned profile** (`Mode=Advanced`, MKV, VAAPI HEVC) — verify with
+   tuned profile** (`Mode=Advanced`, MKV — `x264-1080` or VAAPI HEVC) — verify with
    `obs-ws req GetRecordStatus` (`outputPaused:true`, `outputBytes` frozen). On a default
    Simple/hybrid profile pause is a silent no-op; `obs-ws pause` / `obs_ctl pause` errors
    (Wave 12).
@@ -200,7 +202,8 @@ default profile because `user.ini` `ProfileDir=HUD_Game` did not match the tuned
    `basic/profiles/<ProfileDir>/`, replacing the `/home/user/...` placeholder with your
    absolute path.
 4. Reopen OBS (`obs-open`/`obs-studio-hud`) → `obs-ws doctor`: `profile_dir` correct,
-   `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`, VAAPI HEVC encoder.
+   `record_dir` = `~/Videos/OBS-Rust`, `record_dir_ok: true`, encoder `obs_x264`
+   (`x264-1080`) or `hevc_ffmpeg_vaapi_tex` (`vaapi-hevc`).
 5. Verify pause: start a take, `obs-ws pause`, `obs-ws req GetRecordStatus` →
    `outputPaused:true` and `outputBytes` frozen.
 

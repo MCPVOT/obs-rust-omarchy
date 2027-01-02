@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="h-title h-desc">
 <title id="h-title">obs-rust-omarchy — OBS-Studio-Rust, tuned for Omarchy/Hyprland</title>
-<desc id="h-desc">Monitor to ScreenCast portal to PipeWire to OBS-Studio-Rust (OpenGL EGL) to VAAPI HEVC Main10 to MKV recordings, driven by a 100% Rust CLI, a zero-port Tauri v2 Studio HUD, a 2-tool MCP server, a Hermes plugin and an Omarchy bar widget.</desc>
+<desc id="h-desc">Monitor to ScreenCast portal to PipeWire to OBS-Studio-Rust (OpenGL EGL) to x264-1080 (default encoder preset) to MKV recordings, driven by a 100% Rust CLI, a zero-port Tauri v2 Studio HUD, a 2-tool MCP server, a Hermes plugin and an Omarchy bar widget.</desc>
 <defs>
 <pattern id="hgrid" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1.4" cy="1.4" r="1" fill="#0e1c24"/></pattern>
 <marker id="harrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38e8f2"/></marker>
@@ -19,7 +19,7 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",mo
 
 <rect x="980" y="28" width="176" height="30" rx="15" fill="#0b1116" stroke="#ff6157" stroke-opacity=".6"/>
 <circle cx="996" cy="43" r="4" fill="#ff6157"><animate attributeName="opacity" values="1;.2;1" dur="1.6s" repeatCount="indefinite"/></circle>
-<text x="1008" y="47" font-size="10" fill="#ff9a92">REC · 1440p60 HEVC</text>
+<text x="1008" y="47" font-size="10" fill="#ff9a92">REC · 1080p60 x264</text>
 
 <!-- stage 01 -->
 <rect x="44" y="160" width="200" height="96" rx="12" fill="#071019" stroke="#14313c"/>
@@ -61,9 +61,9 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",mo
 <rect x="728" y="160" width="200" height="96" rx="12" fill="#071019" stroke="#14313c"/>
 <path d="M742 160 H914" stroke="#a7f25a" stroke-width="1.8" opacity=".9"/>
 <text x="744" y="182" font-size="9.5" fill="#a7f25a" letter-spacing="1">04</text>
-<text x="744" y="203" font-size="13" fill="#e6f3f8" font-weight="700">VAAPI HEVC</text>
-<text x="744" y="221" font-size="9.5" fill="#9fb6c2">Main10 · CQP 20 · P010</text>
-<text x="744" y="237" font-size="9.5" fill="#6f8b98">NVENC / x264 fallback</text>
+<text x="744" y="203" font-size="13" fill="#e6f3f8" font-weight="700">ENCODER PRESET</text>
+<text x="744" y="221" font-size="9.5" fill="#9fb6c2">x264-1080 default · CRF 18</text>
+<text x="744" y="237" font-size="9.5" fill="#6f8b98">vaapi-hevc · no-game iGPU</text>
 <rect x="728" y="160" width="200" height="96" rx="12" class="wave" fill="none" stroke="#a7f25a" stroke-width="1.6" opacity="0"><animate attributeName="opacity" values="0;0;.9;0;0" keyTimes="0;.06;.12;.3;1" dur="5s" begin="3s" repeatCount="indefinite"/></rect>
 
 <path d="M932 208 H946" stroke="#38e8f2" stroke-width="1.4" marker-end="url(#harrow)" opacity=".85"/>

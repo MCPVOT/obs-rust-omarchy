@@ -32,7 +32,8 @@ during the clip. Rules: with a game running the iGPU hits its 85 W cap and VAAPI
 1440p60 CQP 20 dropped 4421/7628 frames (58.0 % encoding lag, 7.0 % render lag); x264
 veryfast 1080p60 CRF 18 is the safe gameplay default (5.4× realtime idle, 0 skipped frames
 in a 6 s test). If the encoder is missing/none cite `obs-ws doctor` and propose `obs-rust
-apply-profile --preset vaapi-hevc` (or `x264-1080` for gameplay) with OBS closed (it backs
+apply-profile --preset x264-1080` (gameplay default; or `--preset vaapi-hevc` for the
+no-game iGPU) with OBS closed (it backs
 up existing files; --dry-run reports obs_running and planned files first; a matching
 profile is a no-op); verify Mic/Aux is muted via `obs-ws mute`;
 never VAAPI HEVC 1440p60 while a game saturates the iGPU; OBS stays in obs.slice; Tctl must

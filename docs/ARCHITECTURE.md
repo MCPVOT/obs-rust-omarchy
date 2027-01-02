@@ -1,9 +1,10 @@
 # Architecture — OBS-Studio-Rust on Omarchy/Hyprland
 
-> **Hardware note**: the reference setup (Radeon 8060S / VAAPI HEVC) is only a reference. On
-> other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via `obs-nvenc`, VAAPI
-> H.264/AV1 for AMD/Intel, or x264 as a last resort) — the theme, plugins, keybinds, Rust CLI,
-> Studio HUD and docs are hardware-neutral.
+> **Hardware note**: the reference setup (Radeon 8060S iGPU; shipped `x264-1080` gameplay
+> default, `--preset vaapi-hevc` for the no-game iGPU) is only a reference. On other GPUs use
+> the matching encoder in `profiles/` (NVENC for NVIDIA via `obs-nvenc`, VAAPI H.264/AV1 for
+> AMD/Intel, or x264 as a last resort) — the theme, plugins, keybinds, Rust CLI, Studio HUD
+> and docs are hardware-neutral.
 
 ## Design invariant: zero hosted server, zero HTTP server, zero companion ports
 
@@ -76,14 +77,18 @@ backend, no HTTP server, no companion daemon, and no Node/npm toolchain:
   OBS. If OBS is offline, `repair` still reconnects a stale portal before reporting OBS
   offline. The systemd drop-in `PartOf=pipewire.service` prevents the stale-portal 5 s
   timeout permanently.
-- **Encoding**: reference profile `HUD Game` — Advanced output, `hevc_ffmpeg_vaapi_tex`
-  (VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s keyint, MKV; `recordEncoder.json`:
-  `"profile": 2` = HEVC Main10 integer id, rate_control CQP, qp 20, keyint_sec 2,
-  bframes 0) → iGPU VCN. 10-bit needs `[Video] ColorFormat=P010` (`apply-profile` sets it);
-  HEVC Main-10 playback requires a 10-bit-capable decoder; `obs-clip web` export re-encodes
-  to H.264 8-bit for publishing. Audio: 48 kHz AAC 256k, `Mic/Aux` muted, Desktop
-  Audio only. Other vendors pick NVENC or VAAPI H.264/AV1 in `docs/AI-CUSTOMIZATION.md` or
-  via `obs-rust apply-profile`.
+- **Encoding**: reference profile `HUD Game` — Advanced output, shipped **`x264-1080`**
+  gameplay default (`obs_x264` CPU x264 veryfast, CRF 18, profile high, NV12, 2 s keyint,
+  1920×1080 `OutputCX/OutputCY` on the 2560×1440 base canvas, MKV → `~/Videos/OBS-Rust`;
+  `recordEncoder.json`: `{"rate_control":"CRF","crf":18,"preset":"veryfast","profile":"high",
+  "keyint_sec":2,"tune":""}`). `--preset vaapi-hevc` switches to the no-game iGPU path:
+  `hevc_ffmpeg_vaapi_tex` (VAAPI HEVC Main10 (profile 2), CQP 20 constant quality, 2 s
+  keyint, P010, 1440p60; `"profile": 2` = HEVC Main10 integer id, rate_control CQP, qp 20,
+  keyint_sec 2, bframes 0) → iGPU VCN. 10-bit needs `[Video] ColorFormat=P010`
+  (`apply-profile` sets it); HEVC Main-10 playback requires a 10-bit-capable decoder;
+  `obs-clip web` export re-encodes to H.264 8-bit for publishing. Audio: 48 kHz AAC 256k,
+  `Mic/Aux` muted, Desktop Audio only. Other vendors pick NVENC or VAAPI H.264/AV1 in
+  `docs/AI-CUSTOMIZATION.md` or via `obs-rust apply-profile`.
 - **Automation**: obs-websocket v5 on loopback `127.0.0.1:4455` (auth required; password in
   plugin config). `obs-ws` is the CLI surface
   (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|scene|mute|req|doctor|selftest|repair|preview|mcp`),

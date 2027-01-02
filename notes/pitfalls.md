@@ -113,17 +113,18 @@
   OBS created a fresh default `HUD_Game/` (1920×1080@30, 1280×720 output, Simple mode,
   `RecFilePath=/home/<user>`, encoder none/x264). Symptom: RECORD works but clips land in
   `~` (HUD clips list empty) and PAUSE silently stops working. Detect via `obs-ws doctor`:
-  `encoders.profile_dir` ends in `HUD_Game`, `record_encoder` is not VAAPI HEVC,
-  `record_dir` is not `~/Videos/OBS-Rust`, `record_dir_ok: false`. Fix with OBS closed: copy
+  `encoders.profile_dir` ends in `HUD_Game`, `record_encoder` is not the expected `obs_x264`
+  (shipped `x264-1080`) or `hevc_ffmpeg_vaapi_tex` (`vaapi-hevc`), `record_dir` is not
+  `~/Videos/OBS-Rust`, `record_dir_ok: false`. Fix with OBS closed: copy
   `profiles/HUD Game/basic.ini` (with the user's absolute Videos path) +
   `recordEncoder.json` into the live `basic/profiles/<ProfileDir>/`, or run `obs-rust
-  apply-profile --preset vaapi-hevc --dry-run` then for real.
+  apply-profile --preset x264-1080 --dry-run` (or `vaapi-hevc`) then for real.
 - **OBS does not expand `$HOME` in output paths** — a profile with
   `FilePath=$HOME/Videos/OBS-Rust` logs `Recording stopped because of bad output path`
   (or saves to the wrong place). Repo `profiles/HUD Game/basic.ini` now carries a
   `/home/user/...` placeholder; users must write their real absolute path (via `obs-rust
   apply-profile`, which writes `videos_dir`).
-- **PAUSE works only on the tuned profile** (Advanced / MKV / VAAPI HEVC). Verified:
+- **PAUSE works only on the tuned profile** (Advanced / MKV — `x264-1080` or VAAPI HEVC). Verified:
   `outputPaused:true` and `outputBytes` frozen. With a default Simple/hybrid profile
   `ToggleRecordPause` reports success but `GetRecordStatus` stays `outputPaused=false` and
   bytes keep growing (OBS limitation). Wave 12 `obs-ws pause` returns an error in that case.

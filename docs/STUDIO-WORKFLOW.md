@@ -19,8 +19,9 @@ Everything is local: zero hosted server, zero HTTP server, zero listening compan
    Strix Halo the safe gameplay default is `x264-1080` (`obs_x264`, veryfast CRF 18 1080p60);
    with a game running the iGPU hits its 85 W cap and VAAPI HEVC 1440p60 drops ~58 % of
    frames. If the encoder is missing/`none`, close OBS and run
-   `obs-rust apply-profile --preset vaapi-hevc` (or `--preset vaapi-h264` / `nvenc` / `x264-1080`;
-   backs up the active profile files, refuses while OBS runs; a matching profile is a no-op).
+   `obs-rust apply-profile --preset x264-1080` (gameplay default; or `--preset vaapi-hevc`
+   for the no-game iGPU / `vaapi-h264` / `nvenc`; backs up the active profile files, refuses
+   while OBS runs; a matching profile is a no-op).
    The HUD shows the active profile/encoder badge with a 1-click **FIX ENCODER** button
    (missing/none → default preset; `obs_x264` → `x264-1080` only when the profile does not
    match; hidden when it already matches; disabled while OBS runs). The profile must be

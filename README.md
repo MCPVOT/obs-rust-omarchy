@@ -1,7 +1,7 @@
 # obs-rust-omarchy
 
 <p align="center">
-  <img src="assets/hero.svg" width="100%" alt="obs-rust-omarchy — Monitor → ScreenCast portal → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV recordings">
+  <img src="assets/hero.svg" width="100%" alt="obs-rust-omarchy — Monitor → ScreenCast portal → PipeWire → OBS-Studio-Rust → x264-1080 default encoder preset → MKV recordings">
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ encoder/device in `profiles/` and the paths in `config.toml` — theme, keybinds
 Studio HUD and docs stay the same.
 
 <p align="center">
-  <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
+  <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → encoder preset (x264-1080 default) → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
 </p>
 
 **Jump to:** [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [Recording lifecycle](#recording-lifecycle) ·

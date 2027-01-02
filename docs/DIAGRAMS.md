@@ -31,7 +31,7 @@ flowchart LR
 
   subgraph OBS[OBS-Studio-Rust 1.1.3-beta · obs.slice 150% CPU]
     SRC --> GTH[obs_graphics_thread<br/>OpenGL EGL · GPU render]
-    GTH --> ENC[FFmpeg VAAPI / NVENC<br/>GPU encode · CQP 20 / CBR]
+    GTH --> ENC[encoder preset<br/>x264-1080 default · vaapi-hevc · nvenc]
     GTH --> PRV[Preview]
     ENC --> MKV[(~/Videos/OBS-Rust/*.mkv)]
     AU[Desktop Audio monitor<br/>Mic/Aux muted] --> ENC
@@ -113,7 +113,7 @@ stateDiagram-v2
   Paused --> Idle: StopRecord
   Recording --> Chapters: obs-ws chapter / HUD + CHAPTER / MARK RETAKE
   Chapters --> Recording
-  Recording --> Encoding: GPU encode thread
+  Recording --> Encoding: encoder thread
   state Encoding {
     [*] --> Video
     Video: x264-1080 gameplay CRF 18 / VAAPI HEVC Main10 profile=2 CQP 20 / NVENC
@@ -167,8 +167,8 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  subgraph "Hot path — kept on the GPU"
-    GL[OpenGL render] --> VCN[VAAPI / NVENC encode]
+  subgraph "Hot path — GPU render + encoder preset"
+    GL[OpenGL render] --> VCN[encoder preset<br/>x264-1080 default · vaapi-hevc / nvenc]
   end
   subgraph "CPU — capped"
     SL[obs.slice CPUQuota 150% weight 50] --> OBS[OBS-Studio-Rust]

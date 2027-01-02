@@ -533,7 +533,7 @@ function fixEncoderDecision(st){
   const known=!!st&&typeof st.profilePreset==='string';
   const preset=known?st.profilePreset.trim().toLowerCase():'';
   if(!enc||enc==='none'){
-    return {hidden:false, preset:'vaapi-hevc', title:'Close OBS first, then apply the default VAAPI HEVC profile'};
+    return {hidden:false, preset:'vaapi-hevc', title:'Close OBS first, then apply the vaapi-hevc preset'};
   }
   if(enc==='obs_x264'){
     if(!known||preset==='x264-1080') return {hidden:true, preset:'', title:''};
