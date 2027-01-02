@@ -27,7 +27,7 @@ zero hosted backend, zero HTTP server, and the companion tools open zero listeni
 (`obs-studio-hud` talks to `cli/` through in-process Tauri v2 IPC; OBS itself keeps its own
 loopback obs-websocket on `127.0.0.1:4455`).
 
-Reference setup: Omarchy 4.6 / Hyprland on a Ryzen AI MAX+ / Radeon 8060S machine (gameplay
+Reference setup: Omarchy 4.6 / Hyprland on an AMD Radeon 8060S-class iGPU (gameplay
 default x264-1080: CPU x264 veryfast CRF 18 high, 1920×1080 output from a 2560×1440 base;
 VAAPI HEVC 1440p60 available via `--preset vaapi-hevc`). Nothing is tied to it: swap the
 encoder/device in `profiles/` and the paths in `config.toml` — theme, keybinds, plugins, CLI,
@@ -37,11 +37,16 @@ Studio HUD and docs stay the same.
   <img src="assets/flow.svg" width="100%" alt="Zero-port control plane: data plane Monitor → PipeWire → OBS-Studio-Rust → VAAPI HEVC → MKV → obs-clip; control plane Hyprland keybinds, Omarchy bar widget, Tauri v2 Studio HUD and Hermes plugin/MCP → Rust CLI → loopback obs-websocket → OBS">
 </p>
 
-**Jump to:** [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [What's inside](#whats-inside) ·
+**Jump to:** [Quick start](#quick-start) · [Keybinds](#keybinds-hyprland) · [Recording lifecycle](#recording-lifecycle) ·
+[Encoder presets](#encoder-presets) · [What's inside](#whats-inside) ·
 [Omarchy integration](#omarchy-integration) · [Hermes integration](#hermes-integration--fine-tuned-for-agentic-work) ·
 [Engineering maps & docs](#engineering-maps--docs) · [Contributing](#contributing--leaderboard)
 
 ## Quick start
+
+<p align="center">
+  <img src="assets/quickstart.svg" width="100%" alt="Quick start terminal: git clone obs-rust-omarchy, cargo build the Rust CLI, obs-rust setup, obs-open && obs-ws doctor, obs-ws selftest, then F1 start / F2 stop">
+</p>
 
 ```bash
 git clone https://github.com/MCPVOT/obs-rust-omarchy && cd obs-rust-omarchy
@@ -106,6 +111,32 @@ obs-open && obs-ws doctor
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,
 `1/2/3/4` OBS window Small/Medium/Large/Full, `+`/`-`/`0` HUD zoom, `Esc` closes the
 contact-sheet lightbox.
+
+## Recording lifecycle
+
+<p align="center">
+  <img src="assets/lifecycle.svg" width="100%" alt="Recording lifecycle: IDLE → RECORDING (F1 / obs-rec / HUD) ↔ PAUSED, chapter &lt;label&gt; → active-chapters.json, stop F2 → FINALIZE (&lt;stem&gt;.chapters.json) → IDLE; guards: disk_low, demo-dnd marker, thermal_guard_c">
+</p>
+
+`IDLE → RECORDING` (F1, `obs-rec`, the Omarchy bar dot or the HUD) → `PAUSED` (`P` /
+`obs-ws pause`, tuned profile only) → `chapter <label>` appends to `active-chapters.json` →
+`F2` stops into `<stem>.chapters.json` and `state=idle`. `obs-rec.state` is written only on
+`ok:true` (`record_action_with` is the single write point shared by CLI, MCP and HUD), which is
+what the bar widget and `obs-ws selftest` read back. Guards: `disk_low` under 10 GiB refuses
+`StartRecord` unless forced, `demo-dnd.active` never clobbers user DND, `thermal_guard_c` gates
+`obs-clip` captions before whisper runs.
+
+## Encoder presets
+
+`obs-rust apply-profile --preset <name>` (OBS must be closed; `--dry-run` previews; existing
+files are backed up to `*.bak-<ts>`):
+
+| Preset | Recorder encoder | Settings | When |
+|---|---|---|---|
+| `x264-1080` | `obs_x264` (CPU) | CRF 18 · veryfast · high · 1920×1080 output from the 2560×1440 base · NV12 | default — safe while a game runs |
+| `vaapi-hevc` | `hevc_ffmpeg_vaapi_tex` | HEVC Main10 (integer `"profile": 2`) · CQP 20 · P010 · 60 fps at the base canvas | AMD/Intel iGPU with nothing else on it |
+| `vaapi-h264` | `ffmpeg_vaapi_tex` | H.264 CBR 30 Mbps · 2 s keyint · NV12 | AMD/Intel iGPU, 8-bit-clean delivery |
+| `nvenc` | `jim_nvenc` | CQP 18 · p5 · NV12 | NVIDIA GPUs |
 
 ## What's inside
 
@@ -190,9 +221,10 @@ contact-sheet lightbox.
   `obs_rust_sources`, `obs_rust_studio`, `obs_rust_window` (incl. `hud`), `obs_rust_clip`.
 - `omarchy-plugin/mcpvot.obs-rust/` — Omarchy bar widget (`○ OBS` / `● REC`: left record,
   middle `obs-ws repair`, right native Studio HUD; XDG-clean, watches `obs-rec.state`).
-- `assets/` — animated SVG hero and zero-port flowgraph (`hero.svg`, `flow.svg`: SMIL
+- `assets/` — four animated SVGs: `hero.svg` (pipeline), `flow.svg` (zero-port control plane),
+  `quickstart.svg` (terminal walkthrough), `lifecycle.svg` (recording state walk) — SMIL
   `<animate>` / `<animateMotion>` pulses, cyan/green HUD palette, pulses hidden under
-  `prefers-reduced-motion`)
+  `prefers-reduced-motion`
 - `skills/obs-rust-omarchy/` — Hermes skill; `docs/`, `notes/`, `AGENTS.md` — AI customization,
   agent/MCP/computer-use workflows (`docs/AGENT-WORKFLOWS.md`), studio demo pipeline, and maps.
 
@@ -223,7 +255,7 @@ contact-sheet lightbox.
 - `docs/AI-CUSTOMIZATION.md` — 3-step AI onboarding (`obs-ws doctor` → `config.toml` + GPU encoder preset → `ffprobe` verify)
 - `docs/STUDIO-WORKFLOW.md` — product/demo video showcasing: chapters, privacy blur, `obs-clip` bundle/autocut/trim/captions, local whisper.cpp subtitles
 - `docs/ARCHITECTURE.md` — zero-server system map, runtime wiring, health checks
-- `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes, agent control plane (six flowgraphs; the animated version is `assets/flow.svg`)
+- `docs/DIAGRAMS.md` — Mermaid: system map, capture sequence, recording lifecycle, post-production pipeline, tuning lanes, agent control plane (six flowgraphs; animated versions: `assets/flow.svg`, `assets/lifecycle.svg`)
 - `docs/WORKFLOWS.md` — install (`obs-rust setup`), preview recovery (the Share step), recording stint, tuning, publish
 - `docs/ROADMAP.md` — live UI zoom theme override, Omarchy plugin packaging, upstream PRs, fork build
 - `docs/SKILL-AUDIT.md` — public/local boundary & cross-agent builder/reviewer pattern

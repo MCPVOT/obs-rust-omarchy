@@ -1,13 +1,12 @@
 # AGENTS.md — obs-rust-omarchy
 
-> **Hardware note**: the reference machine / Radeon 8060S / VAAPI HEVC setup described here is the
+> **Hardware note**: the reference bench (Radeon 8060S iGPU / VAAPI HEVC) described here is the
 > reference. On other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via
 > `obs-nvenc`, VAAPI H.264/AV1 for AMD/Intel, or x264 as a fallback) — the theme, plugins,
 > keybinds and docs are hardware-neutral.
 
 Fork-customisation layer for **OBS-Studio-Rust** (`obs-rust/obs-studio` 1.1.3-beta.20261230,
-based on OBS 33.0.0-beta.6) on the reference machine (Omarchy 4.6 / Hyprland, Ryzen AI MAX+ 395, Radeon
-8060S gfx1151). Goal: make the Rust OBS feel like a first-class **Omarchy app** (Cyan HUD
+based on OBS 33.0.0-beta.6) on the reference bench (Omarchy 4.6 / Hyprland, Radeon 8060S / gfx1151). Goal: make the Rust OBS feel like a first-class **Omarchy app** (Cyan HUD
 theme, capped slice, VAAPI on the iGPU, keybinds, obs-websocket automation) and eventually
 lead the fork upstream.
 
@@ -17,7 +16,7 @@ lead the fork upstream.
   (CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
   the guard. OBS renders on the iGPU (OpenGL EGL); the gameplay recording profile is
   x264-1080 (CPU x264 veryfast, 1080p60, CRF 18) because VAAPI HEVC 1440p60 starves when a
-  game saturates the iGPU (58 % skipped frames under AC EVO) — `--preset vaapi-hevc` keeps
+  game saturates the iGPU (58 % skipped frames with a game running) — `--preset vaapi-hevc` keeps
   the iGPU VAAPI path for capture without a game.
 - **Never restart OBS while the owner is clicking in it.** Use `obs-close` (graceful) then
   `obs-open`. `ConfirmOnExit=false` makes that clean.

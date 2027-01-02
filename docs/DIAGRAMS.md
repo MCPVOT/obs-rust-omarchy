@@ -14,8 +14,10 @@ in the companion stack.
 5. Tuning lanes — hot paths and guards
 6. Agent control plane — zero ports
 
-Animated versions (Mermaid cannot animate): `assets/hero.svg` (the five-stage pipeline) and
-`assets/flow.svg` (zero-port control plane: data plane + control plane + guards).
+Animated versions (Mermaid cannot animate): `assets/hero.svg` (the five-stage pipeline),
+`assets/flow.svg` (zero-port control plane: data plane + control plane + guards),
+`assets/lifecycle.svg` (map 3 as a state walk with the guards) and `assets/quickstart.svg`
+(the quick-start terminal).
 
 ## 1. System map
 

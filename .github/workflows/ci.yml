@@ -104,6 +104,8 @@ jobs:
           # generic personal-path guard: any /home/<name> other than the /home/user and /home/u placeholders
           ! grep -rnP "/home/(?!user\b|u\b)[a-z]" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target --exclude-dir=node_modules .
           ! grep -rEn "[A-Za-z0-9._%+-]+@gmail\.com" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target .
+          # docs/html/json must not carry private-network addresses (RFC1918 / Tailscale CGNAT) or foreign home paths
+          ! grep -rEn "(\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b|\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b|/Users/)" --include="*.md" --include="*.html" --include="*.json" --include="*.yaml" --include="*.yml" --include="*.toml" --exclude-dir=.git --exclude-dir=.github --exclude-dir=target .
       - name: Leaderboard up to date
         run: |
           ./cli/target/release/obs-leaderboard > /tmp/lb.txt && echo "leaderboard table computed ($(wc -l < /tmp/lb.txt) rows)"
