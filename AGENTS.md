@@ -30,6 +30,12 @@ lead the fork upstream.
   / ffprobe) and recorded in `notes/pitfalls.md` + the `obs-recording` skill.
 - Secrets: `obs-websocket` password lives in
   `~/.config/obs-studio-rust/plugin_config/obs-websocket/config.json` — never print it.
+- **Privacy cover (F4):** `obs-ws cover on|off|toggle|status [--pause]` snapshots the current
+  program scene + every audio input mute state to `<state_dir>/cover.state.json` (no secrets),
+  switches to a black `Cover` scene (created on demand) and mutes all audio; `off` restores
+  the scene and exact mutes. Recording keeps rolling while covered. For post-hoc redaction
+  `obs-clip blur <file> --box x:y:w:h[@start-end]` (repeatable) and `--pick` (slurp).
+  Never disable input devices (`hl.device enabled=false`) in demo/screenshot scripts.
 - **Public-repo hygiene:** never commit usernames (`/home/<user>`), hardcoded UIDs (`/run/user/$UID`), private project/profile names, or secrets. Machine-specific overrides live in local `~/.config/obs-rust-omarchy/config.toml` (copy from `config.example.toml`) and state in `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`.
 - **Zero-server invariant:** zero hosted backend, zero HTTP server, zero listening TCP ports (`ss -tlnp` shows no `obs-studio` sockets). Users clone the public code and build locally.
 - **100% Rust CLI (`cli/`, 10 binaries):** crate `obs-rust-cli` (`serde_json`-only) provides `obs-ws` (`info|list|settings|props|doctor|repair|preview|scene|chapter|pause|mcp|req`), `obs-size`, `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions|gif|replay-quick`; `web --max-mb` size cap, `--copy` wl-copy, `gif --fps/--width/--start/--end`), `obs-rec` (`--demo` DND + chapter sidecar), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`, `obs-rust` (launcher + `setup [--dry-run]`), `obs-leaderboard`. Every PR touching `cli/` must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
@@ -57,7 +63,7 @@ lead the fork upstream.
   `MemoryMax=6G`) and `xdg-desktop-portal-hyprland.partof-pipewire.conf` (`PartOf=pipewire.service`
   prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
 - `desktop/obs-studio-hud.desktop` → `~/.local/share/applications/obs-studio-hud.desktop`.
-- `hypr/obs.lua` → `~/.config/hypr/` (float rule + global record keys F1/F2/F3; required from `hyprland.lua`).
+- `hypr/obs.lua` → `~/.config/hypr/` (float rule + global record keys F1/F2/F3/F4; required from `hyprland.lua`).
 - `omarchy-plugin/mcpvot.obs-rust/` & `hermes-plugin/` (v0.4.0, Hermes SDK) & `skills/obs-rust-omarchy/`.
 - `notes/pitfalls.md` — every trap learned (read it before touching anything).
 
@@ -70,7 +76,7 @@ lead the fork upstream.
 | launch / focus OBS | `obs-open` (SUPER+ALT+K) |
 | close OBS | `obs-close` (SUPER+ALT+SHIFT+O) |
 | record toggle / Demo DND | `obs-rec` (SUPER+ALT+O) / `obs-rec --demo` |
-| global record keys | Hyprland binds F1 = `obs-ws start-record`, F2 = `obs-ws stop-record`, F3 = `obs-ws replay save` (fire with any window focused) |
+| global record keys | Hyprland binds F1 = `obs-ws start-record`, F2 = `obs-ws stop-record`, F3 = `obs-ws replay save`, F4 = `obs-ws cover toggle` (fire with any window focused) |
 | diagnostics & portal repair | `obs-ws doctor` / `obs-ws repair` |
 | stream / replay control | `obs-ws stream start\|stop\|toggle\|state` · `obs-ws replay start\|stop\|toggle\|save\|state\|last` (JSON; replay save writes `Replay <date>.mkv`; HUD SAVE REPLAY needs `outputActive`; `obs-rust` passes `--startreplaybuffer` when `[replay] auto_start = true` in config.toml and the profile has RecRB=true) |
 | lean 2-tool Rust MCP server | `obs-ws mcp` (`--full` for 8 tools) |
