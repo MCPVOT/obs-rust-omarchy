@@ -1,21 +1,22 @@
 name: obs-rust
 label: OBS Studio Rust
 kind: standalone
-version: 0.3.0
+version: 0.4.0
 author: MCPVOT
 homepage: https://github.com/MCPVOT/obs-rust-omarchy
 description: >
-  Control OBS-Studio-Rust through the local Rust CLI (obs-ws, obs-size, obs-clip, obs-studio-hud):
-  recording status, start/stop/toggle/pause, live stats, scenes & PipeWire capture repair,
-  live chapter markers, instant window resize/move/close, and GPU VAAPI clip post-processing.
+  Control OBS-Studio-Rust through the local Rust CLI (obs-ws, obs-rust, obs-size, obs-clip,
+  obs-studio-hud): recording status, start/stop/toggle/pause, live stats, stream and replay-buffer
+  control (save replay), scenes & PipeWire capture repair, live chapter markers, instant window
+  resize/move/close, encoder preset list/apply-profile, and GPU VAAPI clip post-processing.
   Local only: talks to localhost obs-websocket; never reads or transmits passwords.
 license: MIT
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=1.1.0"
 provides_tools:
-  - obs_rust_status
+  - obs_rust_clip
   - obs_rust_record
   - obs_rust_sources
+  - obs_rust_status
   - obs_rust_studio
   - obs_rust_window
-  - obs_rust_clip
 provides_hooks: []

@@ -12,10 +12,14 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal
+
+from hermes_sdk import Plugin, ToolParams
 
 PLUGIN_NAME = "obs-rust"
 TOOLSET = "obs"
+
+plugin = Plugin()
 
 
 def _bin(name: str, env_key: str) -> str:
@@ -71,7 +75,61 @@ def _json(text: str) -> Any:
         return text
 
 
-def tool_status(args: Mapping[str, Any] | None = None) -> str:
+_PRESETS = [
+    {
+        "name": "x264-1080",
+        "default": True,
+        "use": "gameplay-safe default; CPU x264 CRF 18 veryfast high, 1080p output from 1440p base, NV12, replay buffer enabled (60s / 1024MB)",
+    },
+    {
+        "name": "x264-1440",
+        "use": "desktop/demo 1440p capture on a quiet machine; CPU x264 CRF 18 veryfast high, 2560x1440 output (no rescale), NV12, no replay buffer",
+    },
+    {"name": "vaapi-hevc", "use": "no-game iGPU path; VAAPI HEVC Main10 CQP 20, P010, 1440p60"},
+    {"name": "vaapi-h264", "use": "VAAPI H.264 CBR 30000"},
+    {"name": "nvenc", "use": "NVIDIA NVENC CQP 18"},
+]
+
+
+class RecordParams(ToolParams, extra="ignore"):
+    action: Literal["start", "stop", "toggle", "pause"] = "toggle"
+    stream: Literal["start", "stop", "toggle", "state"] | None = None
+    replay: Literal["save", "state", "start", "stop", "toggle", "last"] | None = None
+
+
+class SourcesParams(ToolParams, extra="ignore"):
+    source: str = ""
+
+
+class StudioParams(ToolParams, extra="ignore"):
+    action: Literal["doctor", "repair", "chapter", "scene", "presets", "apply_profile"]
+    label: str = ""
+    scene: str = ""
+    preset: Literal["vaapi-hevc", "vaapi-h264", "nvenc", "x264-1080", "x264-1440"] | None = None
+    dry_run: bool = False
+
+
+class WindowParams(ToolParams, extra="ignore"):
+    action: Literal["open", "close", "move", "size", "zoom", "hud"]
+    value: str = ""
+
+
+class ClipParams(ToolParams, extra="ignore"):
+    op: Literal["list", "probe", "remux", "web", "vertical", "blur", "sheet", "autocut", "trim", "bundle", "captions"]
+    path: str = ""
+    region: str = ""
+    start: str = ""
+    end: str = ""
+    res: str = ""
+    web: bool = False
+    vertical: bool = False
+    burn: bool = False
+    model: str = ""
+
+
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_status() -> str:
+    """Report OBS-Studio-Rust recording state (recording, paused, duration, bytes) and live stats (fps, render ms, skipped frames)."""
     rec = _json(_run("req", "GetRecordStatus"))
     stats = _json(_run("req", "GetStats"))
     r = rec.get("responseData", {}) if isinstance(rec, dict) else {}
@@ -88,16 +146,34 @@ def tool_status(args: Mapping[str, Any] | None = None) -> str:
     })
 
 
-def tool_record(args: Mapping[str, Any] | None = None) -> str:
-    action = str((args or {}).get("action", "toggle")).lower()
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_record(params: RecordParams) -> str:
+    """Control OBS-Studio-Rust via local obs-websocket: record start/stop/toggle/pause (action), stream start/stop/toggle/state (stream), or replay buffer save/state/start/stop/toggle/last (replay, e.g. replay="save" saves the replay). Set stream or replay instead of action to control those outputs."""
+    if params.stream is not None and params.replay is not None:
+        return json.dumps({"ok": False, "error": "set only one of stream or replay"})
+    if params.stream is not None:
+        mode = str(params.stream).strip().lower()
+        if mode not in ("start", "stop", "toggle", "state"):
+            return json.dumps({"ok": False, "error": "stream must be start|stop|toggle|state"})
+        out = _run("stream", mode)
+        return json.dumps({"ok": True, "action": f"stream:{mode}", "result": _json(out)})
+    if params.replay is not None:
+        mode = str(params.replay).strip().lower()
+        if mode not in ("save", "state", "start", "stop", "toggle", "last"):
+            return json.dumps({"ok": False, "error": "replay must be save|state|start|stop|toggle|last"})
+        out = _run("replay", mode)
+        return json.dumps({"ok": True, "action": f"replay:{mode}", "result": _json(out)})
+    action = str(params.action).lower()
     mapping = {"start": "start-record", "stop": "stop-record", "toggle": "toggle-record", "pause": "pause"}
     if action not in mapping:
         return json.dumps({"ok": False, "error": "action must be start|stop|toggle|pause"})
     return json.dumps({"ok": True, "action": action, "result": _run(mapping[action])[:400]})
 
 
-def tool_sources(args: Mapping[str, Any] | None = None) -> str:
-    source = str((args or {}).get("source", "")).strip()
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_sources(params: SourcesParams) -> str:
+    """List OBS scenes/sources and inspect the PipeWire screen capture source settings (auto-detected if source is omitted)."""
+    source = str(params.source).strip()
     scenes = _run("list")
     try:
         settings = _run("settings", source) if source else _run("settings")
@@ -106,27 +182,41 @@ def tool_sources(args: Mapping[str, Any] | None = None) -> str:
     return json.dumps({"scenes": scenes[:2000], "capture_source": _json(settings)})
 
 
-def tool_studio(args: Mapping[str, Any] | None = None) -> str:
-    data = args or {}
-    action = str(data.get("action", "doctor")).lower()
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_studio(params: StudioParams) -> str:
+    """Run hardware/OBS diagnostics (doctor), repair stale portal + fit canvas (repair), add a live recording chapter marker (chapter with label), list/switch scenes (scene with optional scene name), list encoder presets (presets), or apply an encoder preset to the active OBS profile via obs-rust apply-profile (apply_profile with preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440 and optional dry_run; refuses while OBS runs)."""
+    action = str(params.action).lower()
     if action == "doctor":
         return _run("doctor")
     if action == "repair":
         return _run("repair", timeout=20.0)
     if action == "chapter":
-        label = str(data.get("label", "")).strip() or "Chapter"
+        label = str(params.label).strip() or "Chapter"
         return json.dumps({"ok": True, "action": "chapter", "result": _run("chapter", label)[:400]})
     if action == "scene":
-        name = str(data.get("scene", "")).strip()
+        name = str(params.scene).strip()
         out = _run("scene", name) if name else _run("scene")
         return json.dumps({"ok": True, "action": "scene", "result": out[:1000]})
-    return json.dumps({"ok": False, "error": "action must be doctor|repair|chapter|scene"})
+    if action == "presets":
+        return json.dumps({"ok": True, "default": "x264-1080", "presets": _PRESETS})
+    if action in ("apply_profile", "apply-profile"):
+        cmd = ["apply-profile"]
+        if params.preset:
+            cmd.extend(["--preset", str(params.preset)])
+        if params.dry_run:
+            cmd.append("--dry-run")
+        try:
+            return _run_bin("obs-rust", "OBS_RUST_BIN", *cmd, timeout=20.0)
+        except Exception as exc:
+            return json.dumps({"ok": False, "action": "apply_profile", "error": str(exc)})
+    return json.dumps({"ok": False, "error": "action must be doctor|repair|chapter|scene|presets|apply_profile"})
 
 
-def tool_window(args: Mapping[str, Any] | None = None) -> str:
-    data = args or {}
-    action = str(data.get("action", "open")).lower()
-    value = str(data.get("value", "")).strip()
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_window(params: WindowParams) -> str:
+    """Control the OBS-Studio-Rust desktop window: open/focus, close, move across monitors, resize instantly (small|medium|large|full|+|-), change OBS UI text scale (+|-|0|--get), or launch the native Studio HUD (hud)."""
+    action = str(params.action).lower()
+    value = str(params.value).strip()
     if action == "open":
         return json.dumps({"ok": True, "result": _run_bin("obs-open", "OBS_OPEN_BIN")[:300]})
     if action == "close":
@@ -148,133 +238,41 @@ def tool_window(args: Mapping[str, Any] | None = None) -> str:
     return json.dumps({"ok": False, "error": "action must be open|close|move|size|zoom|hud"})
 
 
-def tool_clip(args: Mapping[str, Any] | None = None) -> str:
-    data = args or {}
-    op = str(data.get("op", "list")).lower()
-    path = str(data.get("path", "")).strip()
+@plugin.tool(toolset=TOOLSET)
+def obs_rust_clip(params: ClipParams) -> str:
+    """List, probe, or GPU-export OBS recordings via obs-clip (VAAPI remux, 1080p web MP4, 9:16 vertical, privacy blur box x:y:w:h, contact-sheet PNG, RETAKE autocut, trim, bundle, or captions)."""
+    op = str(params.op).lower()
+    path = str(params.path).strip()
     if op == "list":
         return _run_bin("obs-clip", "OBS_CLIP_BIN", "list")
     if op in ("probe", "remux", "web", "vertical", "sheet", "autocut", "bundle", "captions"):
         if not path:
             return json.dumps({"ok": False, "error": f"path required for {op}"})
         cmd = [op, path]
-        if op == "web" and data.get("res"):
-            cmd.extend(["--res", str(data["res"])])
-        if op == "autocut" and data.get("web"):
+        if op == "web" and params.res:
+            cmd.extend(["--res", str(params.res)])
+        if op == "autocut" and params.web:
             cmd.append("--web")
-        if op == "bundle" and data.get("vertical"):
+        if op == "bundle" and params.vertical:
             cmd.append("--vertical")
         if op == "captions":
-            if data.get("burn"):
+            if params.burn:
                 cmd.append("--burn")
-            if data.get("model"):
-                cmd.extend(["--model", str(data["model"])])
+            if params.model:
+                cmd.extend(["--model", str(params.model)])
         return _run_bin("obs-clip", "OBS_CLIP_BIN", *cmd, timeout=240.0)
     if op == "trim":
-        start = str(data.get("start", "")).strip()
-        end = str(data.get("end", "")).strip()
+        start = str(params.start).strip()
+        end = str(params.end).strip()
         if not path or not start or not end:
             return json.dumps({"ok": False, "error": "path, start, and end required for trim"})
         cmd = ["trim", path, start, end]
-        if data.get("web"):
+        if params.web:
             cmd.append("--web")
         return _run_bin("obs-clip", "OBS_CLIP_BIN", *cmd, timeout=180.0)
     if op == "blur":
-        region = str(data.get("region", "")).strip()
+        region = str(params.region).strip()
         if not path or not region:
             return json.dumps({"ok": False, "error": "path and region (x:y:w:h) required for blur"})
         return _run_bin("obs-clip", "OBS_CLIP_BIN", "blur", path, region, timeout=180.0)
     return json.dumps({"ok": False, "error": "op must be list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions"})
-
-
-def _schema(name: str, description: str, properties: Mapping[str, Any], required: list[str] | None = None) -> dict:
-    return {
-        "name": name,
-        "description": description,
-        "parameters": {"type": "object", "properties": dict(properties), "required": list(required or [])},
-    }
-
-
-def register(ctx: Any) -> None:
-    """Register thin obs-rust tools backed by the Rust CLI."""
-    ctx.register_tool(
-        name="obs_rust_status",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_status",
-            "Report OBS-Studio-Rust recording state (recording, paused, duration, bytes) and live stats (fps, render ms, skipped frames).",
-            {},
-        ),
-        handler=tool_status,
-    )
-    ctx.register_tool(
-        name="obs_rust_record",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_record",
-            "Start, stop, toggle, or pause/resume an OBS-Studio-Rust recording via local obs-websocket.",
-            {"action": {"type": "string", "enum": ["start", "stop", "toggle", "pause"], "description": "start | stop | toggle | pause (default toggle)"}},
-        ),
-        handler=tool_record,
-    )
-    ctx.register_tool(
-        name="obs_rust_sources",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_sources",
-            "List OBS scenes/sources and inspect the PipeWire screen capture source settings (auto-detected if source is omitted).",
-            {"source": {"type": "string", "description": "Optional OBS input name; auto-detects PipeWire screen capture when omitted."}},
-        ),
-        handler=tool_sources,
-    )
-    ctx.register_tool(
-        name="obs_rust_studio",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_studio",
-            "Run hardware/OBS diagnostics (doctor), repair stale portal + fit canvas (repair), add a live recording chapter marker (chapter), or list/switch scenes (scene).",
-            {
-                "action": {"type": "string", "enum": ["doctor", "repair", "chapter", "scene"], "description": "doctor | repair | chapter | scene"},
-                "label": {"type": "string", "description": "Chapter label when action=chapter"},
-                "scene": {"type": "string", "description": "Scene name to switch to when action=scene (omit to list)"},
-            },
-            required=["action"],
-        ),
-        handler=tool_studio,
-    )
-    ctx.register_tool(
-        name="obs_rust_window",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_window",
-            "Control the OBS-Studio-Rust desktop window: open/focus, close, move across monitors, resize instantly (small|medium|large|full|+|-), change OBS UI text scale (+|-|0|--get), or launch the native Studio HUD (hud).",
-            {
-                "action": {"type": "string", "enum": ["open", "close", "move", "size", "zoom", "hud"], "description": "open | close | move | size | zoom | hud"},
-                "value": {"type": "string", "description": "Preset for size (small|medium|large|full|+|-), or arg for zoom (+|-|0|--get)"},
-            },
-            required=["action"],
-        ),
-        handler=tool_window,
-    )
-    ctx.register_tool(
-        name="obs_rust_clip",
-        toolset=TOOLSET,
-        schema=_schema(
-            "obs_rust_clip",
-            "List, probe, or GPU-export OBS recordings via obs-clip (VAAPI remux, 1080p web MP4, 9:16 vertical, privacy blur box x:y:w:h, contact-sheet PNG, RETAKE autocut, trim, bundle, or captions).",
-            {
-                "op": {"type": "string", "enum": ["list", "probe", "remux", "web", "vertical", "blur", "sheet", "autocut", "trim", "bundle", "captions"], "description": "list | probe | remux | web | vertical | blur | sheet | autocut | trim | bundle | captions"},
-                "path": {"type": "string", "description": "Path to recording file (required for all ops except list)"},
-                "region": {"type": "string", "description": "Blur box x:y:w:h when op=blur"},
-                "start": {"type": "string", "description": "Start timestamp (SS, MM:SS, HH:MM:SS) when op=trim"},
-                "end": {"type": "string", "description": "End timestamp (SS, MM:SS, HH:MM:SS) when op=trim"},
-                "res": {"type": "string", "description": "Target height for op=web (default 1080)"},
-                "web": {"type": "boolean", "description": "Transcode to VAAPI 1080p web MP4 (autocut/trim)"},
-                "vertical": {"type": "boolean", "description": "Also export 9:16 vertical MP4 (bundle)"},
-                "burn": {"type": "boolean", "description": "Burn SRT captions into VAAPI MP4 (captions)"},
-                "model": {"type": "string", "description": "Optional ggml whisper.cpp model path (captions)"},
-            },
-            required=["op"],
-        ),
-        handler=tool_clip,
-    )
