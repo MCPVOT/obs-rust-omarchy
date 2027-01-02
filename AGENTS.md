@@ -15,7 +15,10 @@ lead the fork upstream.
 
 - **Hardware safety first.** No heavy build on this machine without `safe-build`
   (CPUQuota 50 %, CARGO_BUILD_JOBS=1). Check `sensors | grep Tctl` before/after; 87 °C is
-  the guard. OBS runs on the iGPU (OpenGL EGL + VAAPI HEVC); never select CPU x264.
+  the guard. OBS renders on the iGPU (OpenGL EGL); the gameplay recording profile is
+  x264-1080 (CPU x264 veryfast, 1080p60, CRF 18) because VAAPI HEVC 1440p60 starves when a
+  game saturates the iGPU (58 % skipped frames under AC EVO) — `--preset vaapi-hevc` keeps
+  the iGPU VAAPI path for capture without a game.
 - **Never restart OBS while the owner is clicking in it.** Use `obs-close` (graceful) then
   `obs-open`. `ConfirmOnExit=false` makes that clean.
 - **Config is edited only while OBS is closed** (it rewrites `user.ini` on exit).
@@ -41,8 +44,10 @@ lead the fork upstream.
 - `themes/CyanHUD.ovt` → `~/.config/obs-studio-rust/themes/` (OBS theme variant; extend
   `com.obsproject.Yami` via `@OBSThemeMeta` / `@OBSThemeVars` + appended QSS).
 - `profiles/HUD Game/` → `~/.config/obs-studio-rust/basic/profiles/HUD Game/`
-  (`basic.ini` + `recordEncoder.json`; VAAPI HEVC Main10 (integer `profile: 2`), CQP 20
-  constant quality, `[Video] ColorFormat=P010`, MKV 1440p60 → `~/Videos/OBS-Rust`).
+  (`basic.ini` + `recordEncoder.json`; ships **x264-1080** — `obs_x264`, CRF 18, veryfast,
+  high, `ColorFormat=NV12`, `[Video] OutputCX/CY=1920/1080` with Base 2560×1440, MKV →
+  `~/Videos/OBS-Rust`). `--preset vaapi-hevc` is the iGPU VAAPI HEVC Main10 path (integer
+  `profile: 2`, CQP 20, `ColorFormat=P010`, 1440p60) — use it only with no game on the iGPU.
 - `systemd/` → `~/.config/systemd/user/`: `obs.slice` (`CPUQuota=150%`, `MemoryHigh=4G`,
   `MemoryMax=6G`) and `xdg-desktop-portal-hyprland.partof-pipewire.conf` (`PartOf=pipewire.service`
   prevents 5 s Wayland black-preview timeouts after PipeWire restarts).
