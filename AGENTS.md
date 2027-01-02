@@ -1,13 +1,14 @@
 # AGENTS.md — obs-rust-omarchy
 
-> **Hardware note**: the reference bench (Radeon 8060S iGPU / VAAPI HEVC) described here is the
+> **Hardware note**: the reference bench (Radeon 8060S iGPU; recording default `x264-1080`,
+> VAAPI HEVC via `--preset vaapi-hevc` when no game is on the iGPU) described here is the
 > reference. On other GPUs use the matching encoder in `profiles/` (NVENC for NVIDIA via
-> `obs-nvenc`, VAAPI H.264/AV1 for AMD/Intel, or x264 as a fallback) — the theme, plugins,
+> `obs-nvenc`, VAAPI H.264/AV1 for AMD/Intel, or x264 fallback) — the theme, plugins,
 > keybinds and docs are hardware-neutral.
 
 Fork-customisation layer for **OBS-Studio-Rust** (`obs-rust/obs-studio` 1.1.3-beta.20261230,
 based on OBS 33.0.0-beta.6) on the reference bench (Omarchy 4.6 / Hyprland, Radeon 8060S / gfx1151). Goal: make the Rust OBS feel like a first-class **Omarchy app** (Cyan HUD
-theme, capped slice, VAAPI on the iGPU, keybinds, obs-websocket automation) and eventually
+theme, capped slice, encoder presets, keybinds, obs-websocket automation) and eventually
 lead the fork upstream.
 
 ## Ground rules for agents working here
