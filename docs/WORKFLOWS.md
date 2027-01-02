@@ -118,32 +118,58 @@
    58.0 % of frames (4421/7628), while x264 veryfast 1080p60 CRF 18 is safe (5.4× realtime
    headroom, 0 skipped frames in a 6 s test).
 4. Stop with `F2` (global stop) or `SUPER+ALT+O` (toggle). File: `~/Videos/OBS-Rust/<ts>.mkv` (+ `.chapters.json` sidecar).
+   The stop receipt now carries a **post-stop Take-QA** block `qa: {duration_ms, skipped_frames,
+   total_frames, render_lag_pct, tctl_c}` sampled from `GetRecordStatus` + `GetStats` + thermal
+   immediately before `StopRecord` (missing OBS fields stay `null`); the HUD last-output banner,
+   the HUD stop toast and the `obs-rec` stop toast show the same summary (`10.2s · 0/600 frames
+   skipped · 0.00% render lag · Tctl 48°C`).
    If files land in `~` instead, the profile was reset (see G) — `doctor` shows
    `record_dir_ok: false`.
 5. One-command publish: `obs-clip bundle <clip.mkv>` — drop RETAKE takes, export 1080p
    H.264 MP4 + contact sheet + rebased `chapters.md`. Add local subtitles with
    `obs-clip captions <clip.mkv>` (or `--burn`); `captions` is always thermally gated
-   before local whisper starts, with or without `--burn`. In the HUD, the last-output bar offers
+   before local whisper starts, with or without `--burn`. Instant share exports:
+   `obs-clip gif <clip.mkv> --fps 15 --width 960 --start S --end E` (2-pass
+   palettegen/paletteuse → `<stem>.gif`), `obs-clip web <clip.mkv> --max-mb 8`
+   (size-capped 1080p H.264 bitrate from ffprobe duration:
+   `((8*8192*0.92)/secs) - 192` kbps), and `--copy` on `gif`/`web` (explicit
+   `wl-copy -t text/uri-list` of the output path). In the HUD, the last-output bar offers
    **VIEW SHEET** (contact-sheet QA lightbox, `Esc` closes), **VIEW CHAPTERS** (inline
    monospace `chapters.md` panel loaded via `get_chapters_md` — also opens automatically when a
-   bundle/autocut receipt carries `chapters_md`) and **OPEN OUTPUT** (`open_path`). While a
-   long bundle/clip runs, its clip row shows `clipping… OP · Ns` with elapsed seconds instead
-   of a silent list.
+   bundle/autocut receipt carries `chapters_md`), **COPY FILE** (`copy_path` — confined
+   `wl-copy -t text/uri-list`, explicit only; enabled whenever an output path exists, incl.
+   the stopped recording), **OPEN OUTPUT** (`open_path`) and the post-stop Take-QA summary.
+   While a long bundle/clip runs, its clip row shows `clipping… OP · Ns` with elapsed seconds
+   instead of a silent list.
 
 ## C2. Replay buffer & stream control
 
 - `obs-ws replay start|stop|toggle|save|state|last` (JSON; default `state`):
   `state` → `{outputActive}` via `GetReplayBufferStatus` (obs-websocket v5 has no
-  `GetReplayBufferState` request and no `outputBytes` on this reply), `save` →
-  `SaveReplayBuffer` then `GetLastReplayBufferReplay` and prints `saved_path`,
-  `last` → the last saved path.
+  `GetReplayBufferState` request and no `outputBytes` on this reply), `save` → `SaveReplayBuffer`
+  then `GetLastReplayBufferReplay` and prints `saved_path` (a short bounded poll covers OBS's
+  async finalize), `last` → the last saved path.
   Saving writes `Replay <timestamp>.mkv` (or OBS's container) into the recording dir
   (`~/Videos/OBS-Rust`) using `RecRBPrefix=Replay`.
+- **F3 = global replay save**: `hypr/obs.lua` (and the live `~/.config/hypr/bindings.lua`) bind
+  F3 next to F1/F2 — `o.bind("F3", "OBS Rust: save replay buffer (global)", "obs-ws replay save")`
+  — so it fires with any window focused (games never see F3). On a successful save `obs-ws`
+  pops a `notify-send` toast containing the **filename only** (never the full path).
+- **Replay autostart**: `config.example.toml` ships `[replay] auto_start = true`; `obs-rust`
+  appends `--startreplaybuffer` at launch only when the active profile has `RecRB=true` **and**
+  `auto_start` is on (and the user didn't pass the flag). `obs-rust --print` shows the final args.
+  OBS-Studio-Rust accepts `--startreplaybuffer` (confirmed via `--help`); check live with
+  `obs-open` then `obs-ws replay state`.
 - The replay buffer must be enabled in the profile (`RecRB=true`, `RecRBTime`, `RecRBSize`,
   `RecRBPrefix` in **both** `[AdvOut]` and `[SimpleOutput]`) and OBS must be restarted after
   the profile change; `obs-rust apply-profile --preset x264-1080` writes the 60 s / 1024 MB
   defaults while OBS is closed. On a profile with `RecRB=false`, `obs-ws replay start`
   fails — report the requestStatus and enable the profile keys first.
+- **Instant share**: `obs-clip replay-quick [--last 20 --max-mb 8 --copy]` runs the whole
+  pipeline — replay save → trim the last N seconds → size-capped 1080p H.264 MP4
+  (`<stem>-quick.mp4`, bitrate from `((max_mb*8192*0.92)/secs) - 192` kbps) → optional
+  `--copy` (`wl-copy -t text/uri-list`) — and prints the final path in its JSON receipt
+  (`output`/`path`). Thermal-gated like every heavy export.
 - HUD: 1-click **SAVE REPLAY** next to RECORD calls the replay save path; it is disabled
   with a hint (`Replay buffer is off — start it with obs-ws replay start`) unless
   `get_state.replay.outputActive` is true.

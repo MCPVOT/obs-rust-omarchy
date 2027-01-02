@@ -444,8 +444,10 @@ button.compact{padding:3px 7px;font-size:10px;letter-spacing:.06em}
         <div class="lastout" id="lastOut" hidden>
           <span class="k">LAST OUTPUT</span>
           <span class="f" id="lastOutName">—</span>
+          <span class="hint" id="lastOutQa" hidden></span>
           <button id="btnViewSheet" class="primary compact" onclick="viewLastSheet()" title="Preview the contact sheet inside the HUD">VIEW SHEET</button>
           <button id="btnViewChapters" class="compact" onclick="openLastChapters()" title="View chapters.md inside the HUD">VIEW CHAPTERS</button>
+          <button id="btnCopyOutput" class="compact" onclick="copyLastOutput()" title="Copy the output path to the clipboard (wl-copy text/uri-list)">COPY FILE</button>
           <button id="btnOpenOutput" class="compact" onclick="openLastOutput()" title="Open the exported file with xdg-open">OPEN OUTPUT</button>
         </div>
         <div class="clipdrawer chapters-panel" id="chaptersPanel" hidden>
@@ -506,7 +508,7 @@ let stateTimer=null;
 let previewBusy=false;
 let stateBusy=false;
 const lastState={reachable:false,recording:false,paused:false,hasStream:false,diskLow:false,encoder:'',profilePreset:null,dndSupported:true,dndActive:false,stream:{outputActive:false},replay:{outputActive:false},clipProgress:{active:false,op:'',path:'',elapsed_s:0}};
-const lastOut={sheet:'',output:'',label:'',chapters:''};
+const lastOut={sheet:'',output:'',label:'',chapters:'',qa:''};
 let lbPath='';
 const actionLog=[];
 const ACTION_LOG_MAX=5;
@@ -705,6 +707,7 @@ async function act(action,extra={},opts={}){
       toast(cleanDetail(j.error||j.detail, action+' failed'),true);
     }else{
       toast(cleanDetail(j&&j.detail, action+' ok'));
+      if(action==='record') rememberRecordResult(j);
       if(!opts.noLog) logAction(action.replace(/_/g,' '), j, action+' ok');
       setTimeout(refreshState,350);
       if(action==='clip'||action==='record'||action==='replay') setTimeout(refreshClips,1200);
@@ -759,12 +762,16 @@ function openLightboxFile(){
 function renderLastOutput(){
   const bar=document.getElementById('lastOut');
   if(!bar) return;
-  if(!lastOut.output&&!lastOut.sheet&&!lastOut.chapters){ bar.hidden=true; return; }
+  if(!lastOut.output&&!lastOut.sheet&&!lastOut.chapters&&!lastOut.qa){ bar.hidden=true; return; }
   document.getElementById('lastOutName').textContent=lastOut.label||'—';
+  const qaEl=document.getElementById('lastOutQa');
+  if(qaEl){ qaEl.textContent=lastOut.qa||''; qaEl.hidden=!lastOut.qa; }
   setBtn(document.getElementById('btnViewSheet'), !lastOut.sheet,
     'No contact sheet for this output','Preview the contact sheet inside the HUD');
   setBtn(document.getElementById('btnViewChapters'), !lastOut.chapters,
     'No chapters.md for this output','View chapters.md inside the HUD');
+  setBtn(document.getElementById('btnCopyOutput'), !lastOut.output,
+    'No output file yet','Copy the output path to the clipboard (wl-copy text/uri-list)');
   setBtn(document.getElementById('btnOpenOutput'), !lastOut.output,
     'No output file yet','Open the exported file with xdg-open');
   bar.hidden=false;
@@ -808,10 +815,38 @@ function rememberClipOutput(j){
   lastOut.sheet=sheet;
   lastOut.output=output||sheet;
   lastOut.chapters=chapters;
+  lastOut.qa='';
   lastOut.label=basename(lastOut.output||lastOut.sheet||lastOut.chapters);
   renderLastOutput();
   // A bundle/autocut receipt carries chapters_md: show the file inline.
   if(chapters) loadChapters(chapters);
+}
+function recordQaLine(q){
+  if(!q||typeof q!=='object') return '';
+  const parts=[];
+  if(typeof q.duration_ms==='number') parts.push((q.duration_ms/1000).toFixed(1)+'s');
+  if(typeof q.skipped_frames==='number'&&typeof q.total_frames==='number')
+    parts.push(q.skipped_frames+'/'+q.total_frames+' frames skipped');
+  if(typeof q.render_lag_pct==='number') parts.push(q.render_lag_pct.toFixed(2)+'% render lag');
+  if(typeof q.tctl_c==='number') parts.push('Tctl '+q.tctl_c.toFixed(1)+'°C');
+  return parts.join(' · ');
+}
+function rememberRecordResult(j){
+  const d=(j&&j.data)||null;
+  if(!d||typeof d!=='object'||!d.qa) return;
+  const out=typeof d.outputPath==='string'?d.outputPath.trim():'';
+  if(out){
+    lastOut.output=out;
+    lastOut.label=basename(out);
+  }
+  lastOut.sheet='';
+  lastOut.chapters='';
+  lastOut.qa=recordQaLine(d.qa);
+  renderLastOutput();
+}
+function copyLastOutput(){
+  if(!lastOut.output){ toast('No output file yet — run a clip export first',true); return; }
+  act('copy_path',{path:lastOut.output});
 }
 function viewLastSheet(){
   if(!lastOut.sheet){ toast('No contact sheet yet — run SHEET QA or BUNDLE',true); return; }

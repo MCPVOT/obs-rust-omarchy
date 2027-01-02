@@ -95,6 +95,28 @@
   `obs-rust apply-profile --replay-buffer <sec>` overrides `RecRBTime`. HUD adds a 1-click
   **SAVE REPLAY** control next to RECORD (disabled with a hint when the replay buffer is
   off) with node-tested `replaySaveDecision`.
+- **Replay ergonomics + instant share + Take-QA (Wave 23)**: global Hyprland **F3** =
+  `obs-ws replay save` in `hypr/obs.lua` and the live `~/.config/hypr/bindings.lua` (verified
+  with `hyprctl binds -j`: `F3 — OBS Rust: save replay buffer (global)`), with a
+  filename-only `notify-send` toast on save. `[replay] auto_start = true` in
+  `config.example.toml` + parsing; `obs-rust` appends `--startreplaybuffer` (accepted by
+  OBS-Studio-Rust, confirmed via `--help`) only when the active profile has `RecRB=true`
+  and `auto_start` is on — verified live: `obs-rust --print` args
+  `["--startreplaybuffer"]`, launched process carried the flag, `obs-ws replay state` →
+  `{"outputActive":true}`. `obs-clip gif <file> [--fps --width --start --end]` (2-pass
+  palettegen/paletteuse, thermal-gated), `web --max-mb <N>` (bitrate
+  `((N*8192*0.92)/secs) - 192` kbps from ffprobe duration), explicit `--copy`
+  (`wl-copy -t text/uri-list`) and `replay-quick [--last --max-mb --copy]` (replay save →
+  trim last N s → size-capped MP4 → clipboard, prints final path). Verified live:
+  gif 125 922 B (640 px / 10 fps / 0–3 s), `web --max-mb 1` 765 401 B (`video_kbps: 536`),
+  `replay-quick --last 5 --max-mb 2 --copy` 1 577 783 B (`video_kbps: 2822`, clipboard
+  `file:///…/Replay…-quick.mp4`). Post-stop **Take-QA** block
+  `qa: {duration_ms, skipped_frames, total_frames, render_lag_pct, tctl_c}` sampled from
+  `GetRecordStatus` + `GetStats` + thermal right before `StopRecord`, surfaced in the JSON
+  receipt, HUD last-output banner and HUD/`obs-rec` stop toasts — verified live on a 10 s
+  x264-1080 take (`duration_ms: 9449`, `0/793` skipped, `0.0%` render lag, Tctl 41.375 °C;
+  all GetStats fields present). HUD last-output bar adds **COPY FILE** (`copy_path`, confined
+  `wl-copy` text/uri-list, explicit only). Tests: 178 cli / 36 studio-app.
 - **Bar widget state sync on every record surface**: `record_action_with` is the single
   `obs-rec.state` write point for `obs-rec`, `obs-ws start-record`/`stop-record`, the HUD
   `record` toggle and MCP `obs_ctl record` (CLI/MCP/HUD all sync the Omarchy indicator);

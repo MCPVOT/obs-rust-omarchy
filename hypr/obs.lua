@@ -17,3 +17,4 @@ o.window({ class = "^obs-studio-hud$" }, { float = true, center = true, size = {
 -- OBS's own F1/F2 hotkeys only work while the OBS window has focus on Wayland.
 o.bind("F1", "OBS Rust: start recording (global)", "obs-ws start-record")
 o.bind("F2", "OBS Rust: stop recording (global)", "obs-ws stop-record")
+o.bind("F3", "OBS Rust: save replay buffer (global)", "obs-ws replay save")

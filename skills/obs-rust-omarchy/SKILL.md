@@ -39,22 +39,24 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   the second read-only probe: JSON scorecard for `obs-rust setup --dry-run`, the 2-tool MCP
   byte budget, `obs-clip list`, disk space and zero HUD listening sockets.
 - **Local config (untracked):** `~/.config/obs-rust-omarchy/config.toml` (copy from
-  `config.example.toml`; `thermal_guard_c` is enforced by `obs-clip`, optional
-  `whisper_bin`/`whisper_model`). Never commit personal paths, usernames, or private presets.
+  `config.example.toml`; `thermal_guard_c` is enforced by `obs-clip` on heavy ops incl. `gif`
+  and `replay-quick`, `[replay] auto_start = true` = pass `--startreplaybuffer` at launch when
+  the profile has `RecRB=true`, optional `whisper_bin`/`whisper_model`). Never commit personal
+  paths, usernames, or private presets.
 - **Runtime state:** `${XDG_STATE_HOME:-~/.local/state}/obs-rust-omarchy/`
   (`obs-rec.state` — written on every successful record start/stop via `record_action_with`
   from `obs-rec`, `obs-ws`, HUD and MCP; failed starts never write `rec`; `active-chapters.json`
   — live markers, finalized to `<stem>.chapters.json` on stop; `obs-rust.log`;
   `obs-preview.png`).
 - **Rust CLI (`cli/`, 10 binaries, 0 listening ports):**
-  - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `stream` returns the 8-field `GetStreamStatus` JSON state or a short start/stop/toggle receipt; `replay` controls the replay buffer (`state` = `{outputActive}` from `GetReplayBufferStatus`, `save` returns `saved_path`); `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
-  - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions` — `thermal_guard_c` gate on heavy VAAPI ops)
-  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland, `--demo` DND, writes `obs-rec.state` and finalizes the chapter sidecar), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440] [--replay-buffer <sec>]` (`--preset` defaults to `x264-1080`, the safe gameplay default on Strix Halo; `vaapi-hevc` = no-game iGPU path; `x264-1440` = desktop/demo 1440p capture on a quiet machine (OutputCX/CY 2560×1440 = base, no rescale, no replay buffer); `--replay-buffer` sets `RecRBTime`, default 60 for `x264-1080`)), `obs-leaderboard`.
+  - `obs-ws` (`info|list|settings|props|toggle-record|start-record|stop-record|chapter|pause|stream [start|stop|toggle|state]|replay [start|stop|toggle|save|state|last]|scene|mute [input] [--on|--off]|req|doctor|selftest|repair|preview|mcp` — `mute` lists audio inputs/mute states or toggles one; `stream` returns the 8-field `GetStreamStatus` JSON state or a short start/stop/toggle receipt; `replay` controls the replay buffer (`state` = `{outputActive}` from `GetReplayBufferStatus`, `save` returns `saved_path` and raises a filename-only `notify-send` toast, `last` = last saved path); `stop-record` receipts carry a post-stop Take-QA `qa: {duration_ms, skipped_frames, total_frames, render_lag_pct, tctl_c}` block; `doctor` is read-only; `repair` restarts a stale portal, fits canvas, opens the picker, and reconnects stale portals even offline)
+  - `obs-size` (`small|medium|large|full|+|-`), `obs-clip` (`list|probe|remux|web|gif|vertical|blur|sheet|autocut|trim|bundle|captions|replay-quick` — `thermal_guard_c` gate on heavy ops incl. `gif`/`replay-quick`; `web --max-mb N` = size-capped VAAPI bitrate `((N*8192*0.92)/secs) - 192` kbps from ffprobe duration; `gif` = 2-pass palettegen/paletteuse `[--fps 15 --width 960 --start S --end E]`; `--copy` on gif/web/replay-quick = explicit `wl-copy -t text/uri-list` of the output path; `replay-quick [--last 20 --max-mb 8 --copy]` = replay save → trim last N s → size-capped MP4 → clipboard, prints the final path)
+  - `obs-rec` (`SUPER+ALT+O` toggle; global Hyprland binds **F1** = `obs-ws start-record`, **F2** = `obs-ws stop-record`, **F3** = `obs-ws replay save` fire with any window focused — OBS's own F1/F2 hotkeys only work while OBS is focused on Wayland; F3 shows a filename-only toast; `--demo` DND, writes `obs-rec.state`, finalizes the chapter sidecar, stop toast appends the Take-QA summary), `obs-open` (`SUPER+ALT+K`), `obs-close` (`SUPER+ALT+SHIFT+O`), `obs-move` (`SUPER+ALT+M`), `obs-zoom +|-|0|--get` (`SUPER+ALT+=/-/0`; live theme override — upserts `--font_base_value` in `@OBSThemeVars` of the active theme, needs `[Appearance] AutoReload=true`, instant and works while recording; `--restart` falls back to `FontScale` + OBS restart), `obs-rust` (launcher + `setup [--dry-run]` for config.toml/obs.slice/portal drop-in/HUD desktop entry + `user.ini [Appearance] AutoReload=true` + `apply-profile [--dry-run] [--preset vaapi-hevc|vaapi-h264|nvenc|x264-1080|x264-1440] [--replay-buffer <sec>]` (`--preset` defaults to `x264-1080`, the safe gameplay default on Strix Halo; `vaapi-hevc` = no-game iGPU path; `x264-1440` = desktop/demo 1440p capture on a quiet machine (OutputCX/CY 2560×1440 = base, no rescale, no replay buffer); `--replay-buffer` sets `RecRBTime`, default 60 for `x264-1080`; launch appends `--startreplaybuffer` when the profile has `RecRB=true` and `[replay] auto_start` is on, `--print` shows the args)), `obs-leaderboard`.
 - **Native Tauri v2 Studio HUD (`studio-app/` → `obs-studio-hud`):** zero-Node, zero-server,
   zero-port desktop app using direct in-process Rust IPC (`get_state`, `get_preview_data_url`,
   `get_image_data_url({path})`, `get_chapters_md({path})`, `get_clips`, `run_action`;
   `run_action` covers record/pause/replay/scene/chapter/mute/repair/props/open/close/move/size/zoom/
-  clip/open_path/apply_profile/open_folder). Features: live preview S/M/L/WIDE, Audio Mixer
+  clip/open_path/copy_path/apply_profile/open_folder). Features: live preview S/M/L/WIDE, Audio Mixer
   mute buttons, Disk chip + low-disk REC guard, Profile/Encoder badge + `profile_preset`
   telemetry + 1-click **FIX ENCODER** (only enabled while OBS is closed; missing/none
   encoder → default preset (`x264-1080`), `obs_x264` → `x264-1080` only when the profile does not match),
@@ -63,7 +65,10 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   inline TRIM/BLUR drawers, Contact-Sheet QA lightbox (`VIEW SHEET` / `OPEN FILE` / `× CLOSE`,
   `Esc`), last-output bar with **VIEW CHAPTERS** (inline monospace `<pre>` from
   `get_chapters_md`, confined `.md` in `videos_dir`, ≤ 256 KiB, `textContent` only,
-  auto-opened when a receipt carries `chapters_md`) and `OPEN OUTPUT` (`open_path`), clip-row
+  auto-opened when a receipt carries `chapters_md`), **COPY FILE** (`copy_path` — confined
+  `wl-copy -t text/uri-list`, explicit only, enabled when an output path exists), **OPEN OUTPUT**
+  (`open_path`) and the post-stop **Take-QA** summary (`duration_ms · skipped/total · render
+  lag · Tctl`) after a record stop, clip-row
   `clipping… OP · Ns` busy/progress state for long bundles (elapsed ticker + `clip_progress`
   from `get_state`), Demo DND checkbox (disabled when `dnd_supported` is false), offline
   repair, live OBS text-scale zoom while recording (theme override, no guard/restart),
@@ -120,6 +125,11 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
 - **Post-production bundle:** `obs-clip bundle <clip.mkv>` → 1080p `-web.mp4`,
   `-sheet.png` contact sheet, rebased `-chapters.md`, `--vertical` for 9:16; add
   `obs-clip captions <clip.mkv> [--burn]` for subtitles; verify with `obs-clip probe`.
+- **Instant share:** `obs-clip gif <clip.mkv> --fps 15 --width 960 --start S --end E`
+  (2-pass palettegen/paletteuse → `<stem>.gif`), `obs-clip web <clip.mkv> --max-mb 8`
+  (size-capped 1080p H.264 bitrate from ffprobe duration), `obs-clip replay-quick
+  [--last 20 --max-mb 8 --copy]` (replay save → trim → size-capped MP4 → clipboard, prints
+  the final path); add `--copy` to any of them for explicit `wl-copy -t text/uri-list`.
 - **Apply-profile repair:** when `doctor` shows the wrong profile dir/encoder or clips land
   in `~`: close OBS (`obs-close`) → `obs-rust apply-profile --preset x264-1080 --dry-run`
   (or `vaapi-hevc` / `x264-1440`; a matching profile is a semantic no-op) → run for real → confirm
@@ -227,6 +237,22 @@ capped systemd slice, Omarchy bar widget (`MCPVOT/omarchy-obs-rust`), Hermes plu
   buffer is off (`get_state.replay.outputActive` is false). Matching a
   `x264-1080` profile now requires those replay keys, so an old `RecRB=false` profile is
   rewritten by `obs-rust apply-profile --preset x264-1080` (OBS closed).
+- **Replay ergonomics:** global **F3** in `hypr/obs.lua` + live `~/.config/hypr/bindings.lua` =
+  `obs-ws replay save` (fires with any window focused; `notify-send` toast body is the filename
+  only). `[replay] auto_start = true` in `config.toml` makes `obs-rust` launch OBS with
+  `--startreplaybuffer` when the active profile has `RecRB=true` (OBS-Studio-Rust accepts the
+  flag; `obs-rust --print` shows it; `obs-ws replay state` confirms `outputActive`). `SaveReplayBuffer`
+  is async: `replay_action_with` polls `GetLastReplayBufferReplay` up to 8×150 ms when
+  `saved_path` is initially missing.
+- **`wl-copy` + pipes deadlock:** `wl-copy -t text/uri-list` forks a clipboard-serving child
+  that inherits open pipes, so `wait_with_output()` with piped stderr never returns. Keep
+  stdout/stderr null and `wait()` only the parent (`copy_to_clipboard` in the lib); `--copy` is
+  explicit only, and the HUD COPY FILE button uses the same confined helper (`copy_path`).
+- **Post-stop Take-QA:** `record_action_with(..., "stop")` samples `GetRecordStatus` +
+  `GetStats` + `tctl_c()` right before `StopRecord` and adds `qa: {duration_ms,
+  skipped_frames, total_frames, render_lag_pct, tctl_c}` (missing fields `null`;
+  `render_lag_pct = renderSkippedFrames/renderTotalFrames*100`). Shown in the HUD
+  last-output banner and the HUD/`obs-rec` stop toasts (`qa_summary`).
 - **Disk low guard:** `disk_low` surfaces in `doctor`/`selftest`, the HUD header chip turns
   red, and the HUD warns/blocks REC when `disk_low` is true — free space before a long take.
 - **`obs-rec.state` sync:** every record surface writes it through `record_action_with`

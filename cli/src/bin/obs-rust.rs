@@ -561,10 +561,19 @@ fn main() {
         return;
     }
     let print_only = raw.iter().any(|a| a == "--print" || a == "--dry-run");
-    let passthrough: Vec<String> = raw
+    let mut passthrough: Vec<String> = raw
         .into_iter()
         .filter(|a| a != "--print" && a != "--dry-run" && a != "--")
         .collect();
+    // Replay autostart: only when the active profile has RecRB=true AND
+    // [replay] auto_start is on (config.toml), and the user didn't pass it.
+    if obs_rust_cli::should_start_replay_buffer(
+        obs_rust_cli::profile_replay_buffer_enabled(),
+        obs_rust_cli::config_get("auto_start").as_deref(),
+        &passthrough,
+    ) {
+        passthrough.push("--startreplaybuffer".to_string());
+    }
 
     let app = match resolve_appimage() {
         Ok(a) => a,

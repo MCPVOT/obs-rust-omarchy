@@ -425,6 +425,11 @@ fn run(ws: &mut Ws, cmd: &str, args: &[String]) -> Result<i32, String> {
                 Ok(v) => {
                     println!("{}", pretty(&v));
                     if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        if mode.trim().eq_ignore_ascii_case("save") {
+                            obs_rust_cli::notify_replay_saved(
+                                v.get("saved_path").and_then(|x| x.as_str()),
+                            );
+                        }
                         Ok(0)
                     } else {
                         failed("replay", &v);

@@ -26,11 +26,11 @@
 use obs_rust_cli::confine_to_videos_dir_in;
 use obs_rust_cli::{
     apply_profile, attach_status_telemetry, audio_inputs, base64, base64_encode,
-    chapter_action_with, clip_action_args, confine_to_videos_dir, current_scene_name,
-    demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported, find_scene_source,
-    grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req, open_capture_properties,
-    open_videos_folder, parse_max_minutes, parse_replay_mode, portal_status,
-    profile_encoder_telemetry, profile_preset_telemetry, record_action_with_force,
+    chapter_action_with, clip_action_args, confine_to_videos_dir, copy_to_clipboard,
+    current_scene_name, demo_dnd_apply, demo_dnd_enabled, disk_free_gb, dnd_is_on, dnd_supported,
+    find_scene_source, grab_preview_png, is_transport_error, list_clips, mako_dnd, obs_req,
+    open_capture_properties, open_videos_folder, parse_max_minutes, parse_replay_mode,
+    portal_status, profile_encoder_telemetry, profile_preset_telemetry, record_action_with_force,
     record_dir_ok_in, record_output_dir, remaining_auto_stop_s, repair_offline_message,
     repair_portal, repair_session_with_portal, replay_action_with, resize_obs_window, run_sibling,
     scene_action_with, scene_sources, set_source_enabled, spawn_detached, state_snapshot_offline,
@@ -49,9 +49,10 @@ const ENV_CACHE_TTL: Duration = Duration::from_secs(5);
 const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// Image lightbox: hard cap on the file size (12 MiB).
 const IMAGE_MAX_BYTES: u64 = 12 * 1024 * 1024;
-/// Files the HUD may hand to `xdg-open` via the `open_path` action.
-const OPEN_PATH_EXTS: [&str; 11] = [
-    "mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg", "webp", "md", "srt", "json",
+/// Files the HUD may hand to `xdg-open` via the `open_path` action, or copy to
+/// the clipboard via `copy_path`.
+const OPEN_PATH_EXTS: [&str; 12] = [
+    "mp4", "mkv", "mov", "webm", "gif", "png", "jpg", "jpeg", "webp", "md", "srt", "json",
 ];
 /// Primary artifact paths carried in `data` after a successful `clip` action.
 const CLIP_OUTPUT_KEYS: [&str; 4] = ["output", "sheet_png", "web_mp4", "chapters_md"];
@@ -708,6 +709,25 @@ fn open_path_action(path: &str) -> Result<Value, String> {
     open_canonical(&canon, "xdg-open")
 }
 
+/// `copy_path` action: confine `path` to the videos dir and copy its `file://`
+/// URI to the Wayland clipboard as `text/uri-list` (explicit only).
+fn copy_path_action(path: &str) -> Result<Value, String> {
+    let canon = confine_to_videos_dir(path, &OPEN_PATH_EXTS)?;
+    copy_to_clipboard(&canon)?;
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    Ok(json!({
+        "ok": true,
+        "action": "copy_path",
+        "path": canon.display().to_string(),
+        "name": name,
+        "detail": format!("Copied {name} to clipboard"),
+    }))
+}
+
 /// Test seam: the same guard with an injectable videos-dir root and opener
 /// command so the action can be unit-tested without touching the desktop.
 /// Passing `"xdg-open"` exercises the real discovery path.
@@ -748,6 +768,16 @@ fn apply_profile_detail(v: &Value) -> String {
 fn record_detail(mode: &str, v: &Value) -> String {
     if let Some(d) = explicit_detail(v) {
         return d;
+    }
+    let is_stop =
+        mode.trim() == "stop" || v.get("action").and_then(|x| x.as_str()) == Some("StopRecord");
+    if is_stop {
+        if let Some(q) = v.get("qa") {
+            let line = obs_rust_cli::qa_summary(q);
+            if !line.is_empty() {
+                return format!("Recording stopped · {line}");
+            }
+        }
     }
     match mode.trim() {
         "start" => "Recording started".into(),
@@ -1306,6 +1336,17 @@ fn dispatch_action(state: &AppState, v: &Value) -> ActionOutcome {
             },
             None => ActionOutcome::BadRequest("open_path requires a non-empty `path`".into()),
         },
+        "copy_path" => match s("path").filter(|p| !p.trim().is_empty()) {
+            Some(path) => match copy_path_action(path.trim()) {
+                Ok(val) => {
+                    let detail =
+                        explicit_detail(&val).unwrap_or_else(|| "Copied to clipboard".into());
+                    ActionOutcome::ok_data(detail, val)
+                }
+                Err(e) => ActionOutcome::BadRequest(e),
+            },
+            None => ActionOutcome::BadRequest("copy_path requires a non-empty `path`".into()),
+        },
         "apply_profile" => {
             let preset = s("preset").unwrap_or_default();
             let dry_run = parse_bool_flag(v, "dry_run");
@@ -1672,6 +1713,42 @@ mod tests {
         assert!(!needs_dmabuf_workaround(Some(""), None));
         assert!(!needs_dmabuf_workaround(Some("wayland-1"), Some("1")));
         assert!(!needs_dmabuf_workaround(Some("wayland-1"), Some("0")));
+    }
+
+    #[test]
+    fn record_stop_detail_includes_take_qa_and_gif_is_copyable() {
+        let stop = json!({
+            "ok": true,
+            "action": "StopRecord",
+            "qa": {
+                "duration_ms": 10_250,
+                "skipped_frames": 0,
+                "total_frames": 615,
+                "render_lag_pct": 0.0,
+                "tctl_c": 48.6
+            }
+        });
+        let want =
+            "Recording stopped · 10.2s · 0/615 frames skipped · 0.00% render lag · Tctl 48.6°C";
+        assert_eq!(record_detail("toggle", &stop), want);
+        assert_eq!(record_detail("stop", &stop), want);
+        // Start receipts never grow a QA suffix.
+        assert_eq!(
+            record_detail("start", &json!({"ok": true, "action": "StartRecord"})),
+            "Recording started"
+        );
+        // Explicit detail still wins.
+        assert_eq!(
+            record_detail("stop", &json!({"action": "StopRecord", "detail": "Custom"})),
+            "Custom"
+        );
+        // Stop without a qa block falls back to the plain string.
+        assert_eq!(
+            record_detail("toggle", &json!({"ok": true, "action": "StopRecord"})),
+            "Recording toggled"
+        );
+        // GIF outputs are allowed on the last-output bar (open/copy).
+        assert!(OPEN_PATH_EXTS.contains(&"gif"));
     }
 
     #[test]

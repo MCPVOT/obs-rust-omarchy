@@ -110,8 +110,10 @@ fn toast(title: &str, body: &str, icon: &str) {
         .status();
 }
 
-/// Toggle recording; returns `(started, detail, chapters_file)`.
-fn toggle(force: bool) -> Result<(bool, String, Option<String>), String> {
+/// Toggle recording; returns `(started, detail, chapters_file, qa)`.
+fn toggle(
+    force: bool,
+) -> Result<(bool, String, Option<String>, Option<serde_json::Value>), String> {
     let r = record_action_force("toggle", force)?;
     let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let action = r
@@ -133,7 +135,8 @@ fn toggle(force: bool) -> Result<(bool, String, Option<String>), String> {
         .get("chapters_file")
         .and_then(|v| v.as_str())
         .map(String::from);
-    Ok((started, detail, chapters))
+    let qa = r.get("qa").cloned();
+    Ok((started, detail, chapters, qa))
 }
 
 /// Spawn a detached copy of this binary in `--timer <secs>` mode (own process
@@ -192,7 +195,7 @@ fn main() {
     }
     let dnd = demo_dnd_enabled(parsed.demo);
     match toggle(parsed.force) {
-        Ok((started, detail, chapters)) => {
+        Ok((started, detail, chapters, qa)) => {
             let act = if started { "StartRecord" } else { "StopRecord" };
             if let Some(add) = demo_dnd_apply(dnd, act) {
                 mako_dnd(add);
@@ -214,6 +217,14 @@ fn main() {
             };
             if let Some(c) = chapters {
                 out.push_str(&format!(" chapters={c}"));
+            }
+            if !started {
+                if let Some(q) = qa.as_ref() {
+                    let line = obs_rust_cli::qa_summary(q);
+                    if !line.is_empty() {
+                        out.push_str(&format!(" · {line}"));
+                    }
+                }
             }
             if started {
                 if let Some(m) = parsed.max_minutes {

@@ -107,6 +107,7 @@ obs-open && obs-ws doctor
 | SUPER+ALT+SHIFT+O | close OBS cleanly (`obs-close`) |
 | SUPER+ALT+= / - / 0 | bigger / smaller / reset UI text (`obs-zoom` — live theme override: instant, works while recording; `--restart` falls back to FontScale + OBS restart) |
 | **F1 / F2** | **global start / stop recording** — Hyprland binds (`obs-ws start-record` / `obs-ws stop-record`); they fire with **any** window focused (fullscreen games included) and the game never sees F1/F2 |
+| **F3** | **global replay save** — Hyprland bind (`obs-ws replay save`), saves the replay buffer and pops a filename-only toast; works with any window focused |
 | SUPER + drag | move (left) / resize (right) the floating window |
 
 Studio HUD keyboard shortcuts (when not typing in an input): `R` record, `P` pause,
@@ -135,7 +136,11 @@ contact-sheet lightbox.
 
 `IDLE → RECORDING` (F1, `obs-rec`, the Omarchy bar dot or the HUD) → `PAUSED` (`P` /
 `obs-ws pause`, tuned profile only) → `chapter <label>` appends to `active-chapters.json` →
-`F2` stops into `<stem>.chapters.json` and `state=idle`. `obs-rec.state` is written only on
+`F2` stops into `<stem>.chapters.json` and `state=idle`. Every successful StopRecord receipt
+carries a post-stop Take-QA `qa` block (`duration_ms`, `skipped_frames`, `total_frames`,
+`render_lag_pct`, `tctl_c`) sampled from `GetRecordStatus` + `GetStats` + thermal right before
+stopping — shown in the HUD last-output banner, the HUD stop toast and the `obs-rec` stop toast.
+`obs-rec.state` is written only on
 `ok:true` (`record_action_with` is the single write point shared by CLI, MCP and HUD), which is
 what the bar widget and `obs-ws selftest` read back. Guards: `disk_low` under 10 GiB refuses
 `StartRecord` unless forced, `demo-dnd.active` never clobbers user DND, `thermal_guard_c` gates
@@ -206,7 +211,9 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
     active OBS profile with `*.bak-<ts>` backups (refuses while OBS is running; `--dry-run`
     reports `obs_running` without failing; `--preset` defaults to `x264-1080`, `vaapi-hevc`
     is the no-game iGPU path, `x264-1440` is the desktop/demo 1440p path; `--replay-buffer
-    <sec>` overrides the replay lookback — default 60 s with the `x264-1080` preset)
+    <sec>` overrides the replay lookback — default 60 s with the `x264-1080` preset).
+    At launch it appends `--startreplaybuffer` when the active profile has `RecRB=true` and
+    `[replay] auto_start = true` (default in `config.example.toml`; `--print` shows the args)
   - `obs-ws` — WebSocket v5 client: `info|list|settings [input]|props [input]|toggle-record|`
     `start-record|stop-record|chapter <label>|pause|stream [start|stop|toggle|state]|`
     `replay [start|stop|toggle|save|state|last]|scene [name]|mute [input] [--on|--off]|`
@@ -227,10 +234,15 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
     `--get` reads the theme override first, then `FontScale` (default 10); `--restart` (or
     missing AutoReload / theme file) falls back to the legacy `FontScale` + OBS restart path.
     The `FontScale` slider only affects themes that use `obsFontScale`.
-  - `obs-clip` — `list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions`:
-    VAAPI GPU encoding with a `thermal_guard_c` ceiling check (heavy transcodes refuse
-    within 2 °C), automatic RETAKE removal, one-command `bundle` with rebased `chapters.md`,
-    hardware-agnostic local whisper.cpp captions
+  - `obs-clip` — `list|probe|remux|web|gif|vertical|blur|sheet|autocut|trim|bundle|captions|replay-quick`:
+    VAAPI GPU encoding with a `thermal_guard_c` ceiling check (heavy transcodes incl. `gif` and
+    `replay-quick` refuse within 2 °C), automatic RETAKE removal, one-command `bundle` with
+    rebased `chapters.md`, hardware-agnostic local whisper.cpp captions, instant share exports:
+    `gif <file> [--fps 15 --width 960 --start S --end E]` (2-pass palettegen/paletteuse),
+    `web <file> --max-mb <N>` (size-capped bitrate `((N*8192*0.92)/secs) - 192` kbps from
+    ffprobe duration), `--copy` (explicit `wl-copy -t text/uri-list` of the output path), and
+    `replay-quick [--last 20 --max-mb 8 --copy]` (replay save → trim last N s → size-capped
+    MP4 → clipboard, prints the final path)
   - `obs-rec` (`--demo` / `[demo] dnd_on_record` makoctl DND, writes
     `<state_dir>/obs-rec.state`, finalizes `<stem>.chapters.json` from the live
     `active-chapters.json` sidecar on stop), `obs-open`, `obs-close`, `obs-move`, `obs-zoom`,
@@ -248,7 +260,9 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
   inline **TRIM** and **BLUR** drawers, a **Contact-Sheet QA lightbox** (`VIEW SHEET` /
   `OPEN FILE` / `× CLOSE`, `Esc`), a last-output bar with **VIEW CHAPTERS** (inline monospace
   `chapters.md` panel via the confined `get_chapters_md` IPC command, `textContent` only,
-  auto-opened on bundle/autocut receipts) and **OPEN OUTPUT** (`open_path`), clip rows that
+  auto-opened on bundle/autocut receipts), **COPY FILE** (`copy_path` — confined `wl-copy -t
+  text/uri-list`, explicit only), **OPEN OUTPUT** (`open_path`) and the post-stop **Take-QA**
+  summary (`duration_ms · skipped/total · render lag · Tctl`) after a record stop, clip rows that
   show `clipping… OP · Ns` busy/progress feedback during long bundles (elapsed ticker plus
   `get_state.clip_progress` for MCP-started clips), 1-click **SAVE REPLAY** next to RECORD
   (calls the replay save path; disabled with a clear hint when the replay buffer is off),
@@ -260,7 +274,8 @@ already matches). Start with **F1** (or the HUD `R` / `obs-rec`) → label secti
   `webkit2gtk-4.1` is installed; Wayland AMD DMABUF guard built in).
 - `config.example.toml` — local `~/.config/obs-rust-omarchy/config.toml` template so personal
   monitors, capture sources, whisper paths, thermal caps and presets never touch git.
-  `thermal_guard_c` is enforced by `obs-clip` before heavy VAAPI encodes.
+  `thermal_guard_c` is enforced by `obs-clip` before heavy VAAPI encodes; `[replay] auto_start =
+  true` makes `obs-rust` launch OBS with `--startreplaybuffer` when the profile has `RecRB=true`.
 - `hermes-plugin/` — thin Hermes shim v0.3.0: `obs_rust_status`, `obs_rust_record`,
   `obs_rust_sources`, `obs_rust_studio`, `obs_rust_window` (incl. `hud`), `obs_rust_clip`.
 - `omarchy-plugin/mcpvot.obs-rust/` — Omarchy bar widget (`○ OBS` / `● REC`: left record,

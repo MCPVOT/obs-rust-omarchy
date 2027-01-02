@@ -1,25 +1,32 @@
 //! obs-clip — VAAPI post-production helper for OBS-Studio-Rust recordings.
-//! Usage: obs-clip list | probe <file> | remux <file> | web <file> [--res 1080] |
+//! Usage: obs-clip list | probe <file> | remux <file> | web <file> [--res 1080] [--max-mb N] [--copy] |
+//!        gif <file> [--fps 15] [--width 960] [--start S] [--end E] [--copy] |
 //!        vertical <file> | blur <file> <x:y:w:h> | sheet <file> |
 //!        autocut <file> [--web] | trim <file> <start> <end> [--web] |
-//!        bundle <file> [--vertical] | captions <file> [--burn] [--model <path>]
+//!        bundle <file> [--vertical] | captions <file> [--burn] [--model <path>] |
+//!        replay-quick [--last 20] [--max-mb 8] [--copy]
 //!
 //! Heavy VAAPI transcodes refuse to start when the CPU package temperature is
 //! within 2 °C of `thermal_guard_c` (config.toml, default 87 °C).
 use obs_rust_cli::{
-    config_get, declared_model, discover_whisper_bin, env_nonempty, expand_tilde, list_clips,
-    load_chapters_sidecar, path_dirs_from, tctl_c, videos_dir,
+    config_get, copy_to_clipboard, declared_model, discover_whisper_bin, env_nonempty,
+    expand_tilde, list_clips, load_chapters_sidecar, path_dirs_from, replay_action_with, tctl_c,
+    videos_dir, Ws,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str =
-    "usage: obs-clip <list|probe|remux|web|vertical|blur|sheet|autocut|trim|bundle|captions> ...\n\
+    "usage: obs-clip <list|probe|remux|web|gif|vertical|blur|sheet|autocut|trim|bundle|captions|replay-quick> ...\n\
   list                        JSON listing of clips in videos_dir (newest first)\n\
   probe <file>                ffprobe JSON (-show_format -show_streams)\n\
   remux <file>                lossless -c copy -> <stem>.mp4 (faststart)\n\
-  web <file> [--res 1080]     h264_vaapi 1080p (720|1080|1440|2160) -> <stem>-web.mp4\n\
+  web <file> [--res 1080] [--max-mb N] [--copy]\n\
+                              h264_vaapi 1080p (720|1080|1440|2160) -> <stem>-web.mp4\n\
+                              --max-mb N: size-capped bitrate from ffprobe duration\n\
+  gif <file> [--fps 15] [--width 960] [--start S] [--end E] [--copy]\n\
+                              2-pass palettegen/paletteuse GIF -> <stem>.gif\n\
   vertical <file>             9:16 center crop, h264_vaapi 1080x1920 -> <stem>-vertical.mp4\n\
   blur <file> <x:y:w:h>       boxblur=16:2 overlay + h264_vaapi -> <stem>-redacted.mp4\n\
   sheet <file>                contact sheet fps=1/10,scale=480:-1,tile=4x3 -> <stem>-sheet.png\n\
@@ -34,9 +41,23 @@ const USAGE: &str =
                               <stem>-web.mp4 + <stem>-sheet.png + rebased <stem>-chapters.md\n\
                               (--vertical also -> <stem>-vertical.mp4); prints JSON manifest\n\
   captions <file> [--burn] [--model <path>]\n\
-                              whisper.cpp -> <stem>.srt; --burn also -> <stem>-captioned.mp4";
+                              whisper.cpp -> <stem>.srt; --burn also -> <stem>-captioned.mp4\n\
+  replay-quick [--last 20] [--max-mb 8] [--copy]\n\
+                              replay save -> trim last N s -> size-capped MP4 -> path\n\
+  --copy (web/gif/replay-quick): explicit wl-copy -t text/uri-list of the output path";
 
 const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+/// Audio bitrate budget used by `--max-mb` size-cap math (AAC 192 kbps).
+const AUDIO_KBPS: u32 = 192;
+
+const GIF_HELP: &str =
+    "usage: obs-clip gif <file> [--fps 15] [--width 960] [--start S] [--end E] [--copy]\n\
+  two-pass palettegen/paletteuse GIF -> <stem>.gif (thermal_guard_c checked)\n\
+  --copy: also copy the output file:// URI to the clipboard (wl-copy -t text/uri-list)";
+
+const REPLAY_QUICK_HELP: &str = "usage: obs-clip replay-quick [--last 20] [--max-mb 8] [--copy]\n\
+  replay save -> trim last N s -> size-capped 1080p H.264 MP4 -> prints the final path\n\
+  --copy: also copy the output file:// URI to the clipboard (wl-copy -t text/uri-list)";
 
 fn fail_json(op: &str, msg: &str) -> i32 {
     println!("{}", json!({"ok": false, "op": op, "error": msg}));
@@ -153,9 +174,49 @@ fn web_dims(res: u32) -> Result<(u32, u32), String> {
     }
 }
 
-fn parse_web_args(args: &[String]) -> Result<(String, u32), String> {
+fn parse_max_mb_value(raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --max-mb value {raw:?}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("--max-mb must be a positive number (got {raw:?})"));
+    }
+    Ok(v)
+}
+
+/// Target video bitrate (kbps) for a total size cap:
+/// `((max_mb * 8192 * 0.92) / duration_s) - audio_kbps`.
+fn max_mb_video_kbps(max_mb: f64, duration_s: f64, audio_kbps: u32) -> Result<u32, String> {
+    if !max_mb.is_finite() || max_mb <= 0.0 {
+        return Err(format!("--max-mb must be a positive number (got {max_mb})"));
+    }
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return Err("clip duration unknown (ffprobe returned <= 0 s)".to_string());
+    }
+    let total_kbps = max_mb * 8192.0 * 0.92 / duration_s;
+    let video_kbps = total_kbps - audio_kbps as f64;
+    if video_kbps < 1.0 {
+        return Err(format!(
+            "--max-mb {max_mb} too small for {duration_s:.1}s (target video bitrate {video_kbps:.0} kbps <= 0)"
+        ));
+    }
+    Ok(video_kbps.floor() as u32)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WebArgs {
+    file: String,
+    res: u32,
+    max_mb: Option<f64>,
+    copy: bool,
+}
+
+fn parse_web_args(args: &[String]) -> Result<WebArgs, String> {
     let mut file: Option<String> = None;
     let mut res: u32 = 1080;
+    let mut max_mb: Option<f64> = None;
+    let mut copy = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].trim();
@@ -172,6 +233,18 @@ fn parse_web_args(args: &[String]) -> Result<(String, u32), String> {
                 .parse::<u32>()
                 .map_err(|_| format!("invalid --res value {v:?}"))?;
             i += 1;
+        } else if a == "--max-mb" {
+            let v = args.get(i + 1).ok_or("--max-mb requires a value")?;
+            max_mb = Some(parse_max_mb_value(v)?);
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--max-mb=") {
+            max_mb = Some(parse_max_mb_value(v)?);
+            i += 1;
+        } else if a == "--copy" {
+            copy = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown option {a:?}"));
         } else if file.is_none() {
             file = Some(a.to_string());
             i += 1;
@@ -180,7 +253,202 @@ fn parse_web_args(args: &[String]) -> Result<(String, u32), String> {
         }
     }
     let file = file.ok_or("missing clip path")?;
-    Ok((file, res))
+    Ok(WebArgs {
+        file,
+        res,
+        max_mb,
+        copy,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GifArgs {
+    file: String,
+    fps: u32,
+    width: u32,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    copy: bool,
+}
+
+impl GifArgs {
+    fn start_ms_or_zero(&self) -> u64 {
+        self.start_ms.unwrap_or(0)
+    }
+    fn duration_ms(&self) -> Option<u64> {
+        match (self.start_ms, self.end_ms) {
+            (Some(s), Some(e)) => Some(e - s),
+            (None, Some(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+fn parse_bounded_u32(flag: &str, raw: &str, min: u32, max: u32) -> Result<u32, String> {
+    let v: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {flag} value {raw:?}"))?;
+    if v < min || v > max {
+        return Err(format!("{flag} must be between {min} and {max} (got {v})"));
+    }
+    Ok(v)
+}
+
+fn parse_gif_args(args: &[String]) -> Result<GifArgs, String> {
+    let mut file: Option<String> = None;
+    let mut fps: u32 = 15;
+    let mut width: u32 = 960;
+    let mut start_raw: Option<String> = None;
+    let mut end_raw: Option<String> = None;
+    let mut copy = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        match a {
+            "--copy" => {
+                copy = true;
+                i += 1;
+            }
+            "--fps" | "--width" | "--start" | "--end" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{a} requires a value"))?
+                    .trim()
+                    .to_string();
+                match a {
+                    "--fps" => fps = parse_bounded_u32("--fps", &v, 1, 60)?,
+                    "--width" => width = parse_bounded_u32("--width", &v, 16, 3840)?,
+                    "--start" => start_raw = Some(v),
+                    _ => end_raw = Some(v),
+                }
+                i += 2;
+            }
+            other if other.starts_with("--fps=") => {
+                fps = parse_bounded_u32("--fps", &other[6..], 1, 60)?;
+                i += 1;
+            }
+            other if other.starts_with("--width=") => {
+                width = parse_bounded_u32("--width", &other[8..], 16, 3840)?;
+                i += 1;
+            }
+            other if other.starts_with("--start=") => {
+                start_raw = Some(other[8..].trim().to_string());
+                i += 1;
+            }
+            other if other.starts_with("--end=") => {
+                end_raw = Some(other[6..].trim().to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option {other:?}"));
+            }
+            other if file.is_none() => {
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+    }
+    let file = file.ok_or("missing clip path")?;
+    let start_ms = start_raw.as_deref().map(parse_timestamp_ms).transpose()?;
+    let end_ms = end_raw.as_deref().map(parse_timestamp_ms).transpose()?;
+    if let (Some(s), Some(e)) = (start_ms, end_ms) {
+        if s >= e {
+            return Err(format!(
+                "invalid range: --start ({s} ms) must be before --end ({e} ms)"
+            ));
+        }
+    }
+    Ok(GifArgs {
+        file,
+        fps,
+        width,
+        start_ms,
+        end_ms,
+        copy,
+    })
+}
+
+fn gif_scale_filter(fps: u32, width: u32) -> String {
+    format!("fps={fps},scale={width}:-1:flags=lanczos")
+}
+
+fn gif_palette_filter(fps: u32, width: u32) -> String {
+    format!(
+        "{},palettegen=stats_mode=diff",
+        gif_scale_filter(fps, width)
+    )
+}
+
+fn gif_paletteuse_filter(fps: u32, width: u32) -> String {
+    format!(
+        "[0:v]{}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3",
+        gif_scale_filter(fps, width)
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ReplayQuickArgs {
+    last_s: f64,
+    max_mb: f64,
+    copy: bool,
+}
+
+fn parse_replay_quick_args(args: &[String]) -> Result<ReplayQuickArgs, String> {
+    let parse_pos = |flag: &str, raw: &str| -> Result<f64, String> {
+        let v: f64 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid {flag} value {raw:?}"))?;
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("{flag} must be a positive number (got {raw:?})"));
+        }
+        Ok(v)
+    };
+    let mut last_s: f64 = 20.0;
+    let mut max_mb: f64 = 8.0;
+    let mut copy = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        match a {
+            "--copy" => {
+                copy = true;
+                i += 1;
+            }
+            "--last" | "--max-mb" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{a} requires a value"))?
+                    .trim()
+                    .to_string();
+                if a == "--last" {
+                    last_s = parse_pos("--last", &v)?;
+                } else {
+                    max_mb = parse_pos("--max-mb", &v)?;
+                }
+                i += 2;
+            }
+            other if other.starts_with("--last=") => {
+                last_s = parse_pos("--last", &other[7..])?;
+                i += 1;
+            }
+            other if other.starts_with("--max-mb=") => {
+                max_mb = parse_pos("--max-mb", &other[9..])?;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option {other:?}"));
+            }
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+    }
+    Ok(ReplayQuickArgs {
+        last_s,
+        max_mb,
+        copy,
+    })
 }
 
 fn ffmpeg_base(input: &Path) -> Vec<String> {
@@ -311,17 +579,45 @@ fn op_remux(arg: Option<&str>) -> i32 {
 }
 
 fn op_web(args_in: &[String]) -> i32 {
-    let (file, res) = match parse_web_args(args_in) {
+    let parsed = match parse_web_args(args_in) {
         Ok(v) => v,
         Err(e) => return fail_json("web", &e),
     };
-    let (w, h) = match web_dims(res) {
+    let (w, h) = match web_dims(parsed.res) {
         Ok(v) => v,
         Err(e) => return fail_json("web", &e),
     };
-    let input = match resolve_input(Some(&file)) {
+    let input = match resolve_input(Some(&parsed.file)) {
         Ok(p) => p,
         Err(e) => return fail_json("web", &e),
+    };
+    let mut extra = json!({
+        "res": parsed.res,
+        "width": w,
+        "height": h,
+        "copied": false,
+    });
+    let video_kbps = match parsed.max_mb {
+        Some(mb) => {
+            let probe = match ffprobe_media(&input) {
+                Ok(p) => p,
+                Err(e) => return fail_json("web", &e),
+            };
+            let dur_ms = media_duration_ms(&probe).unwrap_or(0);
+            if dur_ms == 0 {
+                return fail_json("web", "cannot determine clip duration for --max-mb");
+            }
+            let dur_s = dur_ms as f64 / 1000.0;
+            let kbps = match max_mb_video_kbps(mb, dur_s, AUDIO_KBPS) {
+                Ok(k) => k,
+                Err(e) => return fail_json("web", &e),
+            };
+            extra["max_mb"] = json!(mb);
+            extra["duration_s"] = json!((dur_s * 1000.0).round() / 1000.0);
+            extra["video_kbps"] = json!(kbps);
+            Some(kbps)
+        }
+        None => None,
     };
     if let Some(code) = heavy_gate("web") {
         return code;
@@ -330,20 +626,264 @@ fn op_web(args_in: &[String]) -> i32 {
     let mut args = vaapi_base(&input);
     args.push("-vf".into());
     args.push(format!("format=nv12,hwupload,scale_vaapi=w={w}:h={h}"));
-    for s in ["-c:v", "h264_vaapi", "-qp", "20"] {
-        args.push(s.into());
+    match video_kbps {
+        Some(k) => {
+            for s in [
+                "-c:v".to_string(),
+                "h264_vaapi".into(),
+                "-b:v".into(),
+                format!("{k}k"),
+                "-maxrate".into(),
+                format!("{k}k"),
+                "-bufsize".into(),
+                format!("{}k", k * 2),
+            ] {
+                args.push(s);
+            }
+        }
+        None => {
+            for s in ["-c:v", "h264_vaapi", "-qp", "20"] {
+                args.push(s.into());
+            }
+        }
     }
     push_audio(&mut args);
     args.push(output.display().to_string());
     if let Err(e) = ffmpeg_run(&args) {
         return fail_json("web", &e);
     }
-    print_receipt(
-        "web",
-        &input,
-        &output,
-        json!({"res": res, "width": w, "height": h}),
-    )
+    if parsed.copy {
+        match copy_to_clipboard(&output) {
+            Ok(()) => extra["copied"] = json!(true),
+            Err(e) => extra["copy_error"] = json!(e),
+        }
+    }
+    print_receipt("web", &input, &output, extra)
+}
+
+fn op_gif(args_in: &[String]) -> i32 {
+    if args_in.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{GIF_HELP}");
+        return 0;
+    }
+    let parsed = match parse_gif_args(args_in) {
+        Ok(v) => v,
+        Err(e) => return fail_json("gif", &e),
+    };
+    let input = match resolve_input(Some(&parsed.file)) {
+        Ok(p) => p,
+        Err(e) => return fail_json("gif", &e),
+    };
+    if let Some(code) = heavy_gate_named("gif", true) {
+        return code;
+    }
+    let output = output_path(&input, "", "gif");
+    let tmp = temp_work_dir("gif");
+    if let Err(e) = std::fs::create_dir_all(&tmp) {
+        return fail_json("gif", &format!("create {}: {e}", tmp.display()));
+    }
+    let palette = tmp.join("palette.png");
+    let start = parsed.start_ms_or_zero();
+    let dur = parsed.duration_ms();
+    let add_time_args = |args: &mut Vec<String>| {
+        if parsed.start_ms.is_some() {
+            args.push("-ss".into());
+            args.push(secs(start));
+        }
+        if let Some(d) = dur {
+            args.push("-t".into());
+            args.push(secs(d));
+        }
+    };
+    let outcome: Result<(), String> = (|| {
+        // Pass 1: palettegen (palette PNG).
+        let mut p1: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostats".into(),
+        ];
+        add_time_args(&mut p1);
+        p1.push("-i".into());
+        p1.push(input.display().to_string());
+        p1.push("-vf".into());
+        p1.push(gif_palette_filter(parsed.fps, parsed.width));
+        p1.push("-frames:v".into());
+        p1.push("1".into());
+        p1.push(palette.display().to_string());
+        ffmpeg_run(&p1)?;
+        // Pass 2: paletteuse -> GIF.
+        let mut p2: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostats".into(),
+        ];
+        add_time_args(&mut p2);
+        p2.push("-i".into());
+        p2.push(input.display().to_string());
+        p2.push("-i".into());
+        p2.push(palette.display().to_string());
+        p2.push("-lavfi".into());
+        p2.push(gif_paletteuse_filter(parsed.fps, parsed.width));
+        p2.push("-loop".into());
+        p2.push("0".into());
+        p2.push(output.display().to_string());
+        ffmpeg_run(&p2)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(e) = outcome {
+        return fail_json("gif", &e);
+    }
+    let mut extra = json!({
+        "fps": parsed.fps,
+        "width": parsed.width,
+        "copied": false,
+    });
+    if let Some(ms) = parsed.start_ms {
+        extra["start_ms"] = json!(ms);
+    }
+    if let Some(ms) = parsed.end_ms {
+        extra["end_ms"] = json!(ms);
+    }
+    if parsed.copy {
+        match copy_to_clipboard(&output) {
+            Ok(()) => extra["copied"] = json!(true),
+            Err(e) => extra["copy_error"] = json!(e),
+        }
+    }
+    print_receipt("gif", &input, &output, extra)
+}
+
+fn op_replay_quick(args_in: &[String]) -> i32 {
+    if args_in.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{REPLAY_QUICK_HELP}");
+        return 0;
+    }
+    let parsed = match parse_replay_quick_args(args_in) {
+        Ok(v) => v,
+        Err(e) => return fail_json("replay-quick", &e),
+    };
+    if let Some(code) = heavy_gate_named("replay-quick", true) {
+        return code;
+    }
+    let mut ws = match Ws::connect() {
+        Ok(w) => w,
+        Err(e) => return fail_json("replay-quick", &e),
+    };
+    let save = match replay_action_with(&mut ws, "save") {
+        Ok(v) => v,
+        Err(e) => return fail_json("replay-quick", &e),
+    };
+    if save.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return fail_json(
+            "replay-quick",
+            &format!(
+                "replay save failed: {}",
+                save.get("requestStatus").cloned().unwrap_or(Value::Null)
+            ),
+        );
+    }
+    let mut saved_path = save
+        .get("saved_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if saved_path.is_none() {
+        if let Ok(last) = replay_action_with(&mut ws, "last") {
+            saved_path = last
+                .get("saved_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+    let Some(saved_path) = saved_path else {
+        return fail_json(
+            "replay-quick",
+            "replay saved but OBS did not report saved_path",
+        );
+    };
+    let input = PathBuf::from(&saved_path);
+    if !input.is_file() {
+        return fail_json(
+            "replay-quick",
+            &format!("saved replay not found: {saved_path}"),
+        );
+    }
+    let probe = match ffprobe_media(&input) {
+        Ok(p) => p,
+        Err(e) => return fail_json("replay-quick", &e),
+    };
+    let dur_ms = media_duration_ms(&probe).unwrap_or(0);
+    if dur_ms == 0 {
+        return fail_json("replay-quick", "cannot determine saved replay duration");
+    }
+    let dur_s = dur_ms as f64 / 1000.0;
+    let trim_s = parsed.last_s.min(dur_s);
+    let start_s = (dur_s - trim_s).max(0.0);
+    let kbps = match max_mb_video_kbps(parsed.max_mb, trim_s, AUDIO_KBPS) {
+        Ok(k) => k,
+        Err(e) => return fail_json("replay-quick", &e),
+    };
+    let output = output_path(&input, "-quick", "mp4");
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-vaapi_device".into(),
+        VAAPI_DEVICE.into(),
+    ];
+    if start_s > 0.0 {
+        args.push("-ss".into());
+        args.push(format!("{start_s:.3}"));
+    }
+    args.push("-i".into());
+    args.push(input.display().to_string());
+    args.push("-t".into());
+    args.push(format!("{trim_s:.3}"));
+    args.push("-vf".into());
+    args.push("format=nv12,hwupload,scale_vaapi=w=1920:h=1080".into());
+    for s in [
+        "-c:v".to_string(),
+        "h264_vaapi".into(),
+        "-b:v".into(),
+        format!("{kbps}k"),
+        "-maxrate".into(),
+        format!("{kbps}k"),
+        "-bufsize".into(),
+        format!("{}k", kbps * 2),
+    ] {
+        args.push(s);
+    }
+    push_audio(&mut args);
+    args.push(output.display().to_string());
+    if let Err(e) = ffmpeg_run(&args) {
+        return fail_json("replay-quick", &e);
+    }
+    let mut extra = json!({
+        "saved_path": saved_path,
+        "path": output.display().to_string(),
+        "last_s": parsed.last_s,
+        "trimmed_s": (trim_s * 1000.0).round() / 1000.0,
+        "start_s": (start_s * 1000.0).round() / 1000.0,
+        "max_mb": parsed.max_mb,
+        "video_kbps": kbps,
+        "copied": false,
+    });
+    if parsed.copy {
+        match copy_to_clipboard(&output) {
+            Ok(()) => extra["copied"] = json!(true),
+            Err(e) => extra["copy_error"] = json!(e),
+        }
+    }
+    print_receipt("replay-quick", &input, &output, extra)
 }
 
 fn op_vertical(arg: Option<&str>) -> i32 {
@@ -1563,6 +2103,7 @@ fn main() {
         "probe" => op_probe(args.get(1).map(String::as_str)),
         "remux" => op_remux(args.get(1).map(String::as_str)),
         "web" => op_web(&args[1..]),
+        "gif" => op_gif(&args[1..]),
         "vertical" => op_vertical(args.get(1).map(String::as_str)),
         "blur" => op_blur(
             args.get(1).map(String::as_str),
@@ -1573,6 +2114,7 @@ fn main() {
         "trim" => op_trim(&args[1..]),
         "bundle" => op_bundle(&args[1..]),
         "captions" => op_captions(&args[1..]),
+        "replay-quick" => op_replay_quick(&args[1..]),
         other => {
             eprintln!("obs-clip: unknown subcommand {other}\n{USAGE}");
             2
@@ -1622,22 +2164,143 @@ mod tests {
     #[test]
     fn web_arg_parsing() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-        assert_eq!(
-            parse_web_args(&s(&["clip.mkv"])).unwrap(),
-            ("clip.mkv".to_string(), 1080)
-        );
-        assert_eq!(
-            parse_web_args(&s(&["clip.mkv", "--res", "720"])).unwrap(),
-            ("clip.mkv".to_string(), 720)
-        );
-        assert_eq!(
-            parse_web_args(&s(&["--res=1440", "clip.mkv"])).unwrap(),
-            ("clip.mkv".to_string(), 1440)
-        );
+        let w = parse_web_args(&s(&["clip.mkv"])).unwrap();
+        assert_eq!(w.file, "clip.mkv");
+        assert_eq!(w.res, 1080);
+        assert_eq!(w.max_mb, None);
+        assert!(!w.copy);
+        let w = parse_web_args(&s(&["clip.mkv", "--res", "720"])).unwrap();
+        assert_eq!((w.file.as_str(), w.res), ("clip.mkv", 720));
+        let w = parse_web_args(&s(&["--res=1440", "clip.mkv"])).unwrap();
+        assert_eq!((w.file.as_str(), w.res), ("clip.mkv", 1440));
+        let w = parse_web_args(&s(&["clip.mkv", "--max-mb", "8", "--copy"])).unwrap();
+        assert_eq!(w.max_mb, Some(8.0));
+        assert!(w.copy);
+        let w = parse_web_args(&s(&["--max-mb=2.5", "clip.mkv"])).unwrap();
+        assert_eq!(w.max_mb, Some(2.5));
         assert!(parse_web_args(&s(&[])).is_err());
         assert!(parse_web_args(&s(&["clip.mkv", "--res"])).is_err());
         assert!(parse_web_args(&s(&["clip.mkv", "--res", "abc"])).is_err());
         assert!(parse_web_args(&s(&["a.mkv", "b.mkv"])).is_err());
+        assert!(parse_web_args(&s(&["clip.mkv", "--max-mb"])).is_err());
+        assert!(parse_web_args(&s(&["clip.mkv", "--max-mb", "0"])).is_err());
+        assert!(parse_web_args(&s(&["clip.mkv", "--max-mb", "-2"])).is_err());
+        assert!(parse_web_args(&s(&["clip.mkv", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn max_mb_bitrate_math() {
+        // ((8 * 8192 * 0.92) / 20) - 192 = 2822.656 -> 2822 kbps.
+        assert_eq!(max_mb_video_kbps(8.0, 20.0, 192).unwrap(), 2822);
+        // ((2 * 8192 * 0.92) / 10) - 192 = 1315.328 -> 1315 kbps.
+        assert_eq!(max_mb_video_kbps(2.0, 10.0, 192).unwrap(), 1315);
+        // Larger cap / shorter clip scales up.
+        assert_eq!(max_mb_video_kbps(16.0, 10.0, 192).unwrap(), 11866);
+        // 1 MB over 60 s leaves a negative video budget after 192 kbps audio.
+        assert!(max_mb_video_kbps(1.0, 60.0, 192).is_err());
+        // Bad inputs are rejected, never NaN/inf.
+        assert!(max_mb_video_kbps(0.0, 10.0, 192).is_err());
+        assert!(max_mb_video_kbps(-1.0, 10.0, 192).is_err());
+        assert!(max_mb_video_kbps(8.0, 0.0, 192).is_err());
+        assert!(max_mb_video_kbps(f64::NAN, 10.0, 192).is_err());
+        assert!(max_mb_video_kbps(8.0, f64::INFINITY, 192).is_err());
+    }
+
+    #[test]
+    fn gif_arg_parsing_and_filters() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let g = parse_gif_args(&s(&["clip.mkv"])).unwrap();
+        assert_eq!(
+            g,
+            GifArgs {
+                file: "clip.mkv".into(),
+                fps: 15,
+                width: 960,
+                start_ms: None,
+                end_ms: None,
+                copy: false,
+            }
+        );
+        let g = parse_gif_args(&s(&[
+            "clip.mkv",
+            "--fps",
+            "24",
+            "--width",
+            "640",
+            "--start",
+            "00:01.500",
+            "--end",
+            "4",
+            "--copy",
+        ]))
+        .unwrap();
+        assert_eq!(g.fps, 24);
+        assert_eq!(g.width, 640);
+        assert_eq!(g.start_ms, Some(1_500));
+        assert_eq!(g.end_ms, Some(4_000));
+        assert_eq!(g.duration_ms(), Some(2_500));
+        assert_eq!(g.start_ms_or_zero(), 1_500);
+        assert!(g.copy);
+        let g = parse_gif_args(&s(&["--fps=10", "--width=480", "clip.mkv"])).unwrap();
+        assert_eq!((g.fps, g.width), (10, 480));
+        // End only means start at 0.
+        let g = parse_gif_args(&s(&["clip.mkv", "--end=3"])).unwrap();
+        assert_eq!(
+            (g.start_ms, g.end_ms, g.duration_ms()),
+            (None, Some(3_000), Some(3_000))
+        );
+        // Validation.
+        assert!(parse_gif_args(&s(&[])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--fps"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--fps", "0"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--fps", "61"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--width", "8"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--start", "5", "--end", "5"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--end", "2", "--start", "5"])).is_err());
+        assert!(parse_gif_args(&s(&["clip.mkv", "--bogus"])).is_err());
+        assert!(parse_gif_args(&s(&["a.mkv", "b.mkv"])).is_err());
+        // Two-pass filters share the same fps/scale chain.
+        assert!(gif_palette_filter(15, 960).contains("fps=15,scale=960:-1:flags=lanczos"));
+        assert!(gif_palette_filter(15, 960).contains("palettegen"));
+        let use_f = gif_paletteuse_filter(15, 960);
+        assert!(use_f.contains("[0:v]fps=15,scale=960:-1:flags=lanczos[x]"));
+        assert!(use_f.contains("[x][1:v]paletteuse"));
+    }
+
+    #[test]
+    fn replay_quick_arg_parsing() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_replay_quick_args(&s(&[])).unwrap(),
+            ReplayQuickArgs {
+                last_s: 20.0,
+                max_mb: 8.0,
+                copy: false,
+            }
+        );
+        assert_eq!(
+            parse_replay_quick_args(&s(&["--last", "12.5", "--max-mb", "4", "--copy"])).unwrap(),
+            ReplayQuickArgs {
+                last_s: 12.5,
+                max_mb: 4.0,
+                copy: true,
+            }
+        );
+        assert_eq!(
+            parse_replay_quick_args(&s(&["--last=30", "--max-mb=2.5"])).unwrap(),
+            ReplayQuickArgs {
+                last_s: 30.0,
+                max_mb: 2.5,
+                copy: false,
+            }
+        );
+        assert!(parse_replay_quick_args(&s(&["--last"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["--last", "0"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["--last", "-5"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["--max-mb", "0"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["--max-mb", "abc"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["--bogus"])).is_err());
+        assert!(parse_replay_quick_args(&s(&["clip.mkv"])).is_err());
     }
 
     #[test]

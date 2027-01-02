@@ -28,9 +28,9 @@
 # videos_dir = "~/Videos/OBS-Rust"
 
 # CPU temperature ceiling (°C) enforced by `obs-clip` before heavy work
-# (web / vertical / blur / sheet / autocut --web / trim --web / bundle / captions —
-# `captions` is always gated before spawning local whisper, with or without --burn —
-# refuse to start within 2 °C of this limit). Default: 87
+# (web / vertical / blur / sheet / gif / replay-quick / autocut --web / trim --web /
+# bundle / captions — `captions` is always gated before spawning local whisper, with or
+# without --burn — refuse to start within 2 °C of this limit). Default: 87
 # thermal_guard_c = 85
 
 # Optional local whisper.cpp captions (obs-clip captions + HUD WHISPER READY pill).
@@ -39,6 +39,12 @@
 # Both paths expand a leading ~/ via $HOME.
 # whisper_bin = "/usr/local/bin/whisper-cli"
 # whisper_model = "~/Models/ggml-large-v3-turbo.bin"
+
+[replay]
+# Start OBS's replay buffer at launch (`obs-rust` passes `--startreplaybuffer`) when
+# the active OBS profile enables it (`RecRB=true`, e.g. the x264-1080 preset). Global
+# F3 runs `obs-ws replay save`; set to false to launch OBS with the buffer off.
+auto_start = true
 
 [demo]
 # Pause desktop notifications (makoctl DND) while recording product/CRM demos.

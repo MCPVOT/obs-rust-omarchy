@@ -340,6 +340,17 @@ pub fn config_get(key: &str) -> Option<String> {
     config().get(key).cloned().filter(|v| !v.is_empty())
 }
 
+/// Truthiness for config values (`true|1|yes|on`, case-insensitive).
+pub fn cfg_truthy(raw: Option<&str>) -> bool {
+    raw.is_some_and(truthy_value)
+}
+
+/// `[replay] auto_start` (flat key `auto_start`): pass `--startreplaybuffer` to
+/// OBS at launch when the active profile also enables the replay buffer.
+pub fn replay_auto_start_enabled(cfg: Option<&str>) -> bool {
+    cfg_truthy(cfg)
+}
+
 /* ---------------- obs-websocket config ---------------- */
 
 /// OBS-Studio-Rust config dir (`~/.config/obs-studio-rust`).
@@ -1220,6 +1231,51 @@ pub fn profile_encoder_telemetry() -> (String, String) {
     let basic = std::fs::read_to_string(dir.join("basic.ini")).unwrap_or_default();
     let encoder = encoder_from_basic_ini(&basic).unwrap_or_else(|| "none".to_string());
     (profile, encoder)
+}
+
+/// Whether a `basic.ini` body enables the replay buffer for its output mode
+/// (`[AdvOut] RecRB=true` in Advanced mode, `[SimpleOutput] RecRB=true` in
+/// Simple mode; either section when Mode is absent).
+pub fn replay_enabled_from_basic_ini(basic: &str) -> bool {
+    let mode = ini_get(basic, "Output", "Mode").unwrap_or_default();
+    let enabled = |section: &str| {
+        ini_get(basic, section, "RecRB").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    };
+    if mode.eq_ignore_ascii_case("advanced") {
+        enabled("AdvOut")
+    } else if mode.eq_ignore_ascii_case("simple") {
+        enabled("SimpleOutput")
+    } else {
+        enabled("AdvOut") || enabled("SimpleOutput")
+    }
+}
+
+fn profile_replay_buffer_enabled_in(config_dir: &Path) -> bool {
+    let Some(dir) = profile_dir_in(config_dir) else {
+        return false;
+    };
+    let basic = std::fs::read_to_string(dir.join("basic.ini")).unwrap_or_default();
+    replay_enabled_from_basic_ini(&basic)
+}
+
+/// Whether the active OBS profile on disk has `RecRB=true`.
+pub fn profile_replay_buffer_enabled() -> bool {
+    profile_replay_buffer_enabled_in(&obs_config_dir())
+}
+
+/// True when `obs-rust` should append `--startreplaybuffer`: the active profile
+/// has `RecRB=true`, `[replay] auto_start` is on, and the flag is not already
+/// present in the passthrough args.
+pub fn should_start_replay_buffer(
+    profile_rec_rb: bool,
+    auto_start_cfg: Option<&str>,
+    existing_args: &[String],
+) -> bool {
+    profile_rec_rb
+        && replay_auto_start_enabled(auto_start_cfg)
+        && !existing_args
+            .iter()
+            .any(|a| a.trim() == "--startreplaybuffer")
 }
 
 /// Active preset name when the on-disk profile matches a known preset
@@ -2657,6 +2713,92 @@ where
     false
 }
 
+/// Parse `HH:MM:SS.mmm` (obs-websocket `outputTimecode`) into milliseconds.
+fn parse_timecode_ms(tc: &str) -> Option<u64> {
+    let parts: Vec<&str> = tc.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: u64 = parts[0].parse().ok()?;
+    let m: u64 = parts[1].parse().ok()?;
+    let s = parts[2].trim();
+    let (sec_s, frac) = s.split_once('.').unwrap_or((s, ""));
+    let sec: u64 = sec_s.parse().ok()?;
+    let ms: u64 = if frac.is_empty() {
+        0
+    } else {
+        let mut f: String = frac.chars().take(3).collect();
+        while f.len() < 3 {
+            f.push('0');
+        }
+        f.parse().ok()?
+    };
+    Some(h * 3_600_000 + m * 60_000 + sec * 1000 + ms)
+}
+
+fn qa_data(v: &serde_json::Value) -> &serde_json::Value {
+    v.get("responseData").unwrap_or(v)
+}
+
+/// Post-stop Take-QA block from pre-stop `GetRecordStatus` + `GetStats`
+/// replies (or their `responseData`) and the CPU package temperature. Fields
+/// absent from a reply are carried as JSON null — never fabricated.
+pub fn take_qa_from(
+    record_status: &serde_json::Value,
+    stats: &serde_json::Value,
+    tctl_c: Option<f64>,
+) -> serde_json::Value {
+    let rec = qa_data(record_status);
+    let st = qa_data(stats);
+    let duration_ms = rec
+        .get("outputDuration")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            rec.get("outputTimecode")
+                .and_then(|v| v.as_str())
+                .and_then(parse_timecode_ms)
+        });
+    let skipped = st.get("outputSkippedFrames").and_then(|v| v.as_u64());
+    let total = st.get("outputTotalFrames").and_then(|v| v.as_u64());
+    let render_lag_pct = match (
+        st.get("renderSkippedFrames").and_then(|v| v.as_u64()),
+        st.get("renderTotalFrames").and_then(|v| v.as_u64()),
+    ) {
+        (Some(sk), Some(tot)) if tot > 0 => {
+            Some(((sk as f64 / tot as f64) * 10_000.0).round() / 100.0)
+        }
+        _ => None,
+    };
+    serde_json::json!({
+        "duration_ms": duration_ms,
+        "skipped_frames": skipped,
+        "total_frames": total,
+        "render_lag_pct": render_lag_pct,
+        "tctl_c": tctl_c,
+    })
+}
+
+/// One-line human summary of a Take-QA block (HUD banner + stop toasts).
+pub fn qa_summary(qa: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ms) = qa.get("duration_ms").and_then(|v| v.as_u64()) {
+        parts.push(format!("{:.1}s", ms as f64 / 1000.0));
+    }
+    if let (Some(sk), Some(tot)) = (
+        qa.get("skipped_frames").and_then(|v| v.as_u64()),
+        qa.get("total_frames").and_then(|v| v.as_u64()),
+    ) {
+        parts.push(format!("{sk}/{tot} frames skipped"));
+    }
+    if let Some(pct) = qa.get("render_lag_pct").and_then(|v| v.as_f64()) {
+        parts.push(format!("{pct:.2}% render lag"));
+    }
+    if let Some(t) = qa.get("tctl_c").and_then(|v| v.as_f64()) {
+        parts.push(format!("Tctl {t:.1}°C"));
+    }
+    parts.join(" · ")
+}
+
 pub fn record_action_with_force(
     ws: &mut Ws,
     mode: &str,
@@ -2729,6 +2871,17 @@ pub fn record_action_with_force(
     if ty == "StartRecord" {
         start_record_disk_guard(disk_free_gb(), force)?;
     }
+    // Post-stop Take-QA: snapshot GetRecordStatus + GetStats + thermal right
+    // before StopRecord so the receipt (and HUD/toast) carries the take's QA.
+    let stop_qa = if ty == "StopRecord" {
+        let rec_v = obs_req(ws, "GetRecordStatus", serde_json::json!({}))
+            .unwrap_or(serde_json::Value::Null);
+        let stats_v =
+            obs_req(ws, "GetStats", serde_json::json!({})).unwrap_or(serde_json::Value::Null);
+        Some(take_qa_from(&rec_v, &stats_v, tctl_c()))
+    } else {
+        None
+    };
     let r = obs_req(ws, ty, serde_json::json!({}))?;
     let ok = obs_ok(&r);
     let output_path = r
@@ -2752,6 +2905,9 @@ pub fn record_action_with_force(
         }
     }
     if ok && ty == "StopRecord" {
+        if let Some(q) = stop_qa {
+            out["qa"] = q;
+        }
         match finalize_active_chapters(output_path) {
             Ok(Some(p)) => out["chapters_file"] = serde_json::json!(p.display().to_string()),
             Ok(None) => {}
@@ -2938,6 +3094,27 @@ pub fn replay_last_receipt(r: &serde_json::Value) -> serde_json::Value {
     out
 }
 
+/// Toast body for a saved replay: just the filename (never the full path), or
+/// a short fallback when OBS has not reported a path yet.
+pub fn replay_saved_toast_body(saved_path: Option<&str>) -> String {
+    saved_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Replay buffer saved".to_string())
+}
+
+/// Fire-and-forget desktop toast for a saved replay (`notify-send`; a missing
+/// binary is ignored). Body is filename only.
+pub fn notify_replay_saved(saved_path: Option<&str>) {
+    let body = replay_saved_toast_body(saved_path);
+    let _ = Command::new("notify-send")
+        .args(["-a", "OBS Studio Rust", "Replay saved", &body])
+        .status();
+}
+
 /// Run a replay-buffer action (`start|stop|toggle|save|state|last`) on a live WS.
 pub fn replay_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, String> {
     let m = parse_replay_mode(Some(mode))?;
@@ -2957,11 +3134,29 @@ pub fn replay_action_with(ws: &mut Ws, mode: &str) -> Result<serde_json::Value, 
         }
         "save" => {
             let save = obs_req(ws, "SaveReplayBuffer", serde_json::json!({}))?;
-            let last = if obs_ok(&save) {
+            let mut last = if obs_ok(&save) {
                 obs_req(ws, "GetLastReplayBufferReplay", serde_json::json!({})).ok()
             } else {
                 None
             };
+            // SaveReplayBuffer finalizes asynchronously: give OBS a short window
+            // to publish savedReplayPath (otherwise toast/receipt gets null).
+            if obs_ok(&save)
+                && last
+                    .as_ref()
+                    .and_then(last_replay_path_from_response)
+                    .is_none()
+            {
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if let Ok(r) = obs_req(ws, "GetLastReplayBufferReplay", serde_json::json!({})) {
+                        if last_replay_path_from_response(&r).is_some() {
+                            last = Some(r);
+                            break;
+                        }
+                    }
+                }
+            }
             Ok(replay_save_receipt(&save, last.as_ref()))
         }
         _ => {
@@ -4194,6 +4389,55 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/* ---------------- clipboard (explicit --copy / HUD COPY FILE) ---------------- */
+
+/// Render a path as a `file://` URI line for `text/uri-list` (CRLF-terminated,
+/// reserved bytes percent-encoded).
+pub fn uri_list_line(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::from("file://");
+    if !raw.starts_with('/') {
+        out.push('/');
+    }
+    for b in raw.bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// Copy a file path to the Wayland clipboard as `text/uri-list` via
+/// `wl-copy -t text/uri-list` (explicit only; never called implicitly).
+/// `wl-copy` forks a clipboard-serving child that inherits open pipes, so
+/// stdout/stderr are null and we wait only on the parent (a piped stderr would
+/// block until the clipboard owner exits).
+pub fn copy_to_clipboard(path: &Path) -> Result<(), String> {
+    let uri = uri_list_line(path);
+    let mut child = Command::new("wl-copy")
+        .args(["-t", "text/uri-list"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn wl-copy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(uri.as_bytes())
+            .map_err(|e| format!("wl-copy stdin: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("wl-copy wait: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wl-copy exited {status}"))
+    }
+}
+
 /* ---------------- shared studio helpers ---------------- */
 
 /// Persistent obs-websocket session: lazily connects, keeps the socket across
@@ -4544,9 +4788,20 @@ pub fn record_action_with_demo(
     record_action_with_demo_force(ws, mode, demo, false)
 }
 
-const CLIP_OPS: [&str; 11] = [
-    "list", "probe", "remux", "web", "vertical", "blur", "sheet", "autocut", "trim", "bundle",
+const CLIP_OPS: [&str; 13] = [
+    "list",
+    "probe",
+    "remux",
+    "web",
+    "gif",
+    "vertical",
+    "blur",
+    "sheet",
+    "autocut",
+    "trim",
+    "bundle",
     "captions",
+    "replay_quick",
 ];
 
 /// Build `obs-clip` CLI args for `{op, path, ...}` payloads.
@@ -4562,11 +4817,11 @@ pub fn clip_action_args(v: &serde_json::Value) -> Result<Vec<String>, String> {
     }
     let path = json_string(v, "path").unwrap_or_default();
     let path = path.trim().to_string();
-    if op != "list" && path.is_empty() {
+    if op != "list" && op != "replay_quick" && path.is_empty() {
         return Err(format!("clip {op} requires `path`"));
     }
     let mut args: Vec<String> = vec![op.clone()];
-    if !path.is_empty() {
+    if !path.is_empty() && op != "replay_quick" {
         args.push(path);
     }
     match op.as_str() {
@@ -4585,6 +4840,49 @@ pub fn clip_action_args(v: &serde_json::Value) -> Result<Vec<String>, String> {
             {
                 args.push("--res".into());
                 args.push(res);
+            }
+            if let Some(mb) = json_string(v, "max_mb")
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+            {
+                args.push("--max-mb".into());
+                args.push(mb);
+            }
+            if json_bool(v, "copy") {
+                args.push("--copy".into());
+            }
+        }
+        "gif" => {
+            for (key, flag) in [
+                ("fps", "--fps"),
+                ("width", "--width"),
+                ("start", "--start"),
+                ("end", "--end"),
+            ] {
+                if let Some(val) = json_string(v, key)
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                {
+                    args.push(flag.into());
+                    args.push(val);
+                }
+            }
+            if json_bool(v, "copy") {
+                args.push("--copy".into());
+            }
+        }
+        "replay_quick" => {
+            for (key, flag) in [("last", "--last"), ("max_mb", "--max-mb")] {
+                if let Some(val) = json_string(v, key)
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                {
+                    args.push(flag.into());
+                    args.push(val);
+                }
+            }
+            if json_bool(v, "copy") {
+                args.push("--copy".into());
             }
         }
         "trim" => {
@@ -5448,6 +5746,165 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
     }
 
     #[test]
+    fn replay_auto_start_config_and_launch_flag() {
+        // [replay] auto_start is a flat key (section headers are ignored by the
+        // tiny TOML reader), same convention as [demo] dnd_on_record.
+        let cfg = "[replay]\nauto_start = true\n\n[demo]\ndnd_on_record = true\n";
+        let m = parse_toml_kv(cfg);
+        assert_eq!(m.get("auto_start").map(String::as_str), Some("true"));
+        assert!(replay_auto_start_enabled(
+            m.get("auto_start").map(String::as_str)
+        ));
+        for t in ["true", "TRUE", "1", "yes", "on"] {
+            assert!(replay_auto_start_enabled(Some(t)), "{t}");
+            assert!(cfg_truthy(Some(t)), "{t}");
+        }
+        for f in ["false", "0", "no", "off", "", "nope"] {
+            assert!(!replay_auto_start_enabled(Some(f)), "{f}");
+        }
+        assert!(!replay_auto_start_enabled(None));
+
+        // Launch passes --startreplaybuffer only when profile RecRB=true AND
+        // auto_start is on AND the user did not already pass the flag.
+        let none: Vec<String> = Vec::new();
+        assert!(should_start_replay_buffer(true, Some("true"), &none));
+        assert!(!should_start_replay_buffer(false, Some("true"), &none));
+        assert!(!should_start_replay_buffer(true, Some("false"), &none));
+        assert!(!should_start_replay_buffer(true, None, &none));
+        let already = vec!["--startreplaybuffer".to_string()];
+        assert!(!should_start_replay_buffer(true, Some("true"), &already));
+        let other = vec!["--verbose".to_string()];
+        assert!(should_start_replay_buffer(true, Some("true"), &other));
+
+        // basic.ini RecRB readout follows the output mode section.
+        let adv_on = "[Output]\nMode=Advanced\n[AdvOut]\nRecRB=true\n[SimpleOutput]\nRecRB=false\n";
+        assert!(replay_enabled_from_basic_ini(adv_on));
+        let simple_on =
+            "[Output]\nMode=Simple\n[AdvOut]\nRecRB=false\n[SimpleOutput]\nRecRB=true\n";
+        assert!(replay_enabled_from_basic_ini(simple_on));
+        let adv_off =
+            "[Output]\nMode=Advanced\n[AdvOut]\nRecRB=false\n[SimpleOutput]\nRecRB=true\n";
+        assert!(!replay_enabled_from_basic_ini(adv_off));
+        assert!(!replay_enabled_from_basic_ini(""));
+        // Case-insensitive true in Advanced mode; section order is irrelevant.
+        assert!(replay_enabled_from_basic_ini(
+            "[AdvOut]\nRecRB=TRUE\n[Output]\nMode=advanced\n"
+        ));
+    }
+
+    #[test]
+    fn replay_saved_toast_is_filename_only() {
+        assert_eq!(
+            replay_saved_toast_body(Some(
+                "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4"
+            )),
+            "Replay 2027-01-02 09-00-00.mp4"
+        );
+        assert_eq!(replay_saved_toast_body(Some("")), "Replay buffer saved");
+        assert_eq!(replay_saved_toast_body(None), "Replay buffer saved");
+        // Never leak a directory into the toast body.
+        let body = replay_saved_toast_body(Some("/secret/dir/Replay x.mkv"));
+        assert!(!body.contains('/'), "{body}");
+    }
+
+    #[test]
+    fn take_qa_json_shape_and_missing_fields() {
+        let rec = serde_json::json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {
+                "outputActive": true,
+                "outputDuration": 10_250,
+                "outputTimecode": "00:00:10.250"
+            }
+        });
+        let stats = serde_json::json!({
+            "requestStatus": {"result": true, "code": 100},
+            "responseData": {
+                "activeFps": 60.0,
+                "renderSkippedFrames": 3,
+                "renderTotalFrames": 600,
+                "outputSkippedFrames": 1,
+                "outputTotalFrames": 615
+            }
+        });
+        let qa = take_qa_from(&rec, &stats, Some(52.4));
+        assert_eq!(
+            qa,
+            serde_json::json!({
+                "duration_ms": 10_250,
+                "skipped_frames": 1,
+                "total_frames": 615,
+                "render_lag_pct": 0.5,
+                "tctl_c": 52.4
+            })
+        );
+        let keys: Vec<&str> = qa.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "duration_ms",
+                "render_lag_pct",
+                "skipped_frames",
+                "tctl_c",
+                "total_frames"
+            ],
+            "qa carries exactly the 5 contract keys"
+        );
+        assert_eq!(
+            qa_summary(&qa),
+            "10.2s · 1/615 frames skipped · 0.50% render lag · Tctl 52.4°C"
+        );
+
+        // Missing fields stay null (never fabricated) and the summary skips them.
+        let bare = take_qa_from(&serde_json::json!({}), &serde_json::json!({}), None);
+        assert_eq!(
+            bare,
+            serde_json::json!({
+                "duration_ms": null,
+                "skipped_frames": null,
+                "total_frames": null,
+                "render_lag_pct": null,
+                "tctl_c": null
+            })
+        );
+        assert_eq!(qa_summary(&bare), "");
+        // Duration falls back to outputTimecode when outputDuration is absent.
+        let tc = take_qa_from(
+            &serde_json::json!({"responseData": {"outputTimecode": "01:02:03.500"}}),
+            &serde_json::json!({"responseData": {"renderSkippedFrames": 0, "renderTotalFrames": 0}}),
+            Some(45.0),
+        );
+        assert_eq!(tc["duration_ms"], 3_723_500);
+        assert!(tc["render_lag_pct"].is_null(), "0 total frames -> null lag");
+        // responseData-less objects are accepted directly.
+        let direct = take_qa_from(
+            &serde_json::json!({"outputDuration": 1000}),
+            &serde_json::json!({"outputSkippedFrames": 0, "outputTotalFrames": 60}),
+            Some(40.0),
+        );
+        assert_eq!(direct["duration_ms"], 1000);
+        assert_eq!(direct["total_frames"], 60);
+    }
+
+    #[test]
+    fn uri_list_line_encodes_file_uris() {
+        assert_eq!(
+            uri_list_line(Path::new("/home/user/Videos/OBS-Rust/clip.mp4")),
+            "file:///home/user/Videos/OBS-Rust/clip.mp4\r\n"
+        );
+        assert_eq!(
+            uri_list_line(Path::new(
+                "/home/user/Videos/OBS-Rust/Replay 2027-01-02 09-00-00.mp4"
+            )),
+            "file:///home/user/Videos/OBS-Rust/Replay%202027-01-02%2009-00-00.mp4\r\n"
+        );
+        assert_eq!(
+            uri_list_line(Path::new("rel/clip.gif")),
+            "file:///rel/clip.gif\r\n"
+        );
+    }
+
+    #[test]
     fn clip_action_args_cover_all_ops() {
         let v = |body: serde_json::Value| clip_action_args(&body);
         assert_eq!(v(serde_json::json!({"op": "list"})).unwrap(), vec!["list"]);
@@ -5493,6 +5950,46 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         );
         assert_eq!(
             v(serde_json::json!({
+                "op": "web",
+                "path": "clip.mkv",
+                "max_mb": 8,
+                "copy": true
+            }))
+            .unwrap(),
+            vec!["web", "clip.mkv", "--max-mb", "8", "--copy"]
+        );
+        assert_eq!(
+            v(serde_json::json!({
+                "op": "gif",
+                "path": "clip.mkv",
+                "fps": 12,
+                "width": 640,
+                "start": "00:01",
+                "end": "00:04",
+                "copy": true
+            }))
+            .unwrap(),
+            vec![
+                "gif", "clip.mkv", "--fps", "12", "--width", "640", "--start", "00:01", "--end",
+                "00:04", "--copy"
+            ]
+        );
+        assert_eq!(
+            v(serde_json::json!({"op": "replay_quick"})).unwrap(),
+            vec!["replay_quick"]
+        );
+        assert_eq!(
+            v(serde_json::json!({
+                "op": "replay_quick",
+                "last": 20,
+                "max_mb": 8,
+                "copy": true
+            }))
+            .unwrap(),
+            vec!["replay_quick", "--last", "20", "--max-mb", "8", "--copy"]
+        );
+        assert_eq!(
+            v(serde_json::json!({
                 "op": "trim",
                 "path": "clip.mkv",
                 "start": "00:00",
@@ -5508,6 +6005,7 @@ appimage = \"/opt/OBS-Studio-Rust-2.AppImage\"
         );
         assert!(v(serde_json::json!({"op": "bundle"})).is_err());
         assert!(v(serde_json::json!({"op": "captions"})).is_err());
+        assert!(v(serde_json::json!({"op": "gif"})).is_err());
         assert!(v(serde_json::json!({"op": "nope"})).is_err());
         assert!(v(serde_json::json!({"op": "blur", "path": "a.mkv"})).is_err());
         assert!(v(serde_json::json!({"op": "trim", "path": "a.mkv"})).is_err());

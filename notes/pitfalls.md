@@ -201,3 +201,57 @@
 - `obs-ws stream state` works while idle (`outputActive:false`, all counters 0) and returns
   the 8-field `GetStreamStatus` projection; streaming itself was not tested (no stream
   service configured).
+
+## Wave 23 notes (replay ergonomics, instant share, Take-QA, 2027-01-02 live check)
+
+- **F3 global replay save** — `hypr/obs.lua` + live `~/.config/hypr/bindings.lua` bind
+  `o.bind("F3", "OBS Rust: save replay buffer (global)", "obs-ws replay save")` next to
+  F1/F2; `hyprctl reload` + `hyprctl binds -j` shows the F3 entry. On success `obs-ws`
+  runs `notify-send -a "OBS Studio Rust" "Replay saved" <basename>` — the body is the
+  filename only, never a path (`replay_saved_toast_body` unit-tested); a missing
+  `notify-send` is ignored. `SaveReplayBuffer` finalizes asynchronously: `replay_action_with`
+  polls `GetLastReplayBufferReplay` up to 8 × 150 ms when the first reply has no
+  `savedReplayPath` (live save printed `saved_path: .../Replay 2027-01-02 13-29-37.mkv`).
+- **Replay autostart** — `config.example.toml` `[replay] auto_start = true`. The tiny
+  `parse_toml_kv` reader is flat (ignores section headers), so it reads `auto_start` like
+  `[demo] dnd_on_record`; keep section keys unique. `obs-rust` appends
+  `--startreplaybuffer` only when the active profile's `[AdvOut]`/`[SimpleOutput]` `RecRB=true`
+  (mode-aware: Advanced→AdvOut, Simple→SimpleOutput) AND `auto_start` is truthy AND the
+  user didn't already pass the flag. `obs-rust --print` shows the final args; launched
+  process: `obs-studio-rust-gui --startreplaybuffer`; `obs-ws replay state` immediately
+  reported `{"outputActive":true}`. OBS-Studio-Rust `--help` lists `--startreplaybuffer`.
+  `obs-open` goes through `obs-rust-app` (symlink to `obs-rust`), so it inherits the flag.
+- **`wl-copy` blocks forever if stderr is piped** — `wl-copy -t text/uri-list` forks a
+  background clipboard-serving child that inherits open pipes. `Command::wait_with_output()`
+  with `stderr(Stdio::piped())` never sees EOF (first live `replay-quick --copy` hung until
+  timeout even though the MP4 was already written). `copy_to_clipboard` now uses
+  `stdout/stderr = null`, writes stdin then drops it, and `wait()`s only the parent; `--copy`
+  returns immediately and `wl-paste -t text/uri-list` shows
+  `file:///…/Replay%202027-01-02%2013-36-39-quick.mp4` (spaces `%20`-encoded).
+- **`GetStats` on OBS-Studio-Rust (1.1.3-beta.20261230)** returns
+  `outputSkippedFrames`, `outputTotalFrames`, `renderSkippedFrames`, `renderTotalFrames`,
+  `activeFps`, `averageFrameRenderTime`, `cpuUsage`, `memoryUsage`, `availableDiskSpace`
+  (plus a large `gpuAcceleration` object); `GetRecordStatus` returns `outputDuration` (ms)
+  and `outputTimecode`. Take-QA reads both + `tctl_c()` right before `StopRecord`:
+  `qa: {duration_ms, skipped_frames, total_frames, render_lag_pct, tctl_c}` — missing fields
+  stay JSON `null`, `render_lag_pct = renderSkippedFrames/renderTotalFrames*100` (null when
+  total is 0). Live 10 s x264-1080 take: `duration_ms: 9449`, `skipped_frames: 0`,
+  `total_frames: 793`, `render_lag_pct: 0.0`, `tctl_c: 41.375` (pre-stop GetStats was
+  `0/780` output frames, `0/794` render frames). `qa_summary` renders
+  `10.2s · 0/615 frames skipped · 0.00% render lag · Tctl 48.6°C` for the HUD last-output
+  banner and HUD/`obs-rec` stop toasts.
+- **Instant share exports live sizes** — `obs-clip gif <10 s x264-1080 mkv> --fps 10
+  --width 640 --start 0 --end 3` → 125 922 B (0.34 s wall); `obs-clip web <clip> --max-mb 1`
+  → 765 401 B (`video_kbps: 536`, duration 10.35 s, formula
+  `(1*8192*0.92/10.35)-192 = 536` kbps floor; audio AAC 192k); `obs-clip replay-quick
+  --last 5 --max-mb 2 --copy` on a live replay saved `Replay … 13-36-39.mkv`, trimmed
+  `start_s: 3.884`, `trimmed_s: 5.0`, `video_kbps: 2822` → 1 577 783 B quick MP4 and
+  `copied: true`. `gif` and `replay-quick` call `heavy_gate_named(..., true)` like
+  web/blur/sheet; `--copy` is explicit only (never implicit on gif/web/replay-quick).
+- **HUD COPY FILE + QA banner** — last-output bar adds `COPY FILE` (`copy_path`, confined to
+  `videos_dir` with `OPEN_PATH_EXTS` incl. `gif`, calls `copy_to_clipboard`); a successful
+  stop receipt with `qa` populates the banner with filename + QA summary and sets `output`
+  to the stopped recording so COPY FILE / OPEN OUTPUT work on it. `studio/index.html` passes
+  node `--check` and the CI forbidden-token guards.
+- Do NOT use the old `wait_with_output` pattern for `wl-copy`, and never disable input
+  devices in demo/test scripts (use the uinput FIFO pointer or none).
